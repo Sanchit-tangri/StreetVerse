@@ -15,7 +15,23 @@ import { createOnboardingRouter } from './routes/onboarding';
 import { createComplianceRouter } from './routes/compliance';
 import { createStoreNotificationsRouter } from './routes/notifications';
 import { createAdminRouter } from './routes/admin';
+import { createAdminDeliveryRouter } from './routes/adminDeliveries';
 import { createCatalogueRouter } from './routes/catalogue';
+import { createInventoryRouter } from './routes/inventory';
+import { createSellerOrderRouter } from './routes/sellerOrders';
+import { createBuyerOrderRouter } from './routes/buyerOrders';
+import { createSellerBillingRouter } from './routes/sellerBilling';
+import { createRazorpayWebhookRouter } from './routes/subscriptionsWebhook';
+import { createRazorpayPaymentWebhookRouter } from './routes/paymentsWebhook';
+import { createRazorpayClient, RazorpayClient } from './services/razorpayClient';
+import {
+  createOrderPaymentWebhookWorker,
+  OrderPaymentWebhookWorker
+} from './services/orderPayments';
+import {
+  createSubscriptionWebhookWorker,
+  SubscriptionWebhookWorker
+} from './services/subscriptions';
 import {
   createNotificationOutboxWorker,
   NotificationOutboxWorker,
@@ -23,6 +39,7 @@ import {
 } from './services/notificationOutbox';
 import { createKycDocumentStorage, KycDocumentStorage } from './storage/kycDocumentStorage';
 import { createStrictPgPool, StrictPgPool } from './db/postgres';
+import { runMerchantMigrations } from './db/migrations';
 import {
   closeManagedRedisClient,
   createManagedRedisClient,
@@ -49,6 +66,11 @@ export interface GatewayAppDeps {
   startNotificationWorker?: boolean;
   notificationWorkerOptions?: OutboxWorkerOptions;
   notificationWorker?: NotificationOutboxWorker;
+  razorpayClient?: RazorpayClient;
+  startSubscriptionWorker?: boolean;
+  subscriptionWorker?: SubscriptionWebhookWorker;
+  startOrderPaymentWorker?: boolean;
+  orderPaymentWorker?: OrderPaymentWebhookWorker;
 }
 
 export interface GatewayShutdownOptions {
@@ -69,7 +91,6 @@ export function createGatewayApp(config: GatewayConfig, deps: GatewayAppDeps = {
 
   app.use(cors(corsOptions));
   app.use(corsErrorHandler);
-  app.use(express.json());
 
   const hasInjectedPubSub = Boolean(deps.redisPubClient || deps.redisSubClient);
   if (Boolean(deps.redisPubClient) !== Boolean(deps.redisSubClient)) {
@@ -100,6 +121,14 @@ export function createGatewayApp(config: GatewayConfig, deps: GatewayAppDeps = {
   const ownsMerchantPool = !deps.merchantPool;
   const customerPool = deps.customerPool || createStrictPgPool(config.customerDbUrl, 'customer');
   const merchantPool = deps.merchantPool || createStrictPgPool(config.merchantDbUrl, 'merchant');
+  const razorpayClient = deps.razorpayClient ?? createRazorpayClient(config);
+
+  // CRITICAL: Register raw-body webhook routes BEFORE global express.json() so HMAC-SHA256
+  // validates the original untouched HTTP request payload bytes.
+  app.use('/api/v1/webhooks/razorpay/subscriptions', createRazorpayWebhookRouter(merchantPool, config));
+  app.use('/api/v1/webhooks/razorpay/payments', createRazorpayPaymentWebhookRouter(merchantPool, config));
+
+  app.use(express.json());
 
   const kycStorage =
     deps.kycStorage ||
@@ -154,13 +183,74 @@ export function createGatewayApp(config: GatewayConfig, deps: GatewayAppDeps = {
     createStoreNotificationsRouter(merchantPool, config)
   );
 
-  // Mount MO-B1 / MO-B2 / MO-B3 / MO-B4: Protected Admin Identity, Review, Compliance & Outbox Routes
+  // Mount Phase 2.4C: Admin Delivery Operations (simulated only).
+  // Registered before the general admin router so its scoped routes are matched first.
+  app.use('/api/v1/admin/deliveries', createAdminDeliveryRouter(merchantPool, config));
+
+  // Mount MO-B1 / MO-B2 / MO-B3 / MO-B4 / 2.4A: Protected Admin Identity, Review, Compliance, Outbox & Billing Routes
   app.use(
     '/api/v1/admin',
-    createAdminRouter(merchantPool, config, redis, kycStorage, () => notificationWorker.getTelemetry())
+    createAdminRouter(
+      merchantPool,
+      config,
+      redis,
+      kycStorage,
+      () => notificationWorker.getTelemetry(),
+      razorpayClient
+    )
+  );
+
+  const subscriptionWorkerEnabled =
+    deps.startSubscriptionWorker ?? Boolean(config.subscriptionWorkerEnabled);
+  const subscriptionWorker: SubscriptionWebhookWorker =
+    deps.subscriptionWorker ||
+    createSubscriptionWebhookWorker(merchantPool, {
+      enabled: subscriptionWorkerEnabled,
+      pollIntervalMs: config.subscriptionWorkerPollMs,
+      batchSize: config.subscriptionWorkerBatchSize,
+      leaseDurationMs: config.subscriptionWorkerLeaseMs,
+      razorpayClient
+    });
+
+  const orderPaymentWorkerEnabled =
+    deps.startOrderPaymentWorker ?? Boolean(config.orderPaymentWorkerEnabled);
+  const orderPaymentWorker: OrderPaymentWebhookWorker =
+    deps.orderPaymentWorker ||
+    createOrderPaymentWebhookWorker(merchantPool, {
+      enabled: orderPaymentWorkerEnabled,
+      pollIntervalMs: config.orderPaymentWorkerPollMs,
+      batchSize: config.orderPaymentWorkerBatchSize,
+      leaseDurationMs: config.orderPaymentWorkerLeaseMs
+    });
+
+  app.use(
+    '/api/v1/seller/stores/:storeId/billing',
+    createSellerBillingRouter(merchantPool, config, redis, razorpayClient)
   );
 
   app.use('/api/v1', createCatalogueRouter(merchantPool, config));
+
+  // Mount Phase 2.2A: Seller Store-Scoped Inventory & Online Stock Allocation Routes
+  app.use(
+    '/api/v1/seller/stores/:storeId/inventory',
+    createInventoryRouter(merchantPool, config)
+  );
+
+  // Mount Phase 2.3A: Seller Store-Scoped Order Management Routes
+  app.use(
+    '/api/v1/seller/stores/:storeId/orders',
+    createSellerOrderRouter(merchantPool, config)
+  );
+
+  // Mount Phase 2.3A: Buyer Cart, Checkout & Order Routes
+  app.use(
+    '/api/v1/buyer',
+    createBuyerOrderRouter(merchantPool, config, {
+      customerPool,
+      razorpayClient,
+      redis
+    })
+  );
 
   // Mount PostgreSQL-Backed Authenticated Conversations & Messaging Router
   app.use(
@@ -321,6 +411,8 @@ export function createGatewayApp(config: GatewayConfig, deps: GatewayAppDeps = {
   server.once('listening', () => {
     void chatHub.ensurePubSubReady();
     notificationWorker.start();
+    subscriptionWorker.start();
+    orderPaymentWorker.start();
   });
 
   let shutdownPromise: Promise<GatewayShutdownResult> | null = null;
@@ -342,7 +434,7 @@ export function createGatewayApp(config: GatewayConfig, deps: GatewayAppDeps = {
 
     shutdownPromise = (async () => {
       let timedOut = false;
-      const ioClosePromise = io.close().catch(() => {});
+      const ioClosePromise = io.close().catch(() => { });
 
       if (server.listening) {
         timedOut = await new Promise<boolean>((resolve) => {
@@ -376,11 +468,15 @@ export function createGatewayApp(config: GatewayConfig, deps: GatewayAppDeps = {
         })
       ]);
 
-      // Drain active outbox notification batch cleanly before closing PostgreSQL pools
-      const workerStopRes = await notificationWorker
+      // Drain active outbox & webhook workers cleanly before closing PostgreSQL pools
+      const [workerStopRes, subStopRes] = await Promise.all([
+        notificationWorker.stop(Math.min(timeoutMs, 4000)).catch(() => ({ timedOut: true })),
+        subscriptionWorker.stop(Math.min(timeoutMs, 4000)).catch(() => ({ timedOut: true }))
+      ]);
+      const paymentStopRes = await orderPaymentWorker
         .stop(Math.min(timeoutMs, 4000))
         .catch(() => ({ timedOut: true }));
-      if (workerStopRes.timedOut) {
+      if (workerStopRes.timedOut || subStopRes.timedOut || paymentStopRes.timedOut) {
         timedOut = true;
       }
 
@@ -433,6 +529,8 @@ export function createGatewayApp(config: GatewayConfig, deps: GatewayAppDeps = {
     merchantPool,
     emailService,
     notificationWorker,
+    subscriptionWorker,
+    orderPaymentWorker,
     ensurePubSubReady: chatHub.ensurePubSubReady,
     shutdown
   };
@@ -481,15 +579,42 @@ export function registerShutdownSignals(
   };
 }
 
-export function startGatewayServer(config: GatewayConfig) {
-  const { server, shutdown } = createGatewayApp(config);
+export async function startGatewayServer(
+  config: GatewayConfig,
+  deps: GatewayAppDeps & { skipMigrations?: boolean } = {}
+): Promise<http.Server & { shutdown: (options?: GatewayShutdownOptions) => Promise<GatewayShutdownResult> }> {
+  if (!deps.skipMigrations) {
+    const ownsMigrationPool = !deps.merchantPool;
+    const migrationPool = deps.merchantPool || createStrictPgPool(config.merchantDbUrl, 'merchant');
+    try {
+      await runMerchantMigrations(migrationPool);
+    } finally {
+      if (ownsMigrationPool) {
+        await migrationPool.end().catch(() => { });
+      }
+    }
+  }
+
+  const { server, shutdown } = createGatewayApp(config, deps);
   const cleanupSignals = registerShutdownSignals(shutdown);
   server.once('close', cleanupSignals);
 
-  server.listen(config.port, () => {
-    console.log(
-      `[StreetVerse Gateway] Listening on http://localhost:${config.port} (env=${config.nodeEnv}, allowedOrigins=${config.allowedOrigins.length})`
-    );
+  await new Promise<void>((resolve, reject) => {
+    const onError = (err: Error) => {
+      server.removeListener('listening', onListening);
+      void shutdown().finally(() => reject(err));
+    };
+    const onListening = () => {
+      server.removeListener('error', onError);
+      console.log(
+        `[StreetVerse Gateway] Listening on http://localhost:${config.port} (env=${config.nodeEnv}, allowedOrigins=${config.allowedOrigins.length})`
+      );
+      resolve();
+    };
+    server.once('error', onError);
+    server.once('listening', onListening);
+    server.listen(config.port);
   });
-  return server;
+
+  return Object.assign(server, { shutdown });
 }

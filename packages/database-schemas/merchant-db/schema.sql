@@ -5,7 +5,7 @@
 --          slots, vendor UPI VPAs, and sales data.
 -- SECURITY: Zero customer PII stored here.
 --
--- Fresh-install schema: synchronised with migrations up to 005.
+-- Fresh-install schema: synchronised with migrations up to 014.
 -- ========================================================
 
 CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
@@ -189,6 +189,9 @@ CREATE TABLE IF NOT EXISTS store_onboarding_profiles (
 
 CREATE INDEX IF NOT EXISTS idx_onboarding_status   ON store_onboarding_profiles (status);
 CREATE INDEX IF NOT EXISTS idx_onboarding_merchant ON store_onboarding_profiles (merchant_id, status);
+CREATE INDEX IF NOT EXISTS idx_onboarding_approved_earth
+    ON store_onboarding_profiles USING gist (ll_to_earth(approved_latitude, approved_longitude))
+    WHERE status = 'APPROVED' AND approved_latitude IS NOT NULL AND approved_longitude IS NOT NULL;
 
 -- 8. Store KYC Submissions (versioned draft & immutable submitted snapshots)
 CREATE TABLE IF NOT EXISTS store_kyc_submissions (
@@ -669,9 +672,12 @@ CREATE TABLE IF NOT EXISTS owner_notification_events (
     submission_id                        UUID                     NULL REFERENCES store_kyc_submissions(id) ON DELETE RESTRICT,
     submission_version                   INT                      NULL,
     warning_id                           UUID                     NULL REFERENCES store_compliance_warnings(id) ON DELETE RESTRICT,
-    owner_seller_account_id              UUID                     NOT NULL REFERENCES seller_accounts(id) ON DELETE RESTRICT,
+    owner_seller_account_id              UUID                     NULL REFERENCES seller_accounts(id) ON DELETE RESTRICT,
     recipient_role                       VARCHAR(20)              NOT NULL DEFAULT 'OWNER'
-                                         CHECK (recipient_role IN ('OWNER', 'ADMIN')),
+                                         CONSTRAINT chk_owner_notification_recipient_role CHECK (recipient_role IN ('OWNER', 'ADMIN', 'BUYER')),
+    CONSTRAINT chk_owner_notification_recipient_actor CHECK (
+        recipient_role = 'BUYER' OR owner_seller_account_id IS NOT NULL
+    ),
     event_type                           VARCHAR(60)              NOT NULL,
     CONSTRAINT chk_owner_notification_event_type CHECK (event_type IN (
                                              'ONBOARDING_APPROVED',
@@ -683,7 +689,29 @@ CREATE TABLE IF NOT EXISTS owner_notification_events (
                                              'COMPLIANCE_WARNING_ESCALATED',
                                              'COMPLIANCE_STORE_SUSPENDED',
                                              'COMPLIANCE_SUSPENSION_RESPONSE_SUBMITTED',
-                                             'COMPLIANCE_STORE_REACTIVATED'
+                                             'COMPLIANCE_STORE_REACTIVATED',
+                                             'ORDER_PLACED',
+                                             'ORDER_ACCEPTED',
+                                             'ORDER_REJECTED',
+                                             'ORDER_CANCELLED',
+                                             'ORDER_PAYMENT_CAPTURED',
+                                             'ORDER_PAYMENT_FAILED',
+                                             'DELIVERY_READY_FOR_PICKUP',
+                                             'DELIVERY_PARTNER_ASSIGNED',
+                                             'DELIVERY_PICKED_UP',
+                                             'DELIVERY_OUT_FOR_DELIVERY',
+                                             'DELIVERY_DELIVERED',
+                                             'DELIVERY_EXCEPTION',
+                                             'DELIVERY_EXCEPTION_RESOLVED',
+                                             'DELIVERY_CANCELLED',
+                                             'SUBSCRIPTION_AUTHORISATION_REQUIRED',
+                                             'SUBSCRIPTION_ACTIVATED',
+                                             'SUBSCRIPTION_CHARGED',
+                                             'SUBSCRIPTION_PAYMENT_FAILED',
+                                             'SUBSCRIPTION_HALTED',
+                                             'SUBSCRIPTION_CANCELLED',
+                                             'SUBSCRIPTION_COMPLETED',
+                                             'SUBSCRIPTION_EXPIRED'
                                          )),
     payload                              JSONB                    NOT NULL,
     delivery_status                      VARCHAR(24)              NOT NULL DEFAULT 'PENDING'
@@ -798,17 +826,986 @@ CREATE TRIGGER trg_owner_notifications_immutable
     BEFORE UPDATE OR DELETE ON owner_notifications
     FOR EACH ROW EXECUTE FUNCTION guard_owner_notification_immutability();
 
--- Phase 2.1 Grocery catalogue (mirrors migrations/007_grocery_catalogue.sql).
+-- ========================================================
+-- Phase 2.1A: Grocery Catalogue & Store-Specific Products (Migration 007)
+-- ========================================================
+
+-- 17. Global Catalogue Products (shared identity across stores)
 CREATE TABLE IF NOT EXISTS catalogue_products (
- id UUID PRIMARY KEY DEFAULT uuid_generate_v4(), name VARCHAR(200) NOT NULL, normalized_name VARCHAR(200) NOT NULL, brand VARCHAR(120), category VARCHAR(80) NOT NULL, description TEXT, barcode VARCHAR(80), attributes JSONB NOT NULL DEFAULT '{}'::jsonb, status VARCHAR(20) NOT NULL DEFAULT 'ACTIVE' CHECK(status IN('ACTIVE','ARCHIVED','MERGED')), created_by_type VARCHAR(20) NOT NULL DEFAULT 'ADMIN' CHECK(created_by_type IN('ADMIN','SELLER')), created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP);
-CREATE UNIQUE INDEX IF NOT EXISTS uq_catalogue_products_barcode ON catalogue_products(barcode) WHERE barcode IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_catalogue_products_search ON catalogue_products(category,status,normalized_name);
+    id              UUID         PRIMARY KEY DEFAULT uuid_generate_v4(),
+    name            VARCHAR(200) NOT NULL,
+    normalized_name VARCHAR(200) NOT NULL,
+    brand           VARCHAR(120),
+    category        VARCHAR(80)  NOT NULL,
+    description     TEXT,
+    barcode         VARCHAR(80),
+    attributes      JSONB        NOT NULL DEFAULT '{}'::jsonb,
+    status          VARCHAR(20)  NOT NULL DEFAULT 'ACTIVE'
+                    CHECK (status IN ('ACTIVE', 'ARCHIVED', 'MERGED')),
+    created_by_type VARCHAR(20)  NOT NULL DEFAULT 'ADMIN'
+                    CHECK (created_by_type IN ('ADMIN', 'SELLER')),
+    created_at      TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at      TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_catalogue_products_barcode
+    ON catalogue_products (barcode) WHERE barcode IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_catalogue_products_search
+    ON catalogue_products (category, status, normalized_name);
+
+-- 18. Global Catalogue Product Variants
 CREATE TABLE IF NOT EXISTS catalogue_product_variants (
- id UUID PRIMARY KEY DEFAULT uuid_generate_v4(), product_id UUID NOT NULL REFERENCES catalogue_products(id) ON DELETE RESTRICT, name VARCHAR(160) NOT NULL, normalized_name VARCHAR(160) NOT NULL, barcode VARCHAR(80), attributes JSONB NOT NULL DEFAULT '{}'::jsonb, status VARCHAR(20) NOT NULL DEFAULT 'ACTIVE' CHECK(status IN('ACTIVE','ARCHIVED')), created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP, UNIQUE(product_id,normalized_name));
-CREATE UNIQUE INDEX IF NOT EXISTS uq_catalogue_variants_barcode ON catalogue_product_variants(barcode) WHERE barcode IS NOT NULL;
+    id              UUID         PRIMARY KEY DEFAULT uuid_generate_v4(),
+    product_id      UUID         NOT NULL REFERENCES catalogue_products(id) ON DELETE RESTRICT,
+    name            VARCHAR(160) NOT NULL,
+    normalized_name VARCHAR(160) NOT NULL,
+    barcode         VARCHAR(80),
+    attributes      JSONB        NOT NULL DEFAULT '{}'::jsonb,
+    status          VARCHAR(20)  NOT NULL DEFAULT 'ACTIVE'
+                    CHECK (status IN ('ACTIVE', 'ARCHIVED')),
+    created_at      TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (product_id, normalized_name),
+    CONSTRAINT uq_catalogue_product_variants_id_product UNIQUE (id, product_id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_catalogue_variants_barcode
+    ON catalogue_product_variants (barcode) WHERE barcode IS NOT NULL;
+
+-- 19. Store-Specific Products (merchant-authored identity isolated per store)
+CREATE TABLE IF NOT EXISTS store_specific_products (
+    id                           UUID         PRIMARY KEY DEFAULT uuid_generate_v4(),
+    merchant_id                  UUID         NOT NULL REFERENCES merchants(id) ON DELETE RESTRICT,
+    name                         VARCHAR(200) NOT NULL,
+    normalized_name              VARCHAR(200) NOT NULL,
+    description                  TEXT,
+    category                     VARCHAR(80)  NOT NULL,
+    barcode                      VARCHAR(80),
+    attributes                   JSONB        NOT NULL DEFAULT '{}'::jsonb,
+    images                       JSONB        NOT NULL DEFAULT '[]'::jsonb,
+    status                       VARCHAR(20)  NOT NULL DEFAULT 'ACTIVE'
+                                 CHECK (status IN ('ACTIVE', 'ARCHIVED')),
+    created_by_seller_account_id UUID         NOT NULL REFERENCES seller_accounts(id) ON DELETE RESTRICT,
+    created_at                   TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at                   TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (merchant_id, normalized_name),
+    CONSTRAINT uq_store_specific_products_id_merchant UNIQUE (id, merchant_id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_store_specific_barcode
+    ON store_specific_products (merchant_id, barcode) WHERE barcode IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_store_specific_products_store
+    ON store_specific_products (merchant_id, status, category);
+
+-- 20. Store-Specific Product Variants
+CREATE TABLE IF NOT EXISTS store_specific_product_variants (
+    id               UUID         PRIMARY KEY DEFAULT uuid_generate_v4(),
+    store_product_id UUID         NOT NULL REFERENCES store_specific_products(id) ON DELETE RESTRICT,
+    name             VARCHAR(160) NOT NULL,
+    normalized_name  VARCHAR(160) NOT NULL,
+    barcode          VARCHAR(80),
+    attributes       JSONB        NOT NULL DEFAULT '{}'::jsonb,
+    status           VARCHAR(20)  NOT NULL DEFAULT 'ACTIVE'
+                     CHECK (status IN ('ACTIVE', 'ARCHIVED')),
+    created_at       TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE (store_product_id, normalized_name),
+    CONSTRAINT uq_store_specific_variants_id_product UNIQUE (id, store_product_id)
+);
+
+-- 21. Store Product Listings (references exactly one source: global OR store-specific)
 CREATE TABLE IF NOT EXISTS store_product_listings (
- id UUID PRIMARY KEY DEFAULT uuid_generate_v4(), merchant_id UUID NOT NULL REFERENCES merchants(id) ON DELETE RESTRICT, catalogue_product_id UUID REFERENCES catalogue_products(id) ON DELETE RESTRICT, catalogue_variant_id UUID REFERENCES catalogue_product_variants(id) ON DELETE RESTRICT, title VARCHAR(200) NOT NULL, description_override TEXT, price NUMERIC(10,2) NOT NULL CHECK(price>=0), images JSONB NOT NULL DEFAULT '[]'::jsonb, is_available BOOLEAN NOT NULL DEFAULT true, status VARCHAR(20) NOT NULL DEFAULT 'ACTIVE' CHECK(status IN('ACTIVE','ARCHIVED')), created_by_seller_account_id UUID NOT NULL REFERENCES seller_accounts(id) ON DELETE RESTRICT, created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP, updated_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP);
-CREATE UNIQUE INDEX IF NOT EXISTS uq_store_global_listing ON store_product_listings(merchant_id,catalogue_product_id,catalogue_variant_id) WHERE status='ACTIVE' AND catalogue_product_id IS NOT NULL;
-CREATE INDEX IF NOT EXISTS idx_store_product_listings_store ON store_product_listings(merchant_id,status,is_available);
+    id                           UUID           PRIMARY KEY DEFAULT uuid_generate_v4(),
+    merchant_id                  UUID           NOT NULL REFERENCES merchants(id) ON DELETE RESTRICT,
+    catalogue_product_id         UUID           NULL REFERENCES catalogue_products(id) ON DELETE RESTRICT,
+    catalogue_variant_id         UUID           NULL REFERENCES catalogue_product_variants(id) ON DELETE RESTRICT,
+    store_specific_product_id    UUID           NULL REFERENCES store_specific_products(id) ON DELETE RESTRICT,
+    store_specific_variant_id    UUID           NULL REFERENCES store_specific_product_variants(id) ON DELETE RESTRICT,
+    title                        VARCHAR(200)   NOT NULL,
+    description_override         TEXT,
+    price                        NUMERIC(10,2)  NOT NULL CHECK (price >= 0),
+    images                       JSONB          NOT NULL DEFAULT '[]'::jsonb,
+    is_available                 BOOLEAN        NOT NULL DEFAULT true,
+    status                       VARCHAR(20)    NOT NULL DEFAULT 'ACTIVE'
+                                 CHECK (status IN ('ACTIVE', 'ARCHIVED')),
+    created_by_seller_account_id UUID           NOT NULL REFERENCES seller_accounts(id) ON DELETE RESTRICT,
+    created_at                   TIMESTAMPTZ    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at                   TIMESTAMPTZ    NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT chk_listing_one_product_source CHECK (
+        (catalogue_product_id IS NOT NULL AND store_specific_product_id IS NULL)
+        OR (catalogue_product_id IS NULL AND store_specific_product_id IS NOT NULL)
+    ),
+    CONSTRAINT chk_listing_catalogue_variant_requires_product CHECK (
+        catalogue_variant_id IS NULL OR catalogue_product_id IS NOT NULL
+    ),
+    CONSTRAINT chk_listing_store_variant_requires_product CHECK (
+        store_specific_variant_id IS NULL OR store_specific_product_id IS NOT NULL
+    ),
+    CONSTRAINT fk_listing_catalogue_variant_parent FOREIGN KEY (catalogue_variant_id, catalogue_product_id)
+        REFERENCES catalogue_product_variants(id, product_id) ON DELETE RESTRICT,
+    CONSTRAINT fk_listing_store_product_owner FOREIGN KEY (store_specific_product_id, merchant_id)
+        REFERENCES store_specific_products(id, merchant_id) ON DELETE RESTRICT,
+    CONSTRAINT fk_listing_store_variant_parent FOREIGN KEY (store_specific_variant_id, store_specific_product_id)
+        REFERENCES store_specific_product_variants(id, store_product_id) ON DELETE RESTRICT,
+    CONSTRAINT uq_store_product_listings_id_merchant UNIQUE (id, merchant_id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_store_global_listing
+    ON store_product_listings (merchant_id, catalogue_product_id, catalogue_variant_id)
+    NULLS NOT DISTINCT
+    WHERE status = 'ACTIVE' AND catalogue_product_id IS NOT NULL;
+CREATE UNIQUE INDEX IF NOT EXISTS uq_store_specific_listing
+    ON store_product_listings (merchant_id, store_specific_product_id, store_specific_variant_id)
+    NULLS NOT DISTINCT
+    WHERE status = 'ACTIVE' AND store_specific_product_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_store_product_listings_store
+    ON store_product_listings (merchant_id, status, is_available);
+CREATE INDEX IF NOT EXISTS idx_store_listings_global_active
+    ON store_product_listings (catalogue_product_id, merchant_id)
+    WHERE status = 'ACTIVE' AND is_available = true AND catalogue_product_id IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_store_listings_store_prod_active
+    ON store_product_listings (store_specific_product_id, merchant_id)
+    WHERE status = 'ACTIVE' AND is_available = true AND store_specific_product_id IS NOT NULL;
+
+-- 22. Catalogue Admin Audit Events
 CREATE TABLE IF NOT EXISTS catalogue_admin_audit_events (
- id UUID PRIMARY KEY DEFAULT uuid_generate_v4(), admin_id UUID NOT NULL REFERENCES admin_accounts(id) ON DELETE RESTRICT, event_type VARCHAR(50) NOT NULL, source_product_id UUID REFERENCES catalogue_products(id) ON DELETE RESTRICT, target_product_id UUID REFERENCES catalogue_products(id) ON DELETE RESTRICT, metadata JSONB NOT NULL DEFAULT '{}'::jsonb, created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP);
+    id                UUID        PRIMARY KEY DEFAULT uuid_generate_v4(),
+    admin_id          UUID        NOT NULL REFERENCES admin_accounts(id) ON DELETE RESTRICT,
+    event_type        VARCHAR(50) NOT NULL,
+    source_product_id UUID        REFERENCES catalogue_products(id) ON DELETE RESTRICT,
+    target_product_id UUID        REFERENCES catalogue_products(id) ON DELETE RESTRICT,
+    metadata          JSONB       NOT NULL DEFAULT '{}'::jsonb,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+-- ========================================================
+-- Phase 2.2A: Inventory Foundation & Online Stock Allocation (Migration 010)
+-- ========================================================
+
+-- 23. Supplier Receipt Headers (audit record of reported shop deliveries)
+CREATE TABLE IF NOT EXISTS supplier_receipts (
+    id                               UUID         PRIMARY KEY DEFAULT uuid_generate_v4(),
+    merchant_id                      UUID         NOT NULL REFERENCES merchants(id) ON DELETE RESTRICT,
+    supplier_name                    VARCHAR(200) NOT NULL CHECK (char_length(btrim(supplier_name)) >= 1),
+    supplier_contact                 VARCHAR(160) NULL,
+    receipt_reference                VARCHAR(120) NOT NULL CHECK (char_length(btrim(receipt_reference)) >= 1),
+    receipt_date                     DATE         NOT NULL,
+    notes                            TEXT         NULL,
+    idempotency_key                  VARCHAR(120) NULL CHECK (idempotency_key IS NULL OR char_length(btrim(idempotency_key)) >= 1),
+    recorded_by_seller_account_id    UUID         NOT NULL REFERENCES seller_accounts(id) ON DELETE RESTRICT,
+    created_at                       TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_supplier_receipts_id_merchant UNIQUE (id, merchant_id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_supplier_receipts_reference
+    ON supplier_receipts (merchant_id, LOWER(BTRIM(receipt_reference)));
+CREATE UNIQUE INDEX IF NOT EXISTS uq_supplier_receipts_idempotency
+    ON supplier_receipts (merchant_id, idempotency_key)
+    WHERE idempotency_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_supplier_receipts_store_date
+    ON supplier_receipts (merchant_id, receipt_date DESC, created_at DESC, id DESC);
+
+-- 24. Supplier Receipt Line Items
+CREATE TABLE IF NOT EXISTS supplier_receipt_items (
+    id                        UUID         PRIMARY KEY DEFAULT uuid_generate_v4(),
+    receipt_id                UUID         NOT NULL,
+    merchant_id               UUID         NOT NULL,
+    listing_id                UUID         NOT NULL,
+    received_quantity         INT          NOT NULL CHECK (received_quantity > 0),
+    allocated_online_quantity INT          NOT NULL DEFAULT 0
+                              CHECK (allocated_online_quantity >= 0 AND allocated_online_quantity <= received_quantity),
+    unit_cost_note            VARCHAR(120) NULL,
+    notes                     TEXT         NULL,
+    created_at                TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at                TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_supplier_receipt_items_receipt_listing UNIQUE (receipt_id, listing_id),
+    CONSTRAINT uq_supplier_receipt_items_id_merchant UNIQUE (id, merchant_id),
+    CONSTRAINT fk_receipt_item_header FOREIGN KEY (receipt_id, merchant_id)
+        REFERENCES supplier_receipts(id, merchant_id) ON DELETE RESTRICT,
+    CONSTRAINT fk_receipt_item_listing FOREIGN KEY (listing_id, merchant_id)
+        REFERENCES store_product_listings(id, merchant_id) ON DELETE RESTRICT
+);
+
+CREATE INDEX IF NOT EXISTS idx_supplier_receipt_items_listing
+    ON supplier_receipt_items (merchant_id, listing_id, created_at DESC);
+
+-- 25. Store Listing Inventory Balance
+CREATE TABLE IF NOT EXISTS store_listing_inventory (
+    listing_id         UUID        PRIMARY KEY,
+    merchant_id        UUID        NOT NULL REFERENCES merchants(id) ON DELETE RESTRICT,
+    allocated_quantity INT         NOT NULL DEFAULT 0 CHECK (allocated_quantity >= 0),
+    reserved_quantity  INT         NOT NULL DEFAULT 0 CHECK (reserved_quantity >= 0),
+    available_quantity INT         GENERATED ALWAYS AS (allocated_quantity - reserved_quantity) STORED,
+    stock_status       VARCHAR(24) NOT NULL DEFAULT 'OUT_OF_STOCK'
+                       CHECK (stock_status IN ('IN_STOCK', 'RESERVED_ONLY', 'OUT_OF_STOCK')),
+    version            INT         NOT NULL DEFAULT 1 CHECK (version >= 1),
+    last_movement_at   TIMESTAMPTZ NULL,
+    updated_at         TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_inventory_listing_owner FOREIGN KEY (listing_id, merchant_id)
+        REFERENCES store_product_listings(id, merchant_id) ON DELETE RESTRICT,
+    CONSTRAINT chk_inventory_reserved_lte_allocated CHECK (
+        reserved_quantity >= 0 AND reserved_quantity <= allocated_quantity
+    ),
+    CONSTRAINT chk_inventory_stock_status_consistency CHECK (
+        (stock_status = 'IN_STOCK' AND allocated_quantity > reserved_quantity)
+        OR (stock_status = 'RESERVED_ONLY' AND allocated_quantity = reserved_quantity AND reserved_quantity > 0)
+        OR (stock_status = 'OUT_OF_STOCK' AND allocated_quantity = 0 AND reserved_quantity = 0)
+    )
+);
+
+CREATE INDEX IF NOT EXISTS idx_store_listing_inventory_merchant_status
+    ON store_listing_inventory (merchant_id, stock_status, updated_at DESC);
+
+-- 26. Immutable Stock Movement Ledger
+CREATE TABLE IF NOT EXISTS inventory_stock_movements (
+    id                           UUID         PRIMARY KEY DEFAULT uuid_generate_v4(),
+    merchant_id                  UUID         NOT NULL REFERENCES merchants(id) ON DELETE RESTRICT,
+    listing_id                   UUID         NOT NULL,
+    movement_type                VARCHAR(40)  NOT NULL CHECK (movement_type IN (
+                                     'ONLINE_ALLOCATION',
+                                     'ALLOCATION_REDUCTION',
+                                     'WALK_IN_CONSUMPTION',
+                                     'DAMAGE_EXPIRY',
+                                     'CORRECTION'
+                                 )),
+    quantity_delta               INT          NOT NULL CHECK (quantity_delta <> 0),
+    previous_allocated_quantity  INT          NOT NULL CHECK (previous_allocated_quantity >= 0),
+    resulting_allocated_quantity INT          NOT NULL CHECK (resulting_allocated_quantity >= 0),
+    reserved_quantity_snapshot   INT          NOT NULL CHECK (reserved_quantity_snapshot >= 0),
+    reason                       VARCHAR(200) NULL,
+    notes                        TEXT         NULL,
+    actor_seller_account_id      UUID         NOT NULL REFERENCES seller_accounts(id) ON DELETE RESTRICT,
+    supplier_receipt_item_id     UUID         NULL,
+    idempotency_key              VARCHAR(120) NULL CHECK (idempotency_key IS NULL OR char_length(btrim(idempotency_key)) >= 1),
+    created_at                   TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_movement_listing_owner FOREIGN KEY (listing_id, merchant_id)
+        REFERENCES store_product_listings(id, merchant_id) ON DELETE RESTRICT,
+    CONSTRAINT fk_movement_receipt_item_owner FOREIGN KEY (supplier_receipt_item_id, merchant_id)
+        REFERENCES supplier_receipt_items(id, merchant_id) ON DELETE RESTRICT,
+    CONSTRAINT chk_movement_balance_math CHECK (
+        resulting_allocated_quantity = previous_allocated_quantity + quantity_delta
+    ),
+    CONSTRAINT chk_movement_reserved_invariant CHECK (
+        reserved_quantity_snapshot <= resulting_allocated_quantity
+    ),
+    CONSTRAINT chk_movement_sign_matches_type CHECK (
+        (movement_type = 'ONLINE_ALLOCATION' AND quantity_delta > 0)
+        OR (movement_type IN ('ALLOCATION_REDUCTION', 'WALK_IN_CONSUMPTION', 'DAMAGE_EXPIRY') AND quantity_delta < 0)
+        OR (movement_type = 'CORRECTION' AND quantity_delta <> 0 AND reason IS NOT NULL AND char_length(btrim(reason)) >= 3)
+    ),
+    CONSTRAINT chk_movement_receipt_link_only_allocation CHECK (
+        supplier_receipt_item_id IS NULL OR movement_type = 'ONLINE_ALLOCATION'
+    )
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_inventory_movements_idempotency
+    ON inventory_stock_movements (merchant_id, idempotency_key)
+    WHERE idempotency_key IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_inventory_movements_store_created
+    ON inventory_stock_movements (merchant_id, created_at DESC, id DESC);
+CREATE INDEX IF NOT EXISTS idx_inventory_movements_listing_created
+    ON inventory_stock_movements (merchant_id, listing_id, created_at DESC, id DESC);
+
+CREATE OR REPLACE FUNCTION guard_inventory_stock_movements_immutability()
+RETURNS TRIGGER AS $$
+BEGIN
+    RAISE EXCEPTION 'Inventory stock movement ledger records are immutable and cannot be updated or deleted.'
+        USING ERRCODE = '23514';
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_inventory_stock_movements_immutable ON inventory_stock_movements;
+CREATE TRIGGER trg_inventory_stock_movements_immutable
+    BEFORE UPDATE OR DELETE ON inventory_stock_movements
+    FOR EACH ROW EXECUTE FUNCTION guard_inventory_stock_movements_immutability();
+
+-- ========================================================
+-- Phase 2.3A: Cart, Checkout, Orders & Atomic Inventory Reservation (Migration 011)
+-- ========================================================
+
+-- 27. Buyer Carts (single active cart per buyer across stores)
+CREATE TABLE IF NOT EXISTS buyer_carts (
+    id              UUID        PRIMARY KEY DEFAULT uuid_generate_v4(),
+    buyer_id        UUID        NOT NULL,
+    store_id        UUID        NOT NULL REFERENCES merchants(id) ON DELETE RESTRICT,
+    status          VARCHAR(16) NOT NULL DEFAULT 'ACTIVE'
+                    CHECK (status IN ('ACTIVE', 'CHECKED_OUT', 'ABANDONED')),
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_buyer_carts_one_active_per_buyer
+    ON buyer_carts (buyer_id)
+    WHERE status = 'ACTIVE';
+
+CREATE INDEX IF NOT EXISTS idx_buyer_carts_buyer_status
+    ON buyer_carts (buyer_id, status, updated_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_buyer_carts_store_status
+    ON buyer_carts (store_id, status, updated_at DESC);
+
+-- 28. Cart Items
+CREATE TABLE IF NOT EXISTS buyer_cart_items (
+    id              UUID        PRIMARY KEY DEFAULT uuid_generate_v4(),
+    cart_id         UUID        NOT NULL REFERENCES buyer_carts(id) ON DELETE CASCADE,
+    listing_id      UUID        NOT NULL REFERENCES store_product_listings(id) ON DELETE RESTRICT,
+    quantity        INT         NOT NULL CHECK (quantity > 0),
+    price_minor     INT         NOT NULL CHECK (price_minor >= 0),
+    snapshot        JSONB       NOT NULL DEFAULT '{}'::jsonb,
+    added_at        TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_cart_item_listing UNIQUE (cart_id, listing_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_buyer_cart_items_cart
+    ON buyer_cart_items (cart_id);
+
+-- 29. Buyer Orders
+CREATE TABLE IF NOT EXISTS buyer_orders (
+    id                             UUID         PRIMARY KEY DEFAULT uuid_generate_v4(),
+    buyer_id                       UUID         NOT NULL,
+    store_id                       UUID         NOT NULL REFERENCES merchants(id) ON DELETE RESTRICT,
+    buyer_snapshot                 JSONB        NOT NULL DEFAULT '{}'::jsonb,
+    address_snapshot               JSONB        NOT NULL DEFAULT '{}'::jsonb,
+    payment_method                 VARCHAR(8)   NOT NULL CHECK (payment_method IN ('UPI', 'COD')),
+    payment_status                 VARCHAR(16)  NOT NULL DEFAULT 'PENDING'
+                                   CHECK (payment_status IN ('PENDING', 'COMPLETED', 'FAILED')),
+    status                         VARCHAR(16)  NOT NULL DEFAULT 'PENDING'
+                                   CHECK (status IN ('PENDING', 'ACCEPTED', 'REJECTED', 'CANCELLED')),
+    subtotal_minor                 INT          NOT NULL DEFAULT 0 CHECK (subtotal_minor >= 0),
+    delivery_fee_status            VARCHAR(24)  NOT NULL DEFAULT 'UNCONFIGURED'
+                                   CHECK (delivery_fee_status IN ('UNCONFIGURED', 'CONFIGURED')),
+    delivery_fee_minor             INT          NULL CHECK (delivery_fee_minor IS NULL OR delivery_fee_minor >= 0),
+    total_minor                    INT          NOT NULL CHECK (total_minor >= 0),
+    rejection_reason               TEXT         NULL,
+    accepted_by_seller_account_id  UUID         NULL REFERENCES seller_accounts(id) ON DELETE RESTRICT,
+    accepted_at                    TIMESTAMPTZ  NULL,
+    rejected_by_seller_account_id  UUID         NULL REFERENCES seller_accounts(id) ON DELETE RESTRICT,
+    rejected_at                    TIMESTAMPTZ  NULL,
+    cancelled_at                   TIMESTAMPTZ  NULL,
+    payment_captured_at            TIMESTAMPTZ  NULL,
+    idempotency_key                VARCHAR(128) NULL CHECK (idempotency_key IS NULL OR char_length(btrim(idempotency_key)) >= 1),
+    placed_at                      TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at                     TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_buyer_orders_id_store UNIQUE (id, store_id),
+    CONSTRAINT chk_buyer_orders_total_math CHECK (
+        total_minor = subtotal_minor + COALESCE(delivery_fee_minor, 0)
+    ),
+    CONSTRAINT chk_buyer_orders_delivery_fee_consistency CHECK (
+        (delivery_fee_status = 'UNCONFIGURED' AND delivery_fee_minor IS NULL)
+        OR (delivery_fee_status = 'CONFIGURED' AND delivery_fee_minor IS NOT NULL)
+    )
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_buyer_orders_buyer_idempotency
+    ON buyer_orders (buyer_id, idempotency_key)
+    WHERE idempotency_key IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_buyer_orders_buyer_status
+    ON buyer_orders (buyer_id, status, placed_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_buyer_orders_store_status
+    ON buyer_orders (store_id, status, placed_at DESC, id DESC);
+
+-- 30. Order Items
+CREATE TABLE IF NOT EXISTS buyer_order_items (
+    id               UUID  PRIMARY KEY DEFAULT uuid_generate_v4(),
+    order_id         UUID  NOT NULL REFERENCES buyer_orders(id) ON DELETE RESTRICT,
+    line_number      INT   NOT NULL CHECK (line_number >= 1),
+    listing_id       UUID  NOT NULL REFERENCES store_product_listings(id) ON DELETE RESTRICT,
+    quantity         INT   NOT NULL CHECK (quantity > 0),
+    unit_price_minor INT   NOT NULL CHECK (unit_price_minor >= 0),
+    line_total_minor INT   NOT NULL CHECK (line_total_minor >= 0),
+    snapshot         JSONB NOT NULL DEFAULT '{}'::jsonb,
+    CONSTRAINT uq_buyer_order_items_line UNIQUE (order_id, line_number),
+    CONSTRAINT chk_buyer_order_item_total CHECK (line_total_minor = quantity * unit_price_minor)
+);
+
+CREATE INDEX IF NOT EXISTS idx_buyer_order_items_order
+    ON buyer_order_items (order_id, line_number ASC);
+
+-- 31. Order Reservations
+CREATE TABLE IF NOT EXISTS order_reservations (
+    id              UUID        PRIMARY KEY DEFAULT uuid_generate_v4(),
+    order_id        UUID        NOT NULL,
+    order_item_id   UUID        NOT NULL REFERENCES buyer_order_items(id) ON DELETE RESTRICT,
+    merchant_id     UUID        NOT NULL REFERENCES merchants(id) ON DELETE RESTRICT,
+    listing_id      UUID        NOT NULL,
+    reserved_qty    INT         NOT NULL CHECK (reserved_qty > 0),
+    status          VARCHAR(16) NOT NULL DEFAULT 'RESERVED'
+                    CHECK (status IN ('RESERVED', 'RELEASED', 'CONSUMED')),
+    created_at      TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at      TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    expires_at      TIMESTAMPTZ NULL,
+    CONSTRAINT uq_order_reservation_per_item UNIQUE (order_item_id),
+    CONSTRAINT fk_order_reservation_order_store FOREIGN KEY (order_id, merchant_id)
+        REFERENCES buyer_orders(id, store_id) ON DELETE RESTRICT,
+    CONSTRAINT fk_order_reservation_listing_store FOREIGN KEY (listing_id, merchant_id)
+        REFERENCES store_product_listings(id, merchant_id) ON DELETE RESTRICT
+);
+
+CREATE INDEX IF NOT EXISTS idx_order_reservations_order
+    ON order_reservations (order_id, status);
+
+CREATE INDEX IF NOT EXISTS idx_order_reservations_listing
+    ON order_reservations (merchant_id, listing_id, status);
+
+-- 32. Reservation Events
+CREATE TABLE IF NOT EXISTS reservation_events (
+    id              UUID        PRIMARY KEY DEFAULT uuid_generate_v4(),
+    reservation_id  UUID        NOT NULL REFERENCES order_reservations(id) ON DELETE RESTRICT,
+    order_id        UUID        NOT NULL REFERENCES buyer_orders(id) ON DELETE RESTRICT,
+    merchant_id     UUID        NOT NULL REFERENCES merchants(id) ON DELETE RESTRICT,
+    listing_id      UUID        NOT NULL,
+    event_type      VARCHAR(32) NOT NULL CHECK (event_type IN (
+                        'ORDER_RESERVATION',
+                        'ORDER_RELEASE',
+                        'ORDER_CONSUMPTION'
+                    )),
+    qty             INT         NOT NULL CHECK (qty > 0),
+    actor_type      VARCHAR(24) NOT NULL CHECK (actor_type IN ('BUYER', 'SELLER', 'SYSTEM')),
+    actor_id        UUID        NULL,
+    reason          TEXT        NULL,
+    logged_at       TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_reservation_event_listing_store FOREIGN KEY (listing_id, merchant_id)
+        REFERENCES store_product_listings(id, merchant_id) ON DELETE RESTRICT
+);
+
+CREATE INDEX IF NOT EXISTS idx_reservation_events_reservation
+    ON reservation_events (reservation_id, logged_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_reservation_events_order
+    ON reservation_events (order_id, logged_at DESC, id DESC);
+
+CREATE OR REPLACE FUNCTION guard_reservation_events_immutability()
+RETURNS TRIGGER AS $$
+BEGIN
+    RAISE EXCEPTION 'Reservation event log records are immutable and cannot be updated or deleted.'
+        USING ERRCODE = '23514';
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_reservation_events_immutable ON reservation_events;
+CREATE TRIGGER trg_reservation_events_immutable
+    BEFORE UPDATE OR DELETE ON reservation_events
+    FOR EACH ROW EXECUTE FUNCTION guard_reservation_events_immutability();
+
+-- 33. Durable Buyer In-App Notifications (idempotent per outbox event)
+CREATE TABLE IF NOT EXISTS buyer_notifications (
+    id              UUID         PRIMARY KEY DEFAULT uuid_generate_v4(),
+    outbox_event_id UUID         NOT NULL UNIQUE REFERENCES owner_notification_events(id) ON DELETE RESTRICT,
+    merchant_id     UUID         NOT NULL REFERENCES merchants(id) ON DELETE RESTRICT,
+    buyer_id        UUID         NOT NULL,
+    order_id        UUID         NULL REFERENCES buyer_orders(id) ON DELETE RESTRICT,
+    event_type      VARCHAR(60)  NOT NULL,
+    title           VARCHAR(200) NOT NULL,
+    message         TEXT         NOT NULL,
+    metadata        JSONB        NOT NULL DEFAULT '{}'::jsonb,
+    is_read         BOOLEAN      NOT NULL DEFAULT false,
+    read_at         TIMESTAMPTZ  NULL,
+    created_at      TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_buyer_notifications_buyer_created
+    ON buyer_notifications (buyer_id, created_at DESC, id DESC);
+
+-- ========================================================
+-- Phase 2.4A: Merchant Subscription Billing (Migration 012)
+-- ========================================================
+
+-- 35. Merchant Subscription Plans (Admin-configured, provider-linked)
+CREATE TABLE IF NOT EXISTS merchant_subscription_plans (
+    id                      UUID         PRIMARY KEY DEFAULT uuid_generate_v4(),
+    plan_code               VARCHAR(64)  NOT NULL CHECK (char_length(btrim(plan_code)) >= 2),
+    display_name            VARCHAR(160) NOT NULL CHECK (char_length(btrim(display_name)) >= 2),
+    description             TEXT         NULL,
+    billing_period          VARCHAR(12)  NOT NULL CHECK (billing_period IN ('MONTHLY', 'YEARLY')),
+    interval_count          INT          NOT NULL DEFAULT 1 CHECK (interval_count >= 1 AND interval_count <= 12),
+    price_minor             INT          NOT NULL CHECK (price_minor > 0),
+    currency                CHAR(3)      NOT NULL DEFAULT 'INR' CHECK (currency = 'INR'),
+    provider_env            VARCHAR(8)   NOT NULL CHECK (provider_env IN ('test', 'live')),
+    razorpay_plan_id        VARCHAR(80)  NOT NULL CHECK (char_length(btrim(razorpay_plan_id)) >= 6),
+    status                  VARCHAR(16)  NOT NULL DEFAULT 'DRAFT'
+                            CHECK (status IN ('DRAFT', 'ACTIVE', 'ARCHIVED')),
+    provider_verified_at    TIMESTAMPTZ  NULL,
+    provider_plan_snapshot  JSONB        NOT NULL DEFAULT '{}'::jsonb,
+    created_by_admin_id     UUID         NOT NULL REFERENCES admin_accounts(id) ON DELETE RESTRICT,
+    archived_by_admin_id    UUID         NULL REFERENCES admin_accounts(id) ON DELETE RESTRICT,
+    archived_at             TIMESTAMPTZ  NULL,
+    created_at              TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at              TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_merchant_sub_plans_code
+    ON merchant_subscription_plans (UPPER(BTRIM(plan_code)));
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_merchant_sub_plans_rzp_env_plan
+    ON merchant_subscription_plans (provider_env, razorpay_plan_id);
+
+CREATE INDEX IF NOT EXISTS idx_merchant_sub_plans_status_env
+    ON merchant_subscription_plans (provider_env, status, created_at DESC);
+
+CREATE OR REPLACE FUNCTION guard_subscription_plan_pricing_immutability()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF OLD.provider_verified_at IS NOT NULL THEN
+        IF NEW.billing_period IS DISTINCT FROM OLD.billing_period
+           OR NEW.interval_count IS DISTINCT FROM OLD.interval_count
+           OR NEW.price_minor IS DISTINCT FROM OLD.price_minor
+           OR NEW.currency IS DISTINCT FROM OLD.currency
+           OR NEW.provider_env IS DISTINCT FROM OLD.provider_env
+           OR NEW.razorpay_plan_id IS DISTINCT FROM OLD.razorpay_plan_id THEN
+            RAISE EXCEPTION 'Verified subscription plan pricing, billing interval, currency, and provider plan ID are immutable. Create a new plan version for pricing changes.'
+                USING ERRCODE = '23514';
+        END IF;
+    END IF;
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_merchant_sub_plans_immutable_pricing ON merchant_subscription_plans;
+CREATE TRIGGER trg_merchant_sub_plans_immutable_pricing
+    BEFORE UPDATE ON merchant_subscription_plans
+    FOR EACH ROW EXECUTE FUNCTION guard_subscription_plan_pricing_immutability();
+
+-- 36. Store Subscriptions
+CREATE TABLE IF NOT EXISTS store_subscriptions (
+    id                             UUID         PRIMARY KEY DEFAULT uuid_generate_v4(),
+    merchant_id                    UUID         NOT NULL REFERENCES merchants(id) ON DELETE RESTRICT,
+    plan_id                        UUID         NOT NULL REFERENCES merchant_subscription_plans(id) ON DELETE RESTRICT,
+    created_by_seller_account_id   UUID         NOT NULL REFERENCES seller_accounts(id) ON DELETE RESTRICT,
+    provider                       VARCHAR(24)  NOT NULL DEFAULT 'RAZORPAY' CHECK (provider = 'RAZORPAY'),
+    provider_env                   VARCHAR(8)   NOT NULL CHECK (provider_env IN ('test', 'live')),
+    razorpay_subscription_id       VARCHAR(80)  NULL,
+    provider_status                VARCHAR(24)  NOT NULL DEFAULT 'PENDING_INIT'
+                                   CHECK (provider_status IN (
+                                       'PENDING_INIT',
+                                       'FAILED_INIT',
+                                       'created',
+                                       'authenticated',
+                                       'active',
+                                       'pending',
+                                       'halted',
+                                       'cancelled',
+                                       'completed',
+                                       'expired'
+                                   )),
+    local_status                   VARCHAR(36)  NOT NULL DEFAULT 'AWAITING_AUTHORISATION'
+                                   CHECK (local_status IN (
+                                       'AWAITING_AUTHORISATION',
+                                       'AUTHORISED_PENDING_ACTIVATION',
+                                       'ACTIVE',
+                                       'PAYMENT_ATTENTION_REQUIRED',
+                                       'HALTED',
+                                       'CANCELLED',
+                                       'COMPLETED',
+                                       'EXPIRED',
+                                       'CREATION_FAILED'
+                                   )),
+    plan_code_snapshot             VARCHAR(64)  NOT NULL,
+    plan_name_snapshot             VARCHAR(160) NOT NULL,
+    billing_period_snapshot        VARCHAR(12)  NOT NULL CHECK (billing_period_snapshot IN ('MONTHLY', 'YEARLY')),
+    interval_count_snapshot        INT          NOT NULL CHECK (interval_count_snapshot >= 1),
+    price_minor_snapshot           INT          NOT NULL CHECK (price_minor_snapshot > 0),
+    currency_snapshot              CHAR(3)      NOT NULL DEFAULT 'INR',
+    total_count                    INT          NOT NULL CHECK (total_count >= 1),
+    paid_count                     INT          NOT NULL DEFAULT 0 CHECK (paid_count >= 0),
+    short_url                      TEXT         NULL,
+    cancel_at_cycle_end            BOOLEAN      NOT NULL DEFAULT false,
+    idempotency_key                VARCHAR(120) NULL CHECK (idempotency_key IS NULL OR char_length(btrim(idempotency_key)) >= 1),
+    last_event_created_at          BIGINT       NULL,
+    last_provider_synced_at        TIMESTAMPTZ  NULL,
+    current_start                  TIMESTAMPTZ  NULL,
+    current_end                    TIMESTAMPTZ  NULL,
+    next_charge_at                 TIMESTAMPTZ  NULL,
+    activated_at                   TIMESTAMPTZ  NULL,
+    halted_at                      TIMESTAMPTZ  NULL,
+    cancelled_at                   TIMESTAMPTZ  NULL,
+    ended_at                       TIMESTAMPTZ  NULL,
+    provider_error_summary         VARCHAR(300) NULL,
+    created_at                     TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at                     TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_store_subscriptions_id_merchant UNIQUE (id, merchant_id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_store_subscriptions_one_current
+    ON store_subscriptions (merchant_id)
+    WHERE local_status IN (
+        'AWAITING_AUTHORISATION',
+        'AUTHORISED_PENDING_ACTIVATION',
+        'ACTIVE',
+        'PAYMENT_ATTENTION_REQUIRED',
+        'HALTED'
+    );
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_store_subscriptions_rzp_id
+    ON store_subscriptions (provider_env, razorpay_subscription_id)
+    WHERE razorpay_subscription_id IS NOT NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_store_subscriptions_idempotency
+    ON store_subscriptions (merchant_id, idempotency_key)
+    WHERE idempotency_key IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_store_subscriptions_merchant_created
+    ON store_subscriptions (merchant_id, created_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_store_subscriptions_plan_status
+    ON store_subscriptions (plan_id, local_status);
+
+-- 37. Subscription Invoices / Payments
+CREATE TABLE IF NOT EXISTS subscription_invoices (
+    id                       UUID         PRIMARY KEY DEFAULT uuid_generate_v4(),
+    subscription_id          UUID         NOT NULL,
+    merchant_id              UUID         NOT NULL,
+    provider_env             VARCHAR(8)   NOT NULL CHECK (provider_env IN ('test', 'live')),
+    razorpay_invoice_id      VARCHAR(80)  NULL,
+    razorpay_payment_id      VARCHAR(80)  NULL,
+    amount_minor             INT          NOT NULL CHECK (amount_minor >= 0),
+    currency                 CHAR(3)      NOT NULL DEFAULT 'INR',
+    status                   VARCHAR(24)  NOT NULL CHECK (status IN ('CHARGED', 'PAID', 'FAILED', 'PENDING')),
+    billing_start            TIMESTAMPTZ  NULL,
+    billing_end              TIMESTAMPTZ  NULL,
+    paid_at                  TIMESTAMPTZ  NULL,
+    provider_payload_summary JSONB        NOT NULL DEFAULT '{}'::jsonb,
+    created_at               TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at               TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_sub_invoice_subscription_store FOREIGN KEY (subscription_id, merchant_id)
+        REFERENCES store_subscriptions(id, merchant_id) ON DELETE RESTRICT
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_sub_invoices_rzp_payment
+    ON subscription_invoices (provider_env, razorpay_payment_id)
+    WHERE razorpay_payment_id IS NOT NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_sub_invoices_rzp_invoice
+    ON subscription_invoices (provider_env, razorpay_invoice_id, status)
+    WHERE razorpay_invoice_id IS NOT NULL AND razorpay_payment_id IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_sub_invoices_store_created
+    ON subscription_invoices (merchant_id, created_at DESC, id DESC);
+
+-- 38. Razorpay Webhook Inbox
+CREATE TABLE IF NOT EXISTS razorpay_webhook_events (
+    id                       UUID         PRIMARY KEY DEFAULT uuid_generate_v4(),
+    provider_env             VARCHAR(8)   NOT NULL CHECK (provider_env IN ('test', 'live')),
+    razorpay_event_id        VARCHAR(120) NOT NULL CHECK (char_length(btrim(razorpay_event_id)) >= 1),
+    event_name               VARCHAR(80)  NOT NULL,
+    entity_subscription_id   VARCHAR(80)  NULL,
+    event_created_at         BIGINT       NULL,
+    verified_payload         JSONB        NOT NULL,
+    signature_verified       BOOLEAN      NOT NULL DEFAULT true CHECK (signature_verified = true),
+    processing_status        VARCHAR(24)  NOT NULL DEFAULT 'PENDING'
+                             CHECK (processing_status IN ('PENDING', 'PROCESSING', 'RETRYING', 'PROCESSED', 'IGNORED_UNKNOWN', 'TERMINAL_FAILED')),
+    processing_attempts      INT          NOT NULL DEFAULT 0 CHECK (processing_attempts >= 0),
+    max_attempts             INT          NOT NULL DEFAULT 5 CHECK (max_attempts >= 1),
+    locked_by                VARCHAR(100) NULL,
+    lease_expires_at         TIMESTAMPTZ  NULL,
+    next_attempt_at          TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    last_error               TEXT         NULL,
+    received_at              TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    processed_at             TIMESTAMPTZ  NULL,
+    updated_at               TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_rzp_webhook_env_event_id UNIQUE (provider_env, razorpay_event_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_rzp_webhook_worker_queue
+    ON razorpay_webhook_events (processing_status, next_attempt_at ASC, received_at ASC, id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_rzp_webhook_subscription_id
+    ON razorpay_webhook_events (provider_env, entity_subscription_id)
+    WHERE entity_subscription_id IS NOT NULL;
+
+-- 39. Subscription Plan Admin Audit Log
+CREATE TABLE IF NOT EXISTS subscription_admin_audit_events (
+    id         UUID        PRIMARY KEY DEFAULT uuid_generate_v4(),
+    admin_id   UUID        NOT NULL REFERENCES admin_accounts(id) ON DELETE RESTRICT,
+    plan_id    UUID        NOT NULL REFERENCES merchant_subscription_plans(id) ON DELETE RESTRICT,
+    event_type VARCHAR(60) NOT NULL,
+    metadata   JSONB       NOT NULL DEFAULT '{}'::jsonb,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_sub_admin_audit_plan
+    ON subscription_admin_audit_events (plan_id, created_at DESC);
+
+-- 40. Order Payment Attempts (Phase 2.4B: local-first Razorpay UPI attempts)
+CREATE TABLE IF NOT EXISTS order_payment_attempts (
+    id                       UUID         PRIMARY KEY DEFAULT uuid_generate_v4(),
+    order_id                 UUID         NOT NULL,
+    buyer_id                 UUID         NOT NULL,
+    merchant_id              UUID         NOT NULL,
+    provider                 VARCHAR(16)  NOT NULL DEFAULT 'RAZORPAY'
+                             CHECK (provider = 'RAZORPAY'),
+    provider_env             VARCHAR(8)   NOT NULL CHECK (provider_env IN ('test', 'live')),
+    payment_method           VARCHAR(8)   NOT NULL DEFAULT 'UPI' CHECK (payment_method = 'UPI'),
+    currency                 CHAR(3)      NOT NULL DEFAULT 'INR' CHECK (currency = 'INR'),
+    amount_minor             INT          NOT NULL CHECK (amount_minor > 0),
+    status                   VARCHAR(28)  NOT NULL DEFAULT 'CREATED'
+                             CHECK (status IN (
+                                 'CREATED',
+                                 'PENDING',
+                                 'AUTHORIZED',
+                                 'CAPTURED',
+                                 'FAILED',
+                                 'CANCELLED',
+                                 'EXPIRED',
+                                 'RECONCILIATION_REQUIRED'
+                             )),
+    attempt_number           INT          NOT NULL DEFAULT 1 CHECK (attempt_number >= 1),
+    idempotency_key          VARCHAR(120) NULL
+                             CHECK (idempotency_key IS NULL OR char_length(btrim(idempotency_key)) >= 1),
+    local_reference          UUID         NOT NULL DEFAULT uuid_generate_v4(),
+    razorpay_order_id        VARCHAR(80)  NULL,
+    razorpay_payment_id      VARCHAR(80)  NULL,
+    provider_status          VARCHAR(40)  NULL,
+    provider_payload_summary JSONB        NOT NULL DEFAULT '{}'::jsonb,
+    failure_code             VARCHAR(80)  NULL,
+    failure_description      TEXT         NULL,
+    last_provider_event_at   BIGINT       NULL,
+    checkout_signature_verified    BOOLEAN      NOT NULL DEFAULT false,
+    checkout_signature_verified_at TIMESTAMPTZ  NULL,
+    authorized_at            TIMESTAMPTZ  NULL,
+    captured_at              TIMESTAMPTZ  NULL,
+    failed_at                TIMESTAMPTZ  NULL,
+    created_at               TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at               TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_order_payment_attempt_order_store FOREIGN KEY (order_id, merchant_id)
+        REFERENCES buyer_orders(id, store_id) ON DELETE RESTRICT,
+    CONSTRAINT chk_order_payment_attempt_captured_payment CHECK (
+        status <> 'CAPTURED' OR razorpay_payment_id IS NOT NULL
+    )
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_order_payment_attempt_local_reference
+    ON order_payment_attempts (local_reference);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_order_payment_attempt_rzp_order
+    ON order_payment_attempts (provider_env, razorpay_order_id)
+    WHERE razorpay_order_id IS NOT NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_order_payment_attempt_rzp_payment
+    ON order_payment_attempts (provider_env, razorpay_payment_id)
+    WHERE razorpay_payment_id IS NOT NULL;
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_order_payment_attempt_idempotency
+    ON order_payment_attempts (order_id, idempotency_key)
+    WHERE idempotency_key IS NOT NULL
+      AND status NOT IN ('FAILED', 'CANCELLED', 'EXPIRED');
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_order_payment_one_captured
+    ON order_payment_attempts (order_id)
+    WHERE status = 'CAPTURED';
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_order_payment_one_active_attempt
+    ON order_payment_attempts (order_id)
+    WHERE status IN ('CREATED', 'PENDING', 'AUTHORIZED', 'RECONCILIATION_REQUIRED');
+
+CREATE INDEX IF NOT EXISTS idx_order_payment_attempts_order
+    ON order_payment_attempts (order_id, created_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_order_payment_attempts_store
+    ON order_payment_attempts (merchant_id, created_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_order_payment_attempts_status
+    ON order_payment_attempts (status, updated_at ASC);
+
+CREATE OR REPLACE FUNCTION guard_order_payment_attempt_mutation()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        RAISE EXCEPTION 'Order payment attempt history is immutable and cannot be deleted.'
+            USING ERRCODE = '23514';
+    END IF;
+
+    IF NEW.order_id <> OLD.order_id
+       OR NEW.buyer_id <> OLD.buyer_id
+       OR NEW.merchant_id <> OLD.merchant_id
+       OR NEW.provider_env <> OLD.provider_env
+       OR NEW.amount_minor <> OLD.amount_minor
+       OR NEW.currency <> OLD.currency
+       OR NEW.local_reference <> OLD.local_reference THEN
+        RAISE EXCEPTION 'Order payment attempt identity, amount and currency are immutable.'
+            USING ERRCODE = '23514';
+    END IF;
+
+    IF OLD.razorpay_order_id IS NOT NULL
+       AND NEW.razorpay_order_id IS DISTINCT FROM OLD.razorpay_order_id THEN
+        RAISE EXCEPTION 'Order payment attempt razorpay_order_id is immutable once set.'
+            USING ERRCODE = '23514';
+    END IF;
+
+    IF OLD.razorpay_payment_id IS NOT NULL
+       AND NEW.razorpay_payment_id IS DISTINCT FROM OLD.razorpay_payment_id THEN
+        RAISE EXCEPTION 'Order payment attempt razorpay_payment_id is immutable once set.'
+            USING ERRCODE = '23514';
+    END IF;
+
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_order_payment_attempt_immutable ON order_payment_attempts;
+CREATE TRIGGER trg_order_payment_attempt_immutable
+    BEFORE UPDATE OR DELETE ON order_payment_attempts
+    FOR EACH ROW EXECUTE FUNCTION guard_order_payment_attempt_mutation();
+
+-- 41. Order Payment Webhook Inbox (separate from subscription webhook inbox)
+CREATE TABLE IF NOT EXISTS order_payment_webhook_events (
+    id                   UUID         PRIMARY KEY DEFAULT uuid_generate_v4(),
+    provider_env         VARCHAR(8)   NOT NULL CHECK (provider_env IN ('test', 'live')),
+    razorpay_event_id    VARCHAR(120) NOT NULL CHECK (char_length(btrim(razorpay_event_id)) >= 1),
+    event_name           VARCHAR(80)  NOT NULL,
+    entity_payment_id    VARCHAR(80)  NULL,
+    entity_order_id      VARCHAR(80)  NULL,
+    event_created_at     BIGINT       NULL,
+    verified_payload     JSONB        NOT NULL,
+    signature_verified   BOOLEAN      NOT NULL DEFAULT true CHECK (signature_verified = true),
+    processing_status    VARCHAR(24)  NOT NULL DEFAULT 'PENDING'
+                         CHECK (processing_status IN (
+                             'PENDING',
+                             'PROCESSING',
+                             'RETRYING',
+                             'PROCESSED',
+                             'IGNORED_UNKNOWN',
+                             'TERMINAL_FAILED'
+                         )),
+    processing_attempts  INT          NOT NULL DEFAULT 0 CHECK (processing_attempts >= 0),
+    max_attempts         INT          NOT NULL DEFAULT 5 CHECK (max_attempts >= 1),
+    locked_by            VARCHAR(100) NULL,
+    lease_expires_at     TIMESTAMPTZ  NULL,
+    next_attempt_at      TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    last_error           TEXT         NULL,
+    received_at          TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    processed_at         TIMESTAMPTZ  NULL,
+    updated_at           TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_order_payment_webhook_env_event_id UNIQUE (provider_env, razorpay_event_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_order_payment_webhook_worker_queue
+    ON order_payment_webhook_events (processing_status, next_attempt_at ASC, received_at ASC, id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_order_payment_webhook_order_id
+    ON order_payment_webhook_events (provider_env, entity_order_id)
+    WHERE entity_order_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_order_payment_webhook_payment_id
+    ON order_payment_webhook_events (provider_env, entity_payment_id)
+    WHERE entity_payment_id IS NOT NULL;
+
+-- =========================================================
+-- Phase 2.4C: Simulated Third-Party Delivery Experience
+-- INTERNAL DEMONSTRATION ONLY - no real courier provider is contacted.
+-- =========================================================
+
+CREATE SEQUENCE IF NOT EXISTS delivery_simulation_reference_seq
+    START WITH 1
+    INCREMENT BY 1;
+
+CREATE TABLE IF NOT EXISTS delivery_simulations (
+    id                       UUID         PRIMARY KEY DEFAULT uuid_generate_v4(),
+    order_id                 UUID         NOT NULL,
+    store_id                 UUID         NOT NULL,
+    buyer_id                 UUID         NOT NULL,
+    partner_name             VARCHAR(120) NOT NULL DEFAULT 'StreetVerse Demo Logistics',
+    partner_reference        VARCHAR(40)  NOT NULL,
+    service_type             VARCHAR(40)  NOT NULL DEFAULT 'LOCAL_DELIVERY',
+    assignment_type          VARCHAR(20)  NOT NULL DEFAULT 'SIMULATED'
+                             CHECK (assignment_type IN ('SIMULATED')),
+    status                   VARCHAR(32)  NOT NULL DEFAULT 'PARTNER_ASSIGNED'
+                             CHECK (status IN (
+                                 'PARTNER_ASSIGNED',
+                                 'PICKED_UP',
+                                 'OUT_FOR_DELIVERY',
+                                 'DELIVERED',
+                                 'DELIVERY_EXCEPTION',
+                                 'CANCELLED'
+                             )),
+    is_simulation            BOOLEAN      NOT NULL DEFAULT true,
+    exception_code           VARCHAR(40)  NULL,
+    exception_reason         TEXT         NULL,
+    exception_previous_status VARCHAR(32) NULL
+                             CHECK (exception_previous_status IS NULL OR exception_previous_status IN (
+                                 'PARTNER_ASSIGNED',
+                                 'PICKED_UP',
+                                 'OUT_FOR_DELIVERY'
+                             )),
+    ready_for_pickup_at      TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    partner_assigned_at      TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    picked_up_at             TIMESTAMPTZ  NULL,
+    out_for_delivery_at      TIMESTAMPTZ  NULL,
+    delivered_at             TIMESTAMPTZ  NULL,
+    exception_at             TIMESTAMPTZ  NULL,
+    exception_resolved_at    TIMESTAMPTZ  NULL,
+    cancelled_at             TIMESTAMPTZ  NULL,
+    created_at               TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at               TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_delivery_simulation_order_store FOREIGN KEY (order_id, store_id)
+        REFERENCES buyer_orders(id, store_id) ON DELETE RESTRICT,
+    CONSTRAINT chk_delivery_simulation_partner_reference CHECK (
+        partner_reference ~ '^SV-DEMO-[0-9]{4,}$'
+    ),
+    CONSTRAINT uq_delivery_simulation_partner_reference UNIQUE (partner_reference),
+    CONSTRAINT uq_delivery_simulation_order UNIQUE (order_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_delivery_simulations_status_updated
+    ON delivery_simulations (status, updated_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_delivery_simulations_store_created
+    ON delivery_simulations (store_id, created_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_delivery_simulations_created
+    ON delivery_simulations (created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS delivery_simulation_events (
+    id                     UUID         PRIMARY KEY DEFAULT uuid_generate_v4(),
+    delivery_simulation_id UUID         NOT NULL REFERENCES delivery_simulations(id) ON DELETE RESTRICT,
+    event_sequence         INT          NOT NULL CHECK (event_sequence >= 1),
+    previous_status        VARCHAR(32)  NULL CHECK (previous_status IS NULL OR previous_status IN (
+                               'READY_FOR_PICKUP',
+                               'PARTNER_ASSIGNED',
+                               'PICKED_UP',
+                               'OUT_FOR_DELIVERY',
+                               'DELIVERED',
+                               'DELIVERY_EXCEPTION',
+                               'CANCELLED'
+                           )),
+    new_status             VARCHAR(32)  NOT NULL CHECK (new_status IN (
+                               'READY_FOR_PICKUP',
+                               'PARTNER_ASSIGNED',
+                               'PICKED_UP',
+                               'OUT_FOR_DELIVERY',
+                               'DELIVERED',
+                               'DELIVERY_EXCEPTION',
+                               'CANCELLED'
+                           )),
+    actor_type             VARCHAR(20)  NOT NULL CHECK (actor_type IN ('SYSTEM', 'SELLER', 'ADMIN')),
+    actor_reference        UUID         NULL,
+    reason                 TEXT         NULL,
+    metadata               JSONB        NOT NULL DEFAULT '{}'::jsonb,
+    created_at             TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_delivery_simulation_event_sequence
+    ON delivery_simulation_events (delivery_simulation_id, event_sequence);
+
+CREATE INDEX IF NOT EXISTS idx_delivery_simulation_events_timeline
+    ON delivery_simulation_events (delivery_simulation_id, event_sequence ASC);
+
+CREATE OR REPLACE FUNCTION guard_delivery_simulation_event_mutation()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        RAISE EXCEPTION 'Delivery simulation event history is immutable and cannot be deleted.'
+            USING ERRCODE = '23514';
+    END IF;
+
+    RAISE EXCEPTION 'Delivery simulation event history is immutable and cannot be modified.'
+        USING ERRCODE = '23514';
+
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_delivery_simulation_event_immutable ON delivery_simulation_events;
+CREATE TRIGGER trg_delivery_simulation_event_immutable
+    BEFORE UPDATE OR DELETE ON delivery_simulation_events
+    FOR EACH ROW EXECUTE FUNCTION guard_delivery_simulation_event_mutation();

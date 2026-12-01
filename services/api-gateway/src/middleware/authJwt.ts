@@ -22,7 +22,9 @@ export type AdminPermission =
   | 'KYC_QUEUE_READ'
   | 'KYC_SUBMISSION_READ'
   | 'KYC_REVIEW_DECIDE'
-  | 'STORE_COMPLIANCE_MANAGE';
+  | 'STORE_COMPLIANCE_MANAGE'
+  | 'SUBSCRIPTION_PLAN_MANAGE'
+  | 'DELIVERY_SIMULATION_MANAGE';
 
 export const ADMIN_ROLE_PERMISSIONS: Record<AdminRole, readonly AdminPermission[]> = {
   ADMIN: [
@@ -30,6 +32,8 @@ export const ADMIN_ROLE_PERMISSIONS: Record<AdminRole, readonly AdminPermission[
     'KYC_SUBMISSION_READ',
     'KYC_REVIEW_DECIDE',
     'STORE_COMPLIANCE_MANAGE',
+    'SUBSCRIPTION_PLAN_MANAGE',
+    'DELIVERY_SIMULATION_MANAGE',
   ],
 };
 

@@ -79,5 +79,22 @@ venv/
 # TypeScript incremental build cache
 *.tsbuildinfo
 
-# Reports
+# Test, Playwright & coverage outputs
+coverage/
+.nyc_output/
+.pytest_cache/
+playwright-report/
+test-results/
+blob-report/
+playwright/.cache/
+
+# Local Vercel CLI & IDE agent worktree artifacts
+.vercel/
+.kilo/
+
+# Temporary files
+tmp/
+*.tmp
+
+# Reports (keep tracked documentation in reports/, ignore temporary exports only)
 

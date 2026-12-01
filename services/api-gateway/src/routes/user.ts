@@ -185,5 +185,43 @@ export function createUserRouter(
     }
   });
 
+  /**
+   * Update Buyer Home Address
+   * Stores user's primary address in Customer DB `users.home_address` cleanly.
+   */
+  router.patch('/address', async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const userId = req.auth?.sub;
+      if (!userId) {
+        return res.status(401).json({ error: 'Authentication required.' });
+      }
+      const rawAddress = (req.body as { address?: unknown })?.address;
+      if (typeof rawAddress !== 'string' || rawAddress.trim().length < 3 || rawAddress.trim().length > 500) {
+        return res.status(400).json({ error: 'Address must be between 3 and 500 characters.' });
+      }
+      const cleanAddress = rawAddress.trim();
+      const updateResult = await customerPool.query(
+        'UPDATE users SET home_address = $1, updated_at = CURRENT_TIMESTAMP WHERE id = $2 RETURNING id, full_name, email, phone, home_address',
+        [cleanAddress, userId]
+      );
+      if (updateResult.rows.length === 0) {
+        return res.status(404).json({ error: 'User not found.' });
+      }
+      const u = updateResult.rows[0];
+      return res.status(200).json({
+        success: true,
+        user: {
+          id: u.id,
+          fullName: u.full_name,
+          email: u.email,
+          phone: u.phone,
+          address: u.home_address
+        }
+      });
+    } catch (err: any) {
+      return handleUserRouteError(res, 'Update Address', err);
+    }
+  });
+
   return router;
 }

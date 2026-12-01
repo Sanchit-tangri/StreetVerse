@@ -161,37 +161,83 @@ ALTER TABLE owner_notification_events
 
 DO $$
 DECLARE
-    chk_name TEXT;
+    req_vals TEXT[] := ARRAY[
+        'ONBOARDING_APPROVED',
+        'ONBOARDING_MORE_INFO_REQUIRED',
+        'ONBOARDING_REJECTED',
+        'COMPLIANCE_WARNING_ISSUED',
+        'COMPLIANCE_WARNING_RESPONSE_SUBMITTED',
+        'COMPLIANCE_WARNING_RESOLVED',
+        'COMPLIANCE_WARNING_ESCALATED',
+        'COMPLIANCE_STORE_SUSPENDED',
+        'COMPLIANCE_SUSPENSION_RESPONSE_SUBMITTED',
+        'COMPLIANCE_STORE_REACTIVATED'
+    ];
+    existing_vals TEXT[];
+    merged_vals   TEXT[];
+    missing_cnt   INT;
+    unnamed_cnt   INT;
+    drop_row      RECORD;
+    list_sql      TEXT;
 BEGIN
-    SELECT c.conname INTO chk_name
+    SELECT ARRAY(
+        SELECT DISTINCT m[1]
+        FROM pg_constraint c,
+             LATERAL regexp_matches(pg_get_constraintdef(c.oid), '''([A-Z][A-Z0-9_]+)''', 'g') AS m
+        WHERE c.conrelid = 'owner_notification_events'::regclass
+          AND c.contype = 'c'
+          AND (
+              c.conname = 'chk_owner_notification_event_type'
+              OR (
+                  pg_get_constraintdef(c.oid) LIKE '%event_type%'
+                  AND pg_get_constraintdef(c.oid) LIKE '%ONBOARDING_%'
+              )
+          )
+    ) INTO existing_vals;
+
+    SELECT COUNT(*) INTO missing_cnt
+    FROM unnest(req_vals) AS r(v)
+    WHERE NOT (r.v = ANY(COALESCE(existing_vals, ARRAY[]::text[])));
+
+    SELECT COUNT(*) INTO unnamed_cnt
     FROM pg_constraint c
     WHERE c.conrelid = 'owner_notification_events'::regclass
       AND c.contype = 'c'
-      AND pg_get_constraintdef(c.oid) LIKE '%ONBOARDING_APPROVED%'
-    LIMIT 1;
+      AND pg_get_constraintdef(c.oid) LIKE '%event_type%'
+      AND pg_get_constraintdef(c.oid) LIKE '%ONBOARDING_%'
+      AND c.conname <> 'chk_owner_notification_event_type';
 
-    IF chk_name IS NOT NULL THEN
-        EXECUTE format('ALTER TABLE owner_notification_events DROP CONSTRAINT %I', chk_name);
-    END IF;
-
-    IF NOT EXISTS (
+    IF missing_cnt > 0 OR unnamed_cnt > 0 OR NOT EXISTS (
         SELECT 1 FROM pg_constraint
         WHERE conrelid = 'owner_notification_events'::regclass
           AND conname = 'chk_owner_notification_event_type'
     ) THEN
-        ALTER TABLE owner_notification_events
-            ADD CONSTRAINT chk_owner_notification_event_type
-            CHECK (event_type IN (
-                'ONBOARDING_APPROVED',
-                'ONBOARDING_MORE_INFO_REQUIRED',
-                'ONBOARDING_REJECTED',
-                'COMPLIANCE_WARNING_ISSUED',
-                'COMPLIANCE_WARNING_RESPONSE_SUBMITTED',
-                'COMPLIANCE_WARNING_RESOLVED',
-                'COMPLIANCE_WARNING_ESCALATED',
-                'COMPLIANCE_STORE_SUSPENDED',
-                'COMPLIANCE_SUSPENSION_RESPONSE_SUBMITTED',
-                'COMPLIANCE_STORE_REACTIVATED'
-            ));
+        SELECT ARRAY(
+            SELECT DISTINCT val
+            FROM unnest(COALESCE(existing_vals, ARRAY[]::text[]) || req_vals) AS t(val)
+            ORDER BY val
+        ) INTO merged_vals;
+
+        FOR drop_row IN
+            SELECT c.conname
+            FROM pg_constraint c
+            WHERE c.conrelid = 'owner_notification_events'::regclass
+              AND c.contype = 'c'
+              AND (
+                  c.conname = 'chk_owner_notification_event_type'
+                  OR (
+                      pg_get_constraintdef(c.oid) LIKE '%event_type%'
+                      AND pg_get_constraintdef(c.oid) LIKE '%ONBOARDING_%'
+                  )
+              )
+        LOOP
+            EXECUTE format('ALTER TABLE owner_notification_events DROP CONSTRAINT %I', drop_row.conname);
+        END LOOP;
+
+        SELECT string_agg(quote_literal(v), ', ') INTO list_sql FROM unnest(merged_vals) AS v;
+        EXECUTE format(
+            'ALTER TABLE owner_notification_events ADD CONSTRAINT chk_owner_notification_event_type CHECK (event_type IN (%s))',
+            list_sql
+        );
     END IF;
 END $$;

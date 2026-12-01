@@ -2,10 +2,30 @@ import React, { useState, useEffect, useCallback } from 'react';
 import Head from 'next/head';
 import Link from 'next/link';
 import { useRouter } from 'next/router';
+import {
+  Bell,
+  Boxes,
+  CheckCircle2,
+  CreditCard,
+  Home,
+  LogOut,
+  Package,
+  ShieldAlert,
+  ShieldCheck,
+  ShoppingBag,
+  Store
+} from 'lucide-react';
 import { SellerAuth } from '../components/auth/SellerAuth';
+import { AppearanceToggle } from '../components/common/AppearanceToggle';
+import { BrandLogo } from '../components/common/BrandLogo';
+import { SellerHomeWorkspace, SellerTabTarget } from '../components/seller/SellerHomeWorkspace';
 import { SellerOnboardingWorkspace } from '../components/onboarding/SellerOnboardingWorkspace';
 import { SellerComplianceWorkspace } from '../components/onboarding/SellerComplianceWorkspace';
 import { OwnerNotificationsWorkspace } from '../components/onboarding/OwnerNotificationsWorkspace';
+import { SellerCatalogueWorkspace } from '../components/catalogue/SellerCatalogueWorkspace';
+import { SellerInventoryWorkspace } from '../components/inventory/SellerInventoryWorkspace';
+import { SellerOrdersWorkspace } from '../components/orders/SellerOrdersWorkspace';
+import { SellerBillingWorkspace } from '../components/billing/SellerBillingWorkspace';
 import {
   resolveSellerKycDisplayStatus,
   SellerKycSubmission
@@ -29,7 +49,22 @@ import {
   getOnboardingStatusMeta
 } from '../utils/onboardingConstants';
 
-type SellerPortalTab = 'ONBOARDING' | 'COMPLIANCE' | 'NOTIFICATIONS';
+type SellerPortalTab = SellerTabTarget;
+
+const NAV_ITEMS: ReadonlyArray<{
+  id: SellerPortalTab;
+  label: string;
+  Icon: React.ComponentType<{ className?: string; 'aria-hidden'?: boolean | 'true' | 'false' }>;
+}> = [
+    { id: 'HOME', label: 'Home', Icon: Home },
+    { id: 'ORDERS', label: 'Orders', Icon: ShoppingBag },
+    { id: 'CATALOGUE', label: 'Products', Icon: Package },
+    { id: 'INVENTORY', label: 'Inventory', Icon: Boxes },
+    { id: 'ONBOARDING', label: 'Store Profile', Icon: Store },
+    { id: 'COMPLIANCE', label: 'Compliance', Icon: ShieldAlert },
+    { id: 'NOTIFICATIONS', label: 'Notifications', Icon: Bell },
+    { id: 'BILLING', label: 'Billing', Icon: CreditCard }
+  ];
 
 export default function SellerDashboard() {
   const router = useRouter();
@@ -42,12 +77,8 @@ export default function SellerDashboard() {
   >('unauthenticated');
   const [sessionError, setSessionError] = useState<string | null>(null);
   const [authChecked, setAuthChecked] = useState(false);
-  const [activeTab, setActiveTab] = useState<SellerPortalTab>('ONBOARDING');
+  const [activeTab, setActiveTab] = useState<SellerPortalTab>('HOME');
 
-  // Theme & Canvas
-  const [theme, setTheme] = useState<'light' | 'warm-beige' | 'sky-blue' | 'dark'>('light');
-
-  // Live backend summary indicators for header & KPI cards (zero fabricated metrics)
   const [onboardingStatus, setOnboardingStatus] = useState<string | null>(null);
   const [submissionsCount, setSubmissionsCount] = useState<number>(0);
   const [serverConfirmedSubmissions, setServerConfirmedSubmissions] = useState<SellerKycSubmission[]>([]);
@@ -55,45 +86,33 @@ export default function SellerDashboard() {
 
   const API_URL = resolveSellerApiUrl();
 
-  // Apply theme classes
-  useEffect(() => {
-    const root = document.documentElement;
-    const body = document.body;
-    body.classList.remove('theme-warm-beige', 'theme-sky-blue', 'dark');
-
-    if (theme === 'dark') {
-      root.classList.add('dark');
-      body.classList.add('dark');
-      body.style.backgroundColor = '#090D16';
-    } else if (theme === 'warm-beige') {
-      root.classList.remove('dark');
-      body.classList.add('theme-warm-beige');
-      body.style.backgroundColor = '#F7F4EA';
-    } else if (theme === 'sky-blue') {
-      root.classList.remove('dark');
-      body.classList.add('theme-sky-blue');
-      body.style.backgroundColor = '#EBF4FF';
-    } else {
-      root.classList.remove('dark');
-      body.style.backgroundColor = '#faf8ff';
-    }
-  }, [theme]);
-
-  // Honor deep link query params (`?tab=ONBOARDING|COMPLIANCE|NOTIFICATIONS&storeId=...`)
   useEffect(() => {
     if (!router.isReady) return;
     const rawTab = typeof router.query.tab === 'string' ? router.query.tab.toUpperCase() : '';
-    if (rawTab === 'ONBOARDING' || rawTab === 'COMPLIANCE' || rawTab === 'NOTIFICATIONS') {
+    if (
+      rawTab === 'HOME' ||
+      rawTab === 'ONBOARDING' ||
+      rawTab === 'COMPLIANCE' ||
+      rawTab === 'NOTIFICATIONS' ||
+      rawTab === 'CATALOGUE' ||
+      rawTab === 'INVENTORY' ||
+      rawTab === 'ORDERS' ||
+      rawTab === 'BILLING'
+    ) {
       setActiveTab(rawTab);
     }
+  }, [router.isReady, router.query.tab]);
+
+  useEffect(() => {
+    if (!router.isReady) return;
     const rawStoreId = typeof router.query.storeId === 'string' ? router.query.storeId : '';
-    if (rawStoreId && authorizedStores.length > 0 && activeStore?.id !== rawStoreId) {
+    if (rawStoreId && authorizedStores.length > 0) {
       const switched = switchSelectedSellerStore(authorizedStores, rawStoreId);
       if (switched) {
         setActiveStore(switched);
       }
     }
-  }, [router.isReady, router.query.tab, router.query.storeId, authorizedStores, activeStore?.id]);
+  }, [router.isReady, router.query.storeId, authorizedStores]);
 
   const refreshSellerSession = useCallback(async () => {
     const result = await hydrateSellerSession({ apiUrl: API_URL });
@@ -151,7 +170,6 @@ export default function SellerDashboard() {
     setSessionError(typeof notice === 'string' && notice.trim().length > 0 ? notice : null);
   }, []);
 
-  // Load initial unread notifications & store onboarding summary for header/KPI badges
   useEffect(() => {
     if (sessionStatus !== 'authenticated' || !authToken || !activeStore) return;
     let cancelled = false;
@@ -223,29 +241,23 @@ export default function SellerDashboard() {
 
   if (!authChecked) {
     return (
-      <div className="min-h-screen bg-surface flex items-center justify-center font-body-md text-on-surface">
-        <div className="flex items-center gap-2">
-          <span className="material-symbols-outlined text-primary animate-spin">progress_activity</span>
-          <span>Loading StreetVerse Merchant Portal...</span>
-        </div>
+      <div className="min-h-screen bg-surface flex items-center justify-center text-sm text-on-surface">
+        <span>Loading Store Workspace...</span>
       </div>
     );
   }
 
   if (sessionStatus === 'service_unavailable') {
     return (
-      <div className="min-h-screen bg-surface flex items-center justify-center p-6 font-body-md text-on-surface">
-        <div className="max-w-md w-full bg-surface-container-lowest rounded-2xl border border-surface-container p-6 shadow-sm flex flex-col gap-4 text-center">
-          <span className="material-symbols-outlined text-3xl text-error mx-auto">cloud_off</span>
-          <h2 className="font-headline-sm text-headline-sm font-bold">
-            Seller Session Check Unavailable
-          </h2>
-          <p className="font-body-sm text-body-sm text-on-surface-variant">
-            {sessionError || 'Unable to verify your seller session right now. Your token has been preserved.'}
+      <div className="min-h-screen bg-surface flex items-center justify-center p-6 text-on-surface">
+        <div className="max-w-md w-full bg-surface-container-lowest rounded-2xl border border-outline-variant p-6 shadow-sm flex flex-col gap-4 text-center">
+          <h2 className="font-display text-lg font-bold">Store connection unavailable</h2>
+          <p className="text-sm text-on-surface-variant">
+            {sessionError || 'Unable to verify your store session right now. Your session is preserved.'}
           </p>
-          <div className="flex flex-col sm:flex-row gap-2 justify-center mt-2">
+          <div className="flex flex-col sm:flex-row gap-2 justify-center mt-1">
             <button
-              className="px-4 py-2 rounded-xl bg-primary text-on-primary font-label-md font-bold"
+              className="min-h-[42px] px-4 py-2 rounded-xl bg-primary text-on-primary text-sm font-semibold"
               onClick={() => {
                 setAuthChecked(false);
                 void refreshSellerSession();
@@ -255,7 +267,7 @@ export default function SellerDashboard() {
               Retry Connection
             </button>
             <button
-              className="px-4 py-2 rounded-xl bg-surface-container text-on-surface font-label-md font-semibold"
+              className="min-h-[42px] px-4 py-2 rounded-xl border border-outline-variant bg-surface-container-low text-on-surface text-sm font-medium"
               onClick={() => handleLogout()}
               type="button"
             >
@@ -269,47 +281,46 @@ export default function SellerDashboard() {
 
   if (sessionStatus === 'unauthenticated' || !sellerAccount || !authToken) {
     return (
-      <div>
-        <SellerAuth
-          sessionNotice={sessionError}
-          onAuthSuccess={(session) => {
-            setSellerAccount(session.sellerAccount);
-            setAuthorizedStores(session.stores);
-            setActiveStore(session.activeStore);
-            setAuthToken(session.token);
-            setSessionStatus(session.status);
-            setSessionError(null);
-          }}
-        />
-        <div className="fixed bottom-4 right-4 z-40">
-          <Link
-            href="/admin"
-            className="px-3.5 py-2 rounded-xl bg-surface-container-lowest/95 border border-surface-container shadow-md text-xs font-bold text-on-surface hover:border-primary flex items-center gap-1.5"
-          >
-            <span className="material-symbols-outlined text-sm text-primary">admin_panel_settings</span>
-            <span>Admin Operations Portal</span>
-          </Link>
-        </div>
+      <div className="min-h-screen bg-surface text-on-surface flex flex-col">
+        <header className="w-full border-b border-outline-variant bg-surface-container-lowest">
+          <div className="max-w-5xl mx-auto px-4 sm:px-6 h-16 flex items-center justify-between gap-3">
+            <BrandLogo subtitle="Store Workspace" />
+            <AppearanceToggle />
+          </div>
+        </header>
+        <main className="flex-1 flex items-center justify-center px-4 py-8 sm:py-12">
+          <SellerAuth
+            sessionNotice={sessionError}
+            onAuthSuccess={(session) => {
+              setSellerAccount(session.sellerAccount);
+              setAuthorizedStores(session.stores);
+              setActiveStore(session.activeStore);
+              setAuthToken(session.token);
+              setSessionStatus(session.status);
+              setSessionError(null);
+            }}
+          />
+        </main>
       </div>
     );
   }
 
   if (sessionStatus === 'no_stores' || !activeStore) {
     return (
-      <div className="min-h-screen bg-surface flex items-center justify-center p-6 font-body-md text-on-surface">
-        <div className="max-w-lg w-full bg-surface-container-lowest rounded-2xl border border-surface-container p-6 shadow-sm flex flex-col gap-4">
-          <div className="flex items-center gap-2 text-primary">
-            <span className="material-symbols-outlined text-2xl">storefront</span>
-            <h2 className="font-headline-sm text-headline-sm font-bold text-on-surface">
+      <div className="min-h-screen bg-surface flex items-center justify-center p-6 text-on-surface">
+        <div className="max-w-lg w-full bg-surface-container-lowest rounded-2xl border border-outline-variant p-6 shadow-sm flex flex-col gap-4">
+          <div className="flex items-center gap-2.5 text-primary">
+            <Store className="w-6 h-6" aria-hidden="true" />
+            <h2 className="font-display text-lg font-bold text-on-surface">
               No Authorized Stores Assigned
             </h2>
           </div>
-          <p className="font-body-sm text-body-sm text-on-surface-variant">
-            Signed in as <strong>{sellerAccount.email}</strong>, but this seller account currently has no active store memberships. Contact your store owner or administrator to assign store access.
+          <p className="text-sm text-on-surface-variant">
+            Signed in as <strong className="text-on-surface">{sellerAccount.email}</strong>, but this account has no active store memberships yet.
           </p>
           <div className="flex flex-wrap gap-2">
             <button
-              className="px-4 py-2 rounded-xl bg-primary text-on-primary font-label-md font-bold"
+              className="min-h-[42px] px-4 py-2 rounded-xl bg-primary text-on-primary text-sm font-semibold"
               onClick={() => {
                 setAuthChecked(false);
                 void refreshSellerSession();
@@ -319,7 +330,7 @@ export default function SellerDashboard() {
               Refresh Store Memberships
             </button>
             <button
-              className="px-4 py-2 rounded-xl bg-error/10 text-error font-label-md font-semibold"
+              className="min-h-[42px] px-4 py-2 rounded-xl bg-error-container text-on-error-container text-sm font-semibold"
               onClick={() => handleLogout()}
               type="button"
             >
@@ -339,144 +350,78 @@ export default function SellerDashboard() {
   const isApprovedByServer = onboardingStatus === 'APPROVED';
 
   return (
-    <div className="bg-surface font-body-md text-body-md text-on-surface min-h-screen flex flex-col selection:bg-primary-container selection:text-on-primary">
+    <div className="bg-surface text-on-surface min-h-screen flex flex-col">
       <Head>
-        <title>{activeStore.businessName} — StreetVerse Merchant Portal</title>
-        <meta
-          name="description"
-          content="Manage physical store onboarding, KYC verification documents, compliance warnings, and owner notifications."
-        />
+        <title>{activeStore.businessName} — StreetVerse Store Portal</title>
       </Head>
 
-      {/* Top Command Bar */}
-      <header className="fixed top-0 left-0 w-full z-50 bg-surface/85 backdrop-blur-xl shadow-[0_1px_8px_rgba(0,0,0,0.04)] border-b border-surface-container">
-        <div className="h-20 w-full max-w-7xl mx-auto px-margin-mobile lg:px-margin flex items-center justify-between gap-space-md">
-          <div className="flex items-center gap-space-md min-w-0">
-            <div className="w-9 h-9 rounded-xl bg-primary text-on-primary flex items-center justify-center shrink-0">
-              <span className="material-symbols-outlined text-xl">storefront</span>
-            </div>
-            <div className="min-w-0">
-              <div className="flex items-center gap-2 flex-wrap">
-                <h1 className="font-headline-sm text-headline-sm font-bold text-on-surface tracking-tight truncate">
-                  {activeStore.businessName}
-                </h1>
-                <span className="bg-secondary-container text-on-secondary-container px-2 py-0.5 rounded-full font-label-sm text-label-sm font-bold">
-                  {formatCategoryLabel(activeStore.category)}
-                </span>
-                <span
-                  className={`px-2 py-0.5 rounded-full font-label-sm text-label-sm font-bold ${
-                    activeStore.role === 'OWNER'
-                      ? 'bg-primary/15 text-primary'
-                      : 'bg-surface-container text-on-surface-variant'
-                  }`}
-                >
-                  Role: {activeStore.role}
-                </span>
-              </div>
-              <p className="font-label-sm text-label-sm text-outline truncate">
-                Store ID: #{activeStore.id} • {sellerAccount.email}
-              </p>
-            </div>
+      {/* Top Store Header */}
+      <header className="sticky top-0 left-0 w-full z-40 bg-surface-container-lowest border-b border-outline-variant">
+        <div className="min-h-16 py-2.5 w-full max-w-7xl mx-auto px-4 sm:px-6 flex flex-wrap items-center justify-between gap-3">
+          <div className="flex items-center gap-3 min-w-0">
+            <BrandLogo subtitle={activeStore.businessName} size="sm" />
+            <span className="hidden sm:inline-flex items-center px-2.5 py-0.5 rounded-lg bg-surface-container text-xs font-medium text-on-surface-variant">
+              {formatCategoryLabel(activeStore.category)}
+            </span>
+            <span className="hidden md:inline-flex items-center px-2.5 py-0.5 rounded-lg bg-primary/10 text-primary text-xs font-semibold">
+              {activeStore.role === 'OWNER' ? 'Owner' : 'Staff'}
+            </span>
           </div>
 
-          <div className="flex items-center gap-space-sm shrink-0">
-            {/* Unread Notifications Button */}
+          <div className="flex items-center gap-2 shrink-0">
             <button
               type="button"
               onClick={() => setActiveTab('NOTIFICATIONS')}
-              className="relative px-3 py-1.5 rounded-xl bg-surface-container-low hover:bg-surface-container border border-surface-container text-xs font-bold text-on-surface flex items-center gap-1.5"
-              title="Owner Onboarding & Compliance Notifications"
+              className="min-h-[40px] px-3 py-1.5 rounded-lg bg-surface-container-low hover:bg-surface-container border border-outline-variant text-sm font-medium text-on-surface inline-flex items-center gap-1.5"
+              title="Store notifications"
             >
-              <span className="material-symbols-outlined text-base text-primary">notifications</span>
+              <Bell className="w-4 h-4 text-primary shrink-0" aria-hidden="true" />
               <span className="hidden sm:inline">Alerts</span>
               {unreadAlertsCount > 0 && (
-                <span className="px-1.5 py-0.2 rounded-full bg-error text-on-error text-[10px] font-bold">
+                <span className="px-1.5 py-0.5 rounded-full bg-error text-on-error text-xs font-bold tabular-nums">
                   {unreadAlertsCount}
                 </span>
               )}
             </button>
 
-            {/* Theme Dots */}
-            <div className="hidden md:flex items-center bg-surface-container-low p-space-2xs rounded-full gap-space-2xs">
-              <button
-                className={`w-6 h-6 rounded-full flex items-center justify-center transition-transform ${
-                  theme === 'light' ? 'bg-surface shadow-xs scale-110' : 'hover:bg-surface-container'
-                }`}
-                onClick={() => setTheme('light')}
-                title="Light Default"
-                type="button"
-              >
-                <span className="w-2.5 h-2.5 rounded-full bg-amber-400" />
-              </button>
-              <button
-                className={`w-6 h-6 rounded-full flex items-center justify-center transition-transform ${
-                  theme === 'dark' ? 'bg-surface shadow-xs scale-110' : 'hover:bg-surface-container'
-                }`}
-                onClick={() => setTheme('dark')}
-                title="Noir Canvas"
-                type="button"
-              >
-                <span className="w-2.5 h-2.5 rounded-full bg-slate-900" />
-              </button>
-              <button
-                className={`w-6 h-6 rounded-full flex items-center justify-center transition-transform ${
-                  theme === 'warm-beige' ? 'bg-surface shadow-xs scale-110' : 'hover:bg-surface-container'
-                }`}
-                onClick={() => setTheme('warm-beige')}
-                title="Warm Beige"
-                type="button"
-              >
-                <span className="w-2.5 h-2.5 rounded-full bg-amber-700" />
-              </button>
-              <button
-                className={`w-6 h-6 rounded-full flex items-center justify-center transition-transform ${
-                  theme === 'sky-blue' ? 'bg-surface shadow-xs scale-110' : 'hover:bg-surface-container'
-                }`}
-                onClick={() => setTheme('sky-blue')}
-                title="Sky Blue"
-                type="button"
-              >
-                <span className="w-2.5 h-2.5 rounded-full bg-sky-400" />
-              </button>
-            </div>
+            <AppearanceToggle compact />
 
             <Link
               href="/admin"
-              className="hidden lg:flex items-center gap-1 px-2.5 py-1.5 rounded-xl bg-surface-container-low hover:bg-surface-container text-xs font-bold text-on-surface-variant"
+              className="hidden lg:inline-flex items-center gap-1.5 min-h-[40px] px-3 py-1.5 rounded-lg bg-surface-container-low hover:bg-surface-container border border-outline-variant text-xs font-semibold text-on-surface-variant"
             >
-              <span className="material-symbols-outlined text-sm text-primary">admin_panel_settings</span>
+              <ShieldCheck className="w-4 h-4 text-primary" aria-hidden="true" />
               <span>Admin Portal</span>
             </Link>
 
             <button
-              className="flex items-center gap-1 px-space-sm py-space-xs rounded-xl bg-error/10 hover:bg-error/20 text-error font-label-md text-label-md font-semibold transition-colors"
+              className="min-h-[40px] px-3 py-1.5 rounded-lg bg-error-container hover:opacity-90 text-on-error-container text-sm font-semibold inline-flex items-center gap-1.5"
               onClick={() => handleLogout()}
               type="button"
             >
-              <span className="material-symbols-outlined text-base">logout</span>
-              <span>Sign Out</span>
+              <LogOut className="w-4 h-4" aria-hidden="true" />
+              <span className="hidden sm:inline">Sign Out</span>
             </button>
           </div>
         </div>
       </header>
 
-      {/* Main Content */}
-      <main className="w-full pt-28 bg-surface flex-1">
-        <div className="w-full max-w-7xl mx-auto px-margin-mobile lg:px-margin flex flex-col gap-space-lg">
-          {/* Utility Control Strip */}
-          <div className="flex flex-wrap items-center justify-between gap-space-sm bg-surface-container-low rounded-xl px-space-md py-space-sm shadow-xs border border-surface-container">
-            <div className="flex items-center gap-space-md flex-wrap">
-              <div className="flex items-center gap-2">
+      <main className="w-full min-w-0 flex-1 py-6">
+        <div className="w-full min-w-0 max-w-7xl mx-auto px-4 sm:px-6 flex flex-col gap-5">
+          {/* Store Context Strip */}
+          <div className="flex flex-wrap items-center justify-between gap-3 bg-surface-container-lowest rounded-xl px-4 py-3 border border-outline-variant min-w-0">
+            <div className="flex flex-wrap items-center gap-4 min-w-0 w-full sm:w-auto">
+              <div className="flex items-center gap-2 min-w-0 w-full sm:w-auto">
                 <label
                   htmlFor="seller-store-selector"
-                  className="font-label-sm text-label-sm text-outline font-semibold uppercase"
+                  className="text-xs font-semibold text-on-surface-variant shrink-0"
                 >
-                  Active Store:
+                  Managing store:
                 </label>
                 <select
                   id="seller-store-selector"
                   aria-label="Select Authorized Store"
-                  className="bg-surface-container-lowest border border-surface-container rounded-lg px-2.5 py-1 font-label-sm text-label-sm font-semibold text-on-surface outline-none focus:ring-2 focus:ring-primary/40"
+                  className="min-w-0 flex-1 sm:flex-initial max-w-full min-h-[40px] bg-surface-container-low border border-outline-variant rounded-lg px-3 py-1.5 text-sm font-semibold text-on-surface"
                   value={activeStore.id}
                   onChange={(e) => handleSelectStore(e.target.value)}
                 >
@@ -488,140 +433,69 @@ export default function SellerDashboard() {
                 </select>
               </div>
 
-              <div className="flex items-center gap-1.5">
-                <span className="font-label-sm text-label-sm text-outline font-semibold uppercase">Storefront Visibility:</span>
+              <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-on-surface-variant">
                 <span
-                  className={`px-2.5 py-1 rounded-full font-label-sm text-label-sm font-bold flex items-center gap-1.5 ${
-                    activeStore.isOpen
-                      ? 'bg-secondary text-on-secondary'
-                      : 'bg-surface-container-high text-outline'
-                  }`}
-                >
-                  <span className={`w-2 h-2 rounded-full ${activeStore.isOpen ? 'bg-white' : 'bg-outline'}`} />
-                  <span>{activeStore.isOpen ? 'OPEN' : 'NOT YET ACTIVE'}</span>
-                </span>
-              </div>
-
-              <div className="hidden sm:flex items-center gap-1 text-on-surface-variant font-label-sm text-label-sm">
-                <span className="material-symbols-outlined text-primary text-base">account_balance_wallet</span>
-                <span>
-                  UPI VPA: <strong>{activeStore.upiVpa || 'Not configured'}</strong>
-                </span>
-              </div>
-            </div>
-
-            <div
-              className={`flex items-center gap-1.5 font-label-sm text-label-sm font-semibold ${
-                isApprovedByServer ? 'text-secondary' : 'text-on-surface-variant'
-              }`}
-            >
-              <span className="material-symbols-outlined text-base">
-                {isApprovedByServer ? 'verified' : 'shield'}
+                  className={`w-2 h-2 rounded-full ${activeStore.isOpen ? 'bg-secondary' : 'bg-outline'}`}
+                  aria-hidden="true"
+                />
+                <span>{activeStore.isOpen ? 'Open to shoppers' : 'Storefront not yet active'}</span>
               </span>
-              <span>{statusMeta ? statusMeta.label : kycFallbackDisplay.headerLabel}</span>
+
+              <span className="hidden md:inline text-xs text-on-surface-variant">
+                UPI: <strong className="text-on-surface">{activeStore.upiVpa || 'Not set'}</strong>
+              </span>
+            </div>
+
+            <div className="flex items-center gap-1.5 text-xs font-semibold">
+              {isApprovedByServer ? (
+                <CheckCircle2 className="w-4 h-4 text-secondary shrink-0" aria-hidden="true" />
+              ) : (
+                <ShieldCheck className="w-4 h-4 text-on-surface-variant shrink-0" aria-hidden="true" />
+              )}
+              <span className={isApprovedByServer ? 'text-secondary' : 'text-on-surface-variant'}>
+                {statusMeta ? statusMeta.label : kycFallbackDisplay.headerLabel}
+              </span>
             </div>
           </div>
 
-          {/* Truthful Server-Derived Summary KPIs */}
-          <div className="grid grid-cols-2 md:grid-cols-4 gap-space-sm">
-            <div className="bg-surface-container-lowest p-space-md rounded-2xl border border-surface-container shadow-xs">
-              <div className="flex items-center justify-between text-outline mb-1">
-                <span className="font-label-sm text-label-sm">Verification Status</span>
-                <span className="material-symbols-outlined text-primary">verified_user</span>
-              </div>
-              <p className="font-headline-sm text-base font-bold text-on-surface">
-                {statusMeta ? statusMeta.label : kycFallbackDisplay.summaryLabel}
-              </p>
-              <p className="font-label-sm text-xs text-outline mt-1">
-                Authoritative Merchant DB state
-              </p>
-            </div>
+          {/* Shopkeeper Navigation Tabs */}
+          <nav
+            aria-label="Store sections"
+            className="flex items-center gap-1.5 bg-surface-container-low p-1.5 rounded-xl overflow-x-auto border border-outline-variant"
+          >
+            {NAV_ITEMS.map(({ id, label, Icon }) => {
+              const active = activeTab === id;
+              return (
+                <button
+                  key={id}
+                  type="button"
+                  aria-current={active ? 'page' : undefined}
+                  onClick={() => setActiveTab(id)}
+                  className={`shrink-0 whitespace-nowrap min-h-[40px] px-3.5 py-2 rounded-lg text-sm transition-colors inline-flex items-center gap-2 ${active
+                    ? 'bg-surface-container-lowest text-primary font-semibold shadow-xs'
+                    : 'text-on-surface-variant hover:text-on-surface font-medium'
+                    }`}
+                >
+                  <Icon className="w-4 h-4 shrink-0" aria-hidden={true} />
+                  <span>
+                    {id === 'NOTIFICATIONS' ? `${label} (${unreadAlertsCount})` : label}
+                  </span>
+                </button>
+              );
+            })}
+          </nav>
 
-            <div className="bg-surface-container-lowest p-space-md rounded-2xl border border-surface-container shadow-xs">
-              <div className="flex items-center justify-between text-outline mb-1">
-                <span className="font-label-sm text-label-sm">Store Role & Access</span>
-                <span className="material-symbols-outlined text-secondary">badge</span>
-              </div>
-              <p className="font-headline-sm text-base font-bold text-on-surface">{activeStore.role}</p>
-              <p className="font-label-sm text-xs text-on-surface-variant mt-1">
-                {allowKycManage
-                  ? 'Full Onboarding & Compliance Owner'
-                  : 'Staff operational access (Onboarding gated)'}
-              </p>
-            </div>
-
-            <div className="bg-surface-container-lowest p-space-md rounded-2xl border border-surface-container shadow-xs">
-              <div className="flex items-center justify-between text-outline mb-1">
-                <span className="font-label-sm text-label-sm">Submission Versions</span>
-                <span className="material-symbols-outlined text-primary">history</span>
-              </div>
-              <p className="font-headline-sm text-base font-bold text-on-surface">
-                {allowKycManage ? `${submissionsCount} Recorded` : 'Owner Only'}
-              </p>
-              <p className="font-label-sm text-xs text-outline mt-1">
-                Immutable application snapshots
-              </p>
-            </div>
-
-            <div className="bg-surface-container-lowest p-space-md rounded-2xl border border-surface-container shadow-xs">
-              <div className="flex items-center justify-between text-outline mb-1">
-                <span className="font-label-sm text-label-sm">Unread Owner Alerts</span>
-                <span className="material-symbols-outlined text-amber-600">notifications_active</span>
-              </div>
-              <p className="font-headline-sm text-base font-bold text-on-surface">
-                {unreadAlertsCount} Unread
-              </p>
-              <button
-                type="button"
-                onClick={() => setActiveTab('NOTIFICATIONS')}
-                className="font-label-sm text-xs text-primary font-semibold hover:underline mt-1"
-              >
-                Open Notification Center →
-              </button>
-            </div>
-          </div>
-
-          {/* Portal Section Tabs */}
-          <div className="flex items-center gap-space-2xs bg-surface-container-low p-space-2xs rounded-xl overflow-x-auto border border-surface-container">
-            <button
-              className={`px-space-md py-space-xs rounded-lg font-label-md text-label-md transition-all flex items-center gap-1.5 ${
-                activeTab === 'ONBOARDING'
-                  ? 'bg-surface-container-lowest text-primary font-bold shadow-xs'
-                  : 'text-on-surface-variant hover:text-on-surface font-semibold'
-              }`}
-              onClick={() => setActiveTab('ONBOARDING')}
-              type="button"
-            >
-              <span className="material-symbols-outlined text-base">verified</span>
-              <span>Store Onboarding & KYC</span>
-            </button>
-
-            <button
-              className={`px-space-md py-space-xs rounded-lg font-label-md text-label-md transition-all flex items-center gap-1.5 ${
-                activeTab === 'COMPLIANCE'
-                  ? 'bg-surface-container-lowest text-primary font-bold shadow-xs'
-                  : 'text-on-surface-variant hover:text-on-surface font-semibold'
-              }`}
-              onClick={() => setActiveTab('COMPLIANCE')}
-              type="button"
-            >
-              <span className="material-symbols-outlined text-base">gavel</span>
-              <span>Compliance & Warnings</span>
-            </button>
-
-            <button
-              className={`px-space-md py-space-xs rounded-lg font-label-md text-label-md transition-all flex items-center gap-1.5 ${
-                activeTab === 'NOTIFICATIONS'
-                  ? 'bg-surface-container-lowest text-primary font-bold shadow-xs'
-                  : 'text-on-surface-variant hover:text-on-surface font-semibold'
-              }`}
-              onClick={() => setActiveTab('NOTIFICATIONS')}
-              type="button"
-            >
-              <span className="material-symbols-outlined text-base">notifications</span>
-              <span>Owner Notifications ({unreadAlertsCount})</span>
-            </button>
-          </div>
+          {activeTab === 'HOME' && (
+            <SellerHomeWorkspace
+              apiUrl={API_URL}
+              token={authToken}
+              activeStore={activeStore}
+              onboardingStatus={onboardingStatus}
+              unreadAlertsCount={unreadAlertsCount}
+              onNavigateTab={setActiveTab}
+              onAuthExpired={handleLogout}
+            />
+          )}
 
           {activeTab === 'ONBOARDING' && (
             <SellerOnboardingWorkspace
@@ -659,23 +533,66 @@ export default function SellerDashboard() {
               onAuthExpired={handleLogout}
             />
           )}
+
+          {activeTab === 'CATALOGUE' && (
+            <SellerCatalogueWorkspace
+              apiUrl={API_URL}
+              token={authToken}
+              activeStore={activeStore}
+              onboardingStatus={onboardingStatus}
+              onNavigateTab={setActiveTab}
+              onAuthExpired={handleLogout}
+            />
+          )}
+
+          {activeTab === 'INVENTORY' && (
+            <SellerInventoryWorkspace
+              apiUrl={API_URL}
+              token={authToken}
+              activeStore={activeStore}
+              onNavigateTab={setActiveTab}
+              onAuthExpired={handleLogout}
+            />
+          )}
+
+          {activeTab === 'ORDERS' && (
+            <SellerOrdersWorkspace
+              apiUrl={API_URL}
+              token={authToken}
+              activeStore={activeStore}
+              onAuthExpired={handleLogout}
+              onOrderActionSuccess={() => {
+                void fetchAccountUnreadSummary({ apiUrl: API_URL, token: authToken }).then((res) => {
+                  if (res.ok && res.data) {
+                    setUnreadAlertsCount(res.data.unreadCount);
+                  }
+                });
+              }}
+            />
+          )}
+
+          {activeTab === 'BILLING' && (
+            <SellerBillingWorkspace
+              apiUrl={API_URL}
+              token={authToken}
+              activeStore={activeStore}
+              onAuthExpired={handleLogout}
+            />
+          )}
         </div>
       </main>
 
-      <footer className="w-full bg-surface-container-low py-space-xl mt-space-3xl border-t border-surface-container">
-        <div className="max-w-7xl mx-auto px-margin-mobile lg:px-margin flex flex-col md:flex-row items-center justify-between gap-space-md">
-          <div className="flex items-center gap-space-sm">
-            <span className="font-label-md text-label-md font-bold text-on-surface">
-              StreetVerse Merchant Operations
-            </span>
-            <span className="text-outline">•</span>
-            <Link href="/admin" className="font-label-sm text-label-sm text-primary hover:underline">
-              Admin Operations Portal
+      <footer className="w-full bg-surface-container-low py-6 mt-12 border-t border-outline-variant">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3 text-xs text-on-surface-variant">
+          <span className="font-semibold text-on-surface">StreetVerse Store Portal</span>
+          <div className="flex flex-wrap items-center gap-4">
+            <Link href="/login?workspace=seller" className="hover:text-primary font-medium">
+              Switch workspace
+            </Link>
+            <Link href="/admin" className="hover:text-primary font-medium">
+              Admin Portal
             </Link>
           </div>
-          <p className="font-body-sm text-body-sm text-on-surface-variant">
-            © 2026 StreetVerse Platform. Store-Scoped Verification & Compliance.
-          </p>
         </div>
       </footer>
     </div>

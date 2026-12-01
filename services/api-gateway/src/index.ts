@@ -4,7 +4,7 @@ async function main() {
   // Load and validate environment configuration before importing DB/Redis/HTTP modules
   const config = bootstrapGatewayConfig();
   const { startGatewayServer } = await import('./app.js');
-  startGatewayServer(config);
+  await startGatewayServer(config);
 }
 
 main().catch((err) => {

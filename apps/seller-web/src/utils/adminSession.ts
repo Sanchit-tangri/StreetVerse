@@ -22,7 +22,9 @@ export type AdminPermission =
   | 'KYC_QUEUE_READ'
   | 'KYC_SUBMISSION_READ'
   | 'KYC_REVIEW_DECIDE'
-  | 'STORE_COMPLIANCE_MANAGE';
+  | 'STORE_COMPLIANCE_MANAGE'
+  | 'SUBSCRIPTION_PLAN_MANAGE'
+  | 'DELIVERY_SIMULATION_MANAGE';
 
 export interface AdminAccountPublic {
   id: string;
@@ -45,6 +47,13 @@ export interface AdminSessionHydrationResult {
   errorCode: string | null;
 }
 
+export interface AdminMergeConflictDetails {
+  merchant_id?: string;
+  source_listing_id?: string;
+  target_listing_id?: string;
+  catalogue_variant_id?: string;
+}
+
 export interface AdminApiResult<T> {
   ok: boolean;
   status: number;
@@ -52,6 +61,7 @@ export interface AdminApiResult<T> {
   error: string | null;
   code: string | null;
   retryAfterSeconds?: number | null;
+  conflict?: AdminMergeConflictDetails | null;
   authExpired: boolean;
   forbidden: boolean;
 }
@@ -519,11 +529,11 @@ function extractError(data: any, fallback: string): string {
   return fallback;
 }
 
-async function requestAdminJson<T>(params: {
+export async function requestAdminJson<T>(params: {
   apiUrl?: string;
   token: string | null | undefined;
   path: string;
-  method?: 'GET' | 'POST';
+  method?: 'GET' | 'POST' | 'PATCH';
   body?: unknown;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
@@ -618,6 +628,10 @@ async function requestAdminJson<T>(params: {
     }
 
     if (!res.ok) {
+      const conflict =
+        data && typeof data.conflict === 'object' && data.conflict !== null
+          ? (data.conflict as AdminMergeConflictDetails)
+          : null;
       return {
         ok: false,
         status: res.status,
@@ -625,6 +639,7 @@ async function requestAdminJson<T>(params: {
         error: extractError(data, `Request failed with status ${res.status}.`),
         code: typeof data?.code === 'string' ? data.code : 'REQUEST_FAILED',
         retryAfterSeconds,
+        ...(conflict ? { conflict } : {}),
         authExpired: false,
         forbidden: false
       };

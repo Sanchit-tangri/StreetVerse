@@ -53,8 +53,8 @@ export interface ClaimedOutboxEvent {
   submissionId: string | null;
   submissionVersion: number | null;
   warningId: string | null;
-  ownerSellerAccountId: string;
-  recipientRole: 'OWNER' | 'ADMIN';
+  ownerSellerAccountId: string | null;
+  recipientRole: 'OWNER' | 'ADMIN' | 'BUYER';
   eventType: string;
   payload: Record<string, unknown>;
   deliveryAttempts: number;
@@ -247,14 +247,163 @@ export function renderOwnerNotificationContent(event: ClaimedOutboxEvent): Rende
       message = `Compliance suspension on "${storeName}" has been lifted${restoredStatus ? ` (restored status: ${restoredStatus})` : ''}. The store remains closed (isOpen=false) until explicitly opened when permitted.${reason ? ` Summary: ${reason}` : ''}`;
       break;
 
+    case 'ORDER_PLACED': {
+      const orderId = typeof payload.orderId === 'string' ? payload.orderId : '';
+      const totalMinor = typeof payload.totalMinor === 'number' ? payload.totalMinor : null;
+      const totalDisplay = totalMinor !== null ? `₹${(totalMinor / 100).toFixed(2)}` : null;
+      title = `New Order Received — ${storeName}`;
+      message = `A new customer order${orderId ? ` (${orderId.slice(0, 8)})` : ''} was placed for "${storeName}"${totalDisplay ? ` totaling ${totalDisplay}` : ''}. Open Orders in your Seller portal to accept or reject.`;
+      break;
+    }
+
+    case 'ORDER_CANCELLED': {
+      const orderId = typeof payload.orderId === 'string' ? payload.orderId : '';
+      title = `Order Cancelled by Buyer — ${storeName}`;
+      message = `Pending order${orderId ? ` (${orderId.slice(0, 8)})` : ''} for "${storeName}" was cancelled by the buyer and its reserved online stock has been released.`;
+      break;
+    }
+
+    case 'ORDER_ACCEPTED': {
+      const orderId = typeof payload.orderId === 'string' ? payload.orderId : '';
+      const paymentMethod = typeof payload.paymentMethod === 'string' ? payload.paymentMethod : null;
+      const paymentStatus = typeof payload.paymentStatus === 'string' ? payload.paymentStatus : 'PENDING';
+      const paymentNote =
+        paymentMethod === 'COD'
+          ? `Payment method: Cash on Delivery (payment status: ${paymentStatus}).`
+          : paymentMethod === 'UPI'
+            ? `Payment method: UPI (payment status: ${paymentStatus}).`
+            : `Payment status: ${paymentStatus}.`;
+      title = `Order Accepted — ${storeName}`;
+      message = `Your order${orderId ? ` (${orderId.slice(0, 8)})` : ''} was accepted by "${storeName}". ${paymentNote}`;
+      break;
+    }
+
+    case 'ORDER_REJECTED': {
+      const orderId = typeof payload.orderId === 'string' ? payload.orderId : '';
+      title = `Order Rejected — ${storeName}`;
+      message = `Your order${orderId ? ` (${orderId.slice(0, 8)})` : ''} could not be fulfilled by "${storeName}".${reason ? ` Reason: ${reason}` : ''}`;
+      break;
+    }
+
+    case 'ORDER_PAYMENT_CAPTURED': {
+      const orderId = typeof payload.orderId === 'string' ? payload.orderId : '';
+      const amountMinor = typeof payload.amountMinor === 'number' ? payload.amountMinor : null;
+      const amountDisplay = amountMinor !== null ? `₹${(amountMinor / 100).toFixed(2)}` : 'the order total';
+      if (event.recipientRole === 'OWNER') {
+        title = `Payment Received — ${storeName}`;
+        message = `Order${orderId ? ` (${orderId.slice(0, 8)})` : ''} was paid ${amountDisplay} via UPI. The provider confirmed the captured payment — prepare the order for fulfilment.`;
+      } else {
+        title = `Payment Successful — ${storeName}`;
+        message = `Your UPI payment of ${amountDisplay} for order${orderId ? ` (${orderId.slice(0, 8)})` : ''} was verified and captured. The store will prepare your order.`;
+      }
+      break;
+    }
+
+    case 'ORDER_PAYMENT_FAILED': {
+      const orderId = typeof payload.orderId === 'string' ? payload.orderId : '';
+      title = `Payment Failed — ${storeName}`;
+      message = `Your UPI payment attempt for order${orderId ? ` (${orderId.slice(0, 8)})` : ''} did not complete. Open your order in the StreetVerse Buyer app to retry payment.`;
+      break;
+    }
+
+    case 'DELIVERY_READY_FOR_PICKUP':
+    case 'DELIVERY_PARTNER_ASSIGNED':
+    case 'DELIVERY_PICKED_UP':
+    case 'DELIVERY_OUT_FOR_DELIVERY':
+    case 'DELIVERY_DELIVERED':
+    case 'DELIVERY_EXCEPTION':
+    case 'DELIVERY_EXCEPTION_RESOLVED':
+    case 'DELIVERY_CANCELLED': {
+      const orderId = typeof payload.orderId === 'string' ? payload.orderId : '';
+      const reference =
+        scrubSensitiveNotificationText(payload.partnerReference, 40) || 'SV-DEMO-REFERENCE';
+      const statusLabels: Record<string, string> = {
+        DELIVERY_READY_FOR_PICKUP: 'Ready for Pickup',
+        DELIVERY_PARTNER_ASSIGNED: 'Delivery Partner Assigned',
+        DELIVERY_PICKED_UP: 'Picked Up',
+        DELIVERY_OUT_FOR_DELIVERY: 'Out for Delivery',
+        DELIVERY_DELIVERED: 'Delivered',
+        DELIVERY_EXCEPTION: 'Delivery Exception',
+        DELIVERY_EXCEPTION_RESOLVED: 'Delivery Exception Resolved',
+        DELIVERY_CANCELLED: 'Delivery Cancelled'
+      };
+      const statusLabel = statusLabels[event.eventType] || 'Delivery Update';
+      const shortOrder = orderId ? ` (${orderId.slice(0, 8)})` : '';
+      title = `Demo Delivery — ${statusLabel} — ${storeName}`;
+      if (event.recipientRole === 'OWNER') {
+        message =
+          `SIMULATED delivery ${reference} for order${shortOrder} at "${storeName}" is now: ${statusLabel}. ` +
+          `Open Delivery Operations in the Admin workspace to advance the demo simulation. No real courier is involved.`;
+      } else {
+        message =
+          `SIMULATED: ${reference} — your order${shortOrder} from "${storeName}" is now: ${statusLabel}. ` +
+          `This is a StreetVerse demonstration delivery; no real courier is involved.`;
+      }
+      break;
+    }
+
+    case 'SUBSCRIPTION_AUTHORISATION_REQUIRED': {
+      const planName = scrubSensitiveNotificationText(payload.planName, 100) || 'Store Subscription';
+      title = `Subscription Authorisation Required — ${storeName}`;
+      message = `A new subscription (${planName}) was initiated for "${storeName}". Open Billing in your Seller portal to complete Razorpay mandate authorisation.`;
+      break;
+    }
+
+    case 'SUBSCRIPTION_ACTIVATED': {
+      const planName = scrubSensitiveNotificationText(payload.planName, 100) || 'Store Subscription';
+      title = `Subscription Activated — ${storeName}`;
+      message = `Your merchant subscription (${planName}) for "${storeName}" is now ACTIVE.`;
+      break;
+    }
+
+    case 'SUBSCRIPTION_CHARGED': {
+      const planName = scrubSensitiveNotificationText(payload.planName, 100) || 'Store Subscription';
+      const priceMinor = typeof payload.priceMinor === 'number' ? payload.priceMinor : null;
+      const amtStr = priceMinor !== null ? `₹${(priceMinor / 100).toFixed(2)}` : 'scheduled cycle amount';
+      title = `Subscription Renewal Charged — ${storeName}`;
+      message = `Subscription renewal (${planName}) for "${storeName}" was charged cleanly (${amtStr}).`;
+      break;
+    }
+
+    case 'SUBSCRIPTION_PAYMENT_FAILED': {
+      const planName = scrubSensitiveNotificationText(payload.planName, 100) || 'Store Subscription';
+      title = `Subscription Payment Attention Needed — ${storeName}`;
+      message = `A renewal charge for "${storeName}" (${planName}) failed or is pending retry. Check Billing in your Seller portal.`;
+      break;
+    }
+
+    case 'SUBSCRIPTION_HALTED': {
+      const planName = scrubSensitiveNotificationText(payload.planName, 100) || 'Store Subscription';
+      title = `Subscription Halted — ${storeName}`;
+      message = `Subscription (${planName}) for "${storeName}" has entered HALTED status after payment retry exhaustion. Update mandate or start a new subscription in Billing.`;
+      break;
+    }
+
+    case 'SUBSCRIPTION_CANCELLED': {
+      const planName = scrubSensitiveNotificationText(payload.planName, 100) || 'Store Subscription';
+      title = `Subscription Cancelled — ${storeName}`;
+      message = `Subscription (${planName}) for "${storeName}" has been cancelled.`;
+      break;
+    }
+
+    case 'SUBSCRIPTION_COMPLETED':
+    case 'SUBSCRIPTION_EXPIRED': {
+      const planName = scrubSensitiveNotificationText(payload.planName, 100) || 'Store Subscription';
+      const isComp = event.eventType === 'SUBSCRIPTION_COMPLETED';
+      title = `Subscription ${isComp ? 'Completed' : 'Expired'} — ${storeName}`;
+      message = `Subscription (${planName}) for "${storeName}" has ${isComp ? 'completed all billing cycles' : 'expired before authorisation'}.`;
+      break;
+    }
+
     default:
       title = `Store Notification — ${storeName}`;
       message = `An account/compliance update was recorded for "${storeName}". Please check your Seller dashboard.`;
       break;
   }
 
+  const portalLabel = event.recipientRole === 'BUYER' ? 'StreetVerse Buyer app' : 'StreetVerse Seller portal';
   const emailSubject = `[StreetVerse] ${title}`;
-  const emailText = `${title}\n\n${message}\n\nStore ID: ${event.merchantId}\nEvent Type: ${event.eventType}\n\nPlease sign in to your StreetVerse Seller portal to view store status and respond cleanly. Never share credentials or private verification documents via email.\n`;
+  const emailText = `${title}\n\n${message}\n\nStore ID: ${event.merchantId}\nEvent Type: ${event.eventType}\n\nPlease sign in to your ${portalLabel} to view order details and updates. Never share credentials or private documents via email.\n`;
   const emailHtml = `
     <div style="font-family: 'Segoe UI', Tahoma, sans-serif; max-width: 560px; margin: 0 auto; background: #FFFDF9; border: 1px solid #E6DFD5; border-radius: 10px; padding: 24px; color: #2C241B;">
       <h2 style="margin-top: 0; color: #7A3E1D; font-size: 18px;">${escapeHtml(title)}</h2>
@@ -265,7 +414,7 @@ export function renderOwnerNotificationContent(event: ClaimedOutboxEvent): Rende
         Event: <code>${escapeHtml(event.eventType)}</code>
       </p>
       <p style="font-size: 12px; color: #8C7D6B;">
-        Sign in to the official StreetVerse Seller portal to review details. For security, document files and private links are never included in emails.
+        Sign in to the official ${escapeHtml(portalLabel)} to review details. For security, private documents and secret links are never included in emails.
       </p>
     </div>
   `.trim();
@@ -414,6 +563,9 @@ export async function claimOutboxEventsBatch(
 
     const byId = new Map<string, ClaimedOutboxEvent>();
     for (const r of updRes.rows) {
+      const rawRole = String(r.recipient_role || 'OWNER').toUpperCase();
+      const recipientRole: ClaimedOutboxEvent['recipientRole'] =
+        rawRole === 'ADMIN' ? 'ADMIN' : rawRole === 'BUYER' ? 'BUYER' : 'OWNER';
       byId.set(String(r.id), {
         id: String(r.id),
         merchantId: String(r.merchant_id),
@@ -424,8 +576,8 @@ export async function claimOutboxEventsBatch(
             ? Number(r.submission_version)
             : null,
         warningId: r.warning_id ? String(r.warning_id) : null,
-        ownerSellerAccountId: String(r.owner_seller_account_id),
-        recipientRole: String(r.recipient_role) === 'ADMIN' ? 'ADMIN' : 'OWNER',
+        ownerSellerAccountId: r.owner_seller_account_id ? String(r.owner_seller_account_id) : null,
+        recipientRole,
         eventType: String(r.event_type),
         payload: (r.payload ?? {}) as Record<string, unknown>,
         deliveryAttempts: Number(r.delivery_attempts ?? 1),
@@ -532,8 +684,88 @@ async function processClaimedOutboxEvent(
       return 'SKIPPED_ADMIN';
     }
 
-    // 2. Verify active Owner relationship + persist idempotent in-app notification cleanly inside DB tx
+    // 2. Verify recipient + persist idempotent in-app notification cleanly inside DB tx
     const prepTx = await withPgTransaction(merchantPool, async (client) => {
+      if (event.recipientRole === 'BUYER') {
+        const orderId = typeof event.payload?.orderId === 'string' ? event.payload.orderId.trim() : '';
+        if (!STORE_UUID_REGEX.test(orderId)) {
+          return {
+            ok: false as const,
+            code: 'INVALID_BUYER_ORDER_EVENT',
+            reason: 'Buyer order notification event is missing a valid orderId.'
+          };
+        }
+
+        const orderRes = await client.query(
+          `SELECT id, buyer_id, buyer_snapshot
+           FROM buyer_orders
+           WHERE id = $1 AND store_id = $2
+           LIMIT 1`,
+          [orderId, event.merchantId]
+        );
+        if (orderRes.rows.length === 0) {
+          return {
+            ok: false as const,
+            code: 'RECIPIENT_ORDER_MISSING',
+            reason: 'Target Buyer order was not found for notification delivery.'
+          };
+        }
+
+        const orderRow = orderRes.rows[0] as {
+          id: string;
+          buyer_id: string;
+          buyer_snapshot: Record<string, unknown> | null;
+        };
+        const rendered = renderOwnerNotificationContent(event);
+        const snapEmail =
+          orderRow.buyer_snapshot && typeof orderRow.buyer_snapshot.email === 'string'
+            ? orderRow.buyer_snapshot.email.trim().toLowerCase()
+            : '';
+
+        await client.query(
+          `INSERT INTO buyer_notifications
+             (outbox_event_id, merchant_id, buyer_id, order_id, event_type, title, message, metadata)
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb)
+           ON CONFLICT (outbox_event_id) DO NOTHING`,
+          [
+            event.id,
+            event.merchantId,
+            orderRow.buyer_id,
+            orderRow.id,
+            event.eventType,
+            rendered.title,
+            rendered.message,
+            JSON.stringify({
+              ...rendered.safeMetadata,
+              orderId: String(orderRow.id)
+            })
+          ]
+        );
+
+        await client.query(
+          `UPDATE owner_notification_events
+           SET in_app_status = 'DELIVERED',
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = $1 AND locked_by = $2 AND delivery_status = 'PROCESSING'`,
+          [event.id, workerId]
+        );
+
+        return {
+          ok: true as const,
+          recipientEmail: snapEmail || null,
+          isEmailVerified: Boolean(snapEmail),
+          rendered
+        };
+      }
+
+      if (!event.ownerSellerAccountId) {
+        return {
+          ok: false as const,
+          code: 'RECIPIENT_ACCOUNT_MISSING',
+          reason: 'Target Owner Seller account ID is missing.'
+        };
+      }
+
       const checkRes = await verifyActiveOwnerRecipientForEvent(
         client,
         event.merchantId,
@@ -1276,7 +1508,7 @@ export async function listAdminOutboxEvents(
       storeId: string;
       storeBusinessName: string;
       recipientRole: string;
-      ownerSellerAccountId: string;
+      ownerSellerAccountId: string | null;
       resolvedRecipientSellerAccountId: string | null;
       eventType: string;
       deliveryStatus: string;
@@ -1368,7 +1600,7 @@ export async function listAdminOutboxEvents(
           storeId: String(r.merchant_id),
           storeBusinessName: String(r.store_business_name ?? ''),
           recipientRole: String(r.recipient_role),
-          ownerSellerAccountId: String(r.owner_seller_account_id),
+          ownerSellerAccountId: r.owner_seller_account_id ? String(r.owner_seller_account_id) : null,
           resolvedRecipientSellerAccountId: r.resolved_recipient_seller_account_id
             ? String(r.resolved_recipient_seller_account_id)
             : null,
@@ -1503,4 +1735,98 @@ export async function replayAdminOutboxEvent(
     if (err instanceof OutboxTxAbortError) return err.outcome;
     return mapNotificationInfraError(err, 'replayAdminOutboxEvent');
   }
+}
+
+export interface BuyerNotificationRecord {
+  id: string;
+  outboxEventId: string;
+  storeId: string;
+  storeBusinessName: string;
+  orderId: string | null;
+  eventType: string;
+  title: string;
+  message: string;
+  metadata: Record<string, unknown>;
+  isRead: boolean;
+  readAt: string | null;
+  createdAt: string;
+}
+
+export async function listBuyerNotifications(
+  merchantPool: Pick<StrictPgPool, 'query'>,
+  params: { buyerId: string; limit?: number; offset?: number }
+): Promise<{ totalCount: number; unreadCount: number; notifications: BuyerNotificationRecord[] }> {
+  const limit = Math.min(100, Math.max(1, params.limit ?? 20));
+  const offset = Math.max(0, params.offset ?? 0);
+
+  const [cntRes, unreadRes, rowsRes] = await Promise.all([
+    merchantPool.query(
+      `SELECT COUNT(*)::int AS total FROM buyer_notifications WHERE buyer_id = $1`,
+      [params.buyerId]
+    ),
+    merchantPool.query(
+      `SELECT COUNT(*)::int AS unread FROM buyer_notifications WHERE buyer_id = $1 AND is_read = false`,
+      [params.buyerId]
+    ),
+    merchantPool.query(
+      `SELECT bn.*, m.business_name AS store_business_name
+       FROM buyer_notifications bn
+       JOIN merchants m ON m.id = bn.merchant_id
+       WHERE bn.buyer_id = $1
+       ORDER BY bn.created_at DESC, bn.id DESC
+       LIMIT $2 OFFSET $3`,
+      [params.buyerId, limit, offset]
+    )
+  ]);
+
+  return {
+    totalCount: Number(cntRes.rows[0]?.total ?? 0),
+    unreadCount: Number(unreadRes.rows[0]?.unread ?? 0),
+    notifications: rowsRes.rows.map((r) => ({
+      id: String(r.id),
+      outboxEventId: String(r.outbox_event_id),
+      storeId: String(r.merchant_id),
+      storeBusinessName: String(r.store_business_name || ''),
+      orderId: r.order_id ? String(r.order_id) : null,
+      eventType: String(r.event_type),
+      title: String(r.title),
+      message: String(r.message),
+      metadata: (r.metadata && typeof r.metadata === 'object' ? r.metadata : {}) as Record<string, unknown>,
+      isRead: Boolean(r.is_read),
+      readAt: toIsoNullable(r.read_at),
+      createdAt: toIsoRequired(r.created_at)
+    }))
+  };
+}
+
+export async function markBuyerNotificationRead(
+  merchantPool: Pick<StrictPgPool, 'query'>,
+  params: { buyerId: string; notificationId: string }
+): Promise<{ found: boolean; notificationId: string }> {
+  if (!STORE_UUID_REGEX.test(params.notificationId)) {
+    throw new Error('INVALID_NOTIFICATION_ID');
+  }
+  const res = await merchantPool.query(
+    `UPDATE buyer_notifications
+     SET is_read = true,
+         read_at = COALESCE(read_at, CURRENT_TIMESTAMP)
+     WHERE id = $1 AND buyer_id = $2
+     RETURNING id`,
+    [params.notificationId, params.buyerId]
+  );
+  return { found: res.rows.length > 0, notificationId: params.notificationId };
+}
+
+export async function markAllBuyerNotificationsRead(
+  merchantPool: Pick<StrictPgPool, 'query'>,
+  params: { buyerId: string }
+): Promise<{ markedReadCount: number }> {
+  const res = await merchantPool.query(
+    `UPDATE buyer_notifications
+     SET is_read = true,
+         read_at = COALESCE(read_at, CURRENT_TIMESTAMP)
+     WHERE buyer_id = $1 AND is_read = false`,
+    [params.buyerId]
+  );
+  return { markedReadCount: res.rowCount ?? 0 };
 }

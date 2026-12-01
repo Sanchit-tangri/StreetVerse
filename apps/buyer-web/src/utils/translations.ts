@@ -229,29 +229,29 @@ export const DICTIONARY: Translations = {
     mr: 'प्रोफाइल आणि खाते'
   },
   themeAppearance: {
-    en: 'Canvas Theme & Colors',
-    hi: 'थीम और रंग पसंद',
-    mr: 'थीम आणि रंग'
+    en: 'Appearance',
+    hi: 'थीम पसंद',
+    mr: 'थीम'
   },
   themeDefault: {
-    en: 'Default',
-    hi: 'डिफ़ॉल्ट',
-    mr: 'डीफॉल्ट'
+    en: 'Light',
+    hi: 'लाइट',
+    mr: 'लाइट'
   },
   themeNoir: {
-    en: 'Dark Noir',
-    hi: 'डार्क नोयर',
-    mr: 'डार्क नोयर'
+    en: 'Dark',
+    hi: 'डार्क',
+    mr: 'डार्क'
   },
   themeBeige: {
-    en: 'Warm Beige',
-    hi: 'वार्म बेज',
-    mr: 'वॉर्म बेज'
+    en: 'Light',
+    hi: 'लाइट',
+    mr: 'लाइट'
   },
   themeSky: {
-    en: 'Soft Sky',
-    hi: 'आसमानी नीला',
-    mr: 'आकाशी निळा'
+    en: 'Light',
+    hi: 'लाइट',
+    mr: 'लाइट'
   },
   accentLabel: {
     en: 'Accent Color',

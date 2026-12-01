@@ -1,0 +1,118 @@
+/**
+ * StreetVerse Unified Design System Tokens (Phase 2.8)
+ *
+ * Strictly TWO appearance modes:
+ *   1. Light (Default) — Crisp neighborhood daylight canvas (#F7F8F6) & pure cards (#FFFFFF)
+ *   2. Dark  (.dark)   — Calm deep neutral charcoal (#101412) & elevated slate-pine (#171C19)
+ *
+ * Brand Identity:
+ *   - Forest Emerald (#047857 light / #34D399 dark with #05291C foreground)
+ *   - Semantic statuses only: Success, Warning, Danger
+ */
+
+:root,
+html:not(.dark) {
+  color-scheme: light;
+
+  /* Surfaces & Neutrals */
+  --background: #f7f8f6;
+  --on-background: #121815;
+  --surface: #f7f8f6;
+  --surface-dim: #e7ece8;
+  --surface-bright: #ffffff;
+  --surface-container-lowest: #ffffff;
+  --surface-container-low: #f0f3ef;
+  --surface-container: #e6ebe7;
+  --surface-container-high: #dbe2dc;
+  --surface-container-highest: #cfd8d1;
+  --surface-variant: #e3e8e4;
+
+  /* Typography & Borders */
+  --on-surface: #121815;
+  --on-surface-variant: #4a5750;
+  --inverse-surface: #1b221e;
+  --inverse-on-surface: #f3f5f4;
+  --outline: #64726b;
+  --outline-variant: #d0d8d2;
+
+  /* Single Brand Accent */
+  --primary: #047857;
+  --on-primary: #ffffff;
+  --primary-container: #065f46;
+  --on-primary-container: #ecfdf5;
+  --primary-soft: #e6f4ee;
+
+  /* Supporting Market Green & Semantics */
+  --secondary: #15803d;
+  --on-secondary: #ffffff;
+  --secondary-container: #dcfce7;
+  --on-secondary-container: #14532d;
+
+  --tertiary: #b45309;
+  --on-tertiary: #ffffff;
+  --tertiary-container: #fef3c7;
+  --on-tertiary-container: #78350f;
+
+  --error: #b91c1c;
+  --on-error: #ffffff;
+  --error-container: #fee2e2;
+  --on-error-container: #7f1d1d;
+
+  /* Admin operational chrome */
+  --ops-chrome: #18211d;
+  --ops-chrome-fg: #f3f6f4;
+}
+
+.dark,
+html.dark,
+body.dark {
+  color-scheme: dark;
+
+  /* Surfaces & Neutrals */
+  --background: #101412;
+  --on-background: #f2f5f3;
+  --surface: #101412;
+  --surface-dim: #0b0e0c;
+  --surface-bright: #1d2420;
+  --surface-container-lowest: #171c19;
+  --surface-container-low: #1e2521;
+  --surface-container: #262f2a;
+  --surface-container-high: #303b35;
+  --surface-container-highest: #3a4740;
+  --surface-variant: #262f2a;
+
+  /* Typography & Borders */
+  --on-surface: #f2f5f3;
+  --on-surface-variant: #b3c0b8;
+  --inverse-surface: #f2f5f3;
+  --inverse-on-surface: #101412;
+  --outline: #89988f;
+  --outline-variant: #2e3933;
+
+  /* Single Brand Accent (High Contrast Mint-Emerald on Dark) */
+  --primary: #34d399;
+  --on-primary: #05291c;
+  --primary-container: #10b981;
+  --on-primary-container: #042217;
+  --primary-soft: rgba(52, 211, 153, 0.14);
+
+  /* Supporting Market Green & Semantics */
+  --secondary: #4ade80;
+  --on-secondary: #052916;
+  --secondary-container: rgba(34, 197, 94, 0.16);
+  --on-secondary-container: #bbf7d0;
+
+  --tertiary: #fbbf24;
+  --on-tertiary: #291800;
+  --tertiary-container: rgba(245, 158, 11, 0.16);
+  --on-tertiary-container: #fde68a;
+
+  --error: #f87171;
+  --on-error: #2b0707;
+  --error-container: rgba(239, 68, 68, 0.18);
+  --on-error-container: #fecaca;
+
+  /* Admin operational chrome */
+  --ops-chrome: #141917;
+  --ops-chrome-fg: #f2f5f3;
+}

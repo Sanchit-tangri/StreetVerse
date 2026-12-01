@@ -34,7 +34,12 @@ export function createCorsOptions(allowedOrigins: string[]): CorsOptions {
     },
     credentials: true,
     methods: ['GET', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'],
-    allowedHeaders: ['Content-Type', 'Authorization', 'ngrok-skip-browser-warning']
+    allowedHeaders: [
+      'Content-Type',
+      'Authorization',
+      'Idempotency-Key',
+      'ngrok-skip-browser-warning'
+    ]
   };
 }
 

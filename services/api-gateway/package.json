@@ -6,6 +6,8 @@
   "scripts": {
     "build": "tsc",
     "admin:provision": "tsx src/scripts/provisionAdmin.ts",
+    "demo:setup": "tsx src/scripts/demoSetup.ts --confirm-demo",
+    "demo:reset": "tsx src/scripts/demoSetup.ts --reset --confirm-demo",
     "start": "node dist/index.js",
     "dev": "tsx watch src/index.ts"
   },

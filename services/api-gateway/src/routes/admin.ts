@@ -38,6 +38,14 @@ import {
   OutboxWorkerTelemetry,
   replayAdminOutboxEvent
 } from '../services/notificationOutbox';
+import { createRazorpayClient, RazorpayClient } from '../services/razorpayClient';
+import {
+  archiveAdminSubscriptionPlan,
+  createAdminSubscriptionPlan,
+  listAdminSubscriptionPlans,
+  SubscriptionDomainError,
+  verifyAndActivateAdminPlan
+} from '../services/subscriptions';
 import {
   InfrastructureUnavailableError,
   isRedisUnavailableError,
@@ -93,9 +101,11 @@ export function createAdminRouter(
   config: GatewayConfig,
   redisClient: Partial<ManagedRedisClient> | null,
   kycStorage: KycDocumentStorage,
-  getOutboxWorkerTelemetry?: () => OutboxWorkerTelemetry | null
+  getOutboxWorkerTelemetry?: () => OutboxWorkerTelemetry | null,
+  razorpayClient?: RazorpayClient
 ): Router {
   const router = Router();
+  const billingClient = razorpayClient ?? createRazorpayClient(config);
 
   // POST /api/v1/admin/auth/login
   router.post('/auth/login', async (req: AuthenticatedRequest, res: Response) => {
@@ -608,6 +618,83 @@ export function createAdminRouter(
       success: true,
       replay: result.data
     });
+  });
+
+  // =========================================================================
+  // Phase 2.4A: Admin Subscription Plan Management
+  // =========================================================================
+
+  // GET /api/v1/admin/subscription-plans
+  router.get('/subscription-plans', async (req: AuthenticatedRequest, res: Response) => {
+    const verified = requireAdminPermission(req, res, 'KYC_QUEUE_READ');
+    if (!verified) return;
+    try {
+      const data = await listAdminSubscriptionPlans(merchantPool, config);
+      return res.json({ success: true, ...data });
+    } catch (err) {
+      if (err instanceof SubscriptionDomainError) {
+        return res.status(err.status).json({ error: err.message, code: err.code });
+      }
+      console.error(`[AdminSubscriptionPlans Error]: ${sanitizeErrorForLog(err)}`);
+      return res.status(500).json({ error: 'Internal server error.', code: 'INTERNAL_ERROR' });
+    }
+  });
+
+  // POST /api/v1/admin/subscription-plans
+  router.post('/subscription-plans', async (req: AuthenticatedRequest, res: Response) => {
+    const verified = requireAdminPermission(req, res, 'SUBSCRIPTION_PLAN_MANAGE');
+    if (!verified) return;
+    try {
+      const plan = await createAdminSubscriptionPlan(merchantPool, config, billingClient, {
+        adminId: verified.actor.actorId,
+        body: (req.body ?? {}) as Record<string, unknown>
+      });
+      return res.status(201).json({ success: true, plan });
+    } catch (err) {
+      if (err instanceof SubscriptionDomainError) {
+        return res.status(err.status).json({ error: err.message, code: err.code });
+      }
+      console.error(`[AdminCreatePlan Error]: ${sanitizeErrorForLog(err)}`);
+      return res.status(500).json({ error: 'Internal server error.', code: 'INTERNAL_ERROR' });
+    }
+  });
+
+  // POST /api/v1/admin/subscription-plans/:planId/activate
+  router.post('/subscription-plans/:planId/activate', async (req: AuthenticatedRequest, res: Response) => {
+    const verified = requireAdminPermission(req, res, 'SUBSCRIPTION_PLAN_MANAGE');
+    if (!verified) return;
+    try {
+      const plan = await verifyAndActivateAdminPlan(merchantPool, config, billingClient, {
+        adminId: verified.actor.actorId,
+        planId: String(req.params?.planId ?? '').trim()
+      });
+      return res.json({ success: true, plan });
+    } catch (err) {
+      if (err instanceof SubscriptionDomainError) {
+        return res.status(err.status).json({ error: err.message, code: err.code });
+      }
+      console.error(`[AdminActivatePlan Error]: ${sanitizeErrorForLog(err)}`);
+      return res.status(500).json({ error: 'Internal server error.', code: 'INTERNAL_ERROR' });
+    }
+  });
+
+  // POST /api/v1/admin/subscription-plans/:planId/archive
+  router.post('/subscription-plans/:planId/archive', async (req: AuthenticatedRequest, res: Response) => {
+    const verified = requireAdminPermission(req, res, 'SUBSCRIPTION_PLAN_MANAGE');
+    if (!verified) return;
+    try {
+      const plan = await archiveAdminSubscriptionPlan(merchantPool, {
+        adminId: verified.actor.actorId,
+        planId: String(req.params?.planId ?? '').trim()
+      });
+      return res.json({ success: true, plan });
+    } catch (err) {
+      if (err instanceof SubscriptionDomainError) {
+        return res.status(err.status).json({ error: err.message, code: err.code });
+      }
+      console.error(`[AdminArchivePlan Error]: ${sanitizeErrorForLog(err)}`);
+      return res.status(500).json({ error: 'Internal server error.', code: 'INTERNAL_ERROR' });
+    }
   });
 
   return router;

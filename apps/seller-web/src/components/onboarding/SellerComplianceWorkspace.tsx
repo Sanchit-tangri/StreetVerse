@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AuthorizedSellerStore,
   canManageStoreKyc
@@ -42,30 +42,50 @@ export const SellerComplianceWorkspace: React.FC<SellerComplianceWorkspaceProps>
     Record<string, { message: string; evidenceLabel: string; submitting: boolean }>
   >({});
 
-  const loadCompliance = useCallback(async () => {
-    if (!allowOwner) {
-      setLoading(false);
-      return;
-    }
-    setLoading(true);
-    setError(null);
-    const res = await fetchSellerStoreCompliance({ apiUrl, token, activeStore });
-    if (res.authExpired) {
-      onAuthExpired(res.error || 'Seller session expired.');
-      return;
-    }
-    if (!res.ok || !res.data) {
-      setError(res.error || 'Unable to load store compliance record.');
-      setLoading(false);
-      return;
-    }
-    setData(res.data);
-    setLoading(false);
-  }, [allowOwner, apiUrl, token, activeStore, onAuthExpired]);
+  const activeStoreIdRef = useRef(activeStore.id);
+  activeStoreIdRef.current = activeStore.id;
 
+  const loadCompliance = useCallback(
+    async (signal?: AbortSignal) => {
+      if (!allowOwner) {
+        setLoading(false);
+        return;
+      }
+      const requestedStoreId = activeStore.id;
+      setLoading(true);
+      setError(null);
+      const res = await fetchSellerStoreCompliance({ apiUrl, token, activeStore, signal });
+      if (res.aborted || requestedStoreId !== activeStoreIdRef.current) return;
+      if (res.authExpired) {
+        onAuthExpired(res.error || 'Seller session expired.');
+        return;
+      }
+      if (!res.ok || !res.data) {
+        setError(res.error || 'Unable to load store compliance record.');
+        setLoading(false);
+        return;
+      }
+      setData(res.data);
+      setLoading(false);
+    },
+    [allowOwner, apiUrl, token, activeStore, onAuthExpired]
+  );
+
+  // Immediately wipe compliance state and abort prior store fetch on store switch
   useEffect(() => {
-    void loadCompliance();
-  }, [loadCompliance]);
+    setData(null);
+    setWarningDrafts({});
+    setSuspensionMsg('');
+    setSuspensionEvidenceLabel('');
+    setError(null);
+    setSuccessMsg(null);
+
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    void loadCompliance(controller?.signal);
+    return () => {
+      controller?.abort();
+    };
+  }, [activeStore.id, loadCompliance]);
 
   const handleSubmitSuspensionResponse = async (e: React.FormEvent) => {
     e.preventDefault();

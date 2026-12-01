@@ -111,7 +111,7 @@ export default function AdminStoreDetailPage() {
         ''
       );
     });
-  }, [storeId, session]);
+  }, [storeId, session.apiUrl, session.status, session.token, session.logout]);
 
   useEffect(() => {
     if (router.isReady && storeId && session.status === 'authenticated') {
@@ -319,7 +319,7 @@ export default function AdminStoreDetailPage() {
         onLogout={session.logout}
       />
 
-      <main className="w-full pt-28 flex-1 pb-16">
+      <main className="w-full py-6 flex-1 pb-16">
         <div className="w-full max-w-7xl mx-auto px-margin-mobile lg:px-margin flex flex-col gap-space-lg">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <Link
@@ -358,9 +358,8 @@ export default function AdminStoreDetailPage() {
                         {details.store.businessName}
                       </h1>
                       <span
-                        className={`px-3 py-1 rounded-full text-xs font-bold ${
-                          getOnboardingStatusMeta(details.profile?.status).toneClass
-                        }`}
+                        className={`px-3 py-1 rounded-full text-xs font-bold ${getOnboardingStatusMeta(details.profile?.status).toneClass
+                          }`}
                       >
                         {getOnboardingStatusMeta(details.profile?.status).label}
                       </span>
@@ -392,11 +391,10 @@ export default function AdminStoreDetailPage() {
                   <button
                     type="button"
                     onClick={() => setActiveTab('REVIEW')}
-                    className={`px-3.5 py-1.5 rounded-xl text-xs font-bold ${
-                      activeTab === 'REVIEW'
-                        ? 'bg-primary text-on-primary'
-                        : 'bg-surface-container text-on-surface-variant'
-                    }`}
+                    className={`px-3.5 py-1.5 rounded-xl text-xs font-bold ${activeTab === 'REVIEW'
+                      ? 'bg-primary text-on-primary'
+                      : 'bg-surface-container text-on-surface-variant'
+                      }`}
                   >
                     KYC Submission &amp; Verification ({details.submissions.length})
                   </button>
@@ -404,11 +402,10 @@ export default function AdminStoreDetailPage() {
                     <button
                       type="button"
                       onClick={() => setActiveTab('COMPLIANCE')}
-                      className={`px-3.5 py-1.5 rounded-xl text-xs font-bold ${
-                        activeTab === 'COMPLIANCE'
-                          ? 'bg-primary text-on-primary'
-                          : 'bg-surface-container text-on-surface-variant'
-                      }`}
+                      className={`px-3.5 py-1.5 rounded-xl text-xs font-bold ${activeTab === 'COMPLIANCE'
+                        ? 'bg-primary text-on-primary'
+                        : 'bg-surface-container text-on-surface-variant'
+                        }`}
                     >
                       Warnings &amp; Suspension Compliance
                     </button>
@@ -416,22 +413,20 @@ export default function AdminStoreDetailPage() {
                   <button
                     type="button"
                     onClick={() => setActiveTab('AUDIT')}
-                    className={`px-3.5 py-1.5 rounded-xl text-xs font-bold ${
-                      activeTab === 'AUDIT'
-                        ? 'bg-primary text-on-primary'
-                        : 'bg-surface-container text-on-surface-variant'
-                    }`}
+                    className={`px-3.5 py-1.5 rounded-xl text-xs font-bold ${activeTab === 'AUDIT'
+                      ? 'bg-primary text-on-primary'
+                      : 'bg-surface-container text-on-surface-variant'
+                      }`}
                   >
                     Audit &amp; Delivery History ({details.auditEvents.length})
                   </button>
                   <button
                     type="button"
                     onClick={() => setActiveTab('OUTBOX')}
-                    className={`px-3.5 py-1.5 rounded-xl text-xs font-bold ${
-                      activeTab === 'OUTBOX'
-                        ? 'bg-primary text-on-primary'
-                        : 'bg-surface-container text-on-surface-variant'
-                    }`}
+                    className={`px-3.5 py-1.5 rounded-xl text-xs font-bold ${activeTab === 'OUTBOX'
+                      ? 'bg-primary text-on-primary'
+                      : 'bg-surface-container text-on-surface-variant'
+                      }`}
                   >
                     Store Outbox Events
                   </button>
@@ -468,11 +463,9 @@ export default function AdminStoreDetailPage() {
                           </p>
                           {(details.profile?.latitude || details.store.latitude) && (
                             <a
-                              href={`https://www.openstreetmap.org/?mlat=${
-                                details.profile?.latitude ?? details.store.latitude
-                              }&mlon=${details.profile?.longitude ?? details.store.longitude}#map=18/${
-                                details.profile?.latitude ?? details.store.latitude
-                              }/${details.profile?.longitude ?? details.store.longitude}`}
+                              href={`https://www.openstreetmap.org/?mlat=${details.profile?.latitude ?? details.store.latitude
+                                }&mlon=${details.profile?.longitude ?? details.store.longitude}#map=18/${details.profile?.latitude ?? details.store.latitude
+                                }/${details.profile?.longitude ?? details.store.longitude}`}
                               target="_blank"
                               rel="noreferrer"
                               className="inline-block mt-1.5 text-primary font-bold hover:underline"
@@ -513,11 +506,10 @@ export default function AdminStoreDetailPage() {
                                 key={sub.id}
                                 type="button"
                                 onClick={() => setSelectedSubmissionId(sub.id)}
-                                className={`px-2.5 py-1 rounded-lg text-xs font-bold ${
-                                  selectedSubmission?.id === sub.id
-                                    ? 'bg-primary text-on-primary'
-                                    : 'bg-surface-container text-on-surface-variant'
-                                }`}
+                                className={`px-2.5 py-1 rounded-lg text-xs font-bold ${selectedSubmission?.id === sub.id
+                                  ? 'bg-primary text-on-primary'
+                                  : 'bg-surface-container text-on-surface-variant'
+                                  }`}
                               >
                                 v{sub.submissionVersion} ({sub.status})
                               </button>
@@ -884,7 +876,7 @@ export default function AdminStoreDetailPage() {
                     </div>
                   </div>
 
-                  <div className="bg-surface-container-lowest p-space-lg rounded-2xl border border-surface-container shadow-xs flex flex-col gap-3">
+                  <div className="bg-surface-container-lowest p-space-lg rounded-2xl border border-outline-variant shadow-xs flex flex-col gap-3">
                     <div className="flex items-center justify-between">
                       <h3 className="font-headline-sm text-base font-bold text-on-surface">
                         Owner Notification Outbox History ({details.ownerNotificationEvents.length})
@@ -894,7 +886,7 @@ export default function AdminStoreDetailPage() {
                         onClick={() => setActiveTab('OUTBOX')}
                         className="text-xs font-bold text-primary hover:underline"
                       >
-                        Inspect / Replay Outbox →
+                        Inspect &amp; Replay Outbox
                       </button>
                     </div>
                     <div className="flex flex-col gap-2 max-h-[520px] overflow-y-auto pr-1 text-xs">
@@ -902,10 +894,10 @@ export default function AdminStoreDetailPage() {
                         <p className="text-on-surface-variant">No notification events emitted for this store yet.</p>
                       ) : (
                         details.ownerNotificationEvents.map((ne) => (
-                          <div key={ne.id} className="p-3 rounded-xl bg-surface-container-low border border-surface-container">
+                          <div key={ne.id} className="p-3 rounded-xl bg-surface-container-low border border-outline-variant">
                             <div className="flex items-center justify-between gap-2">
                               <span className="font-bold">{ne.eventType}</span>
-                              <span className="px-2 py-0.5 rounded-full bg-surface-container-high font-bold text-[10px]">
+                              <span className="px-2 py-0.5 rounded-full bg-surface-container-high font-bold text-[11px]">
                                 {ne.deliveryStatus}
                               </span>
                             </div>

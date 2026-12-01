@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AuthorizedSellerStore,
   canManageStoreKyc
@@ -74,57 +74,80 @@ export const SellerOnboardingWorkspace: React.FC<SellerOnboardingWorkspaceProps>
   const [submittingApp, setSubmittingApp] = useState(false);
   const [previewTarget, setPreviewTarget] = useState<SecureDocumentPreviewTarget | null>(null);
 
-  const hydrateOverview = useCallback(async () => {
-    if (!allowOwner) {
+  const activeStoreIdRef = useRef(activeStore.id);
+  activeStoreIdRef.current = activeStore.id;
+
+  const hydrateOverview = useCallback(
+    async (signal?: AbortSignal) => {
+      if (!allowOwner) {
+        setLoading(false);
+        return;
+      }
+      const requestedStoreId = activeStore.id;
+      setLoading(true);
+      setError(null);
+
+      const [ovRes, subRes] = await Promise.all([
+        fetchSellerOnboardingOverview({ apiUrl, token, activeStore, signal }),
+        fetchSellerOnboardingSubmissions({ apiUrl, token, activeStore, signal })
+      ]);
+
+      if (ovRes.aborted || subRes.aborted || requestedStoreId !== activeStoreIdRef.current) {
+        return;
+      }
+
+      if (ovRes.authExpired || subRes.authExpired) {
+        onAuthExpired(ovRes.error || subRes.error || undefined);
+        return;
+      }
+
+      if (!ovRes.ok || !ovRes.data) {
+        setError(ovRes.error || 'Unable to load store onboarding workspace.');
+        setLoading(false);
+        return;
+      }
+
+      const ov = ovRes.data;
+      setOverview(ov);
+      setBusinessName(ov.profile.businessName || ov.store.businessName || '');
+      setCategory(ov.profile.category || ov.store.category || 'GROCERY');
+      setBusinessTypeConfirmed(Boolean(ov.profile.businessTypeConfirmed));
+      setFixedPremisesConfirmed(Boolean(ov.profile.fixedPremisesConfirmed));
+      setPremisesOwnershipType(ov.profile.premisesOwnershipType || 'RENTED');
+      setAddress(ov.profile.address || '');
+      setPincode(ov.profile.pincode || '');
+      setLatitude(ov.profile.latitude !== null ? String(ov.profile.latitude) : '');
+      setLongitude(ov.profile.longitude !== null ? String(ov.profile.longitude) : '');
+      setGpsAccuracyMeters(
+        ov.profile.gpsAccuracyMeters !== null ? String(ov.profile.gpsAccuracyMeters) : ''
+      );
+
+      const subs = subRes.ok && subRes.data ? subRes.data.submissions : [];
+      setSubmissions(subs);
+      onStatusSync?.({
+        onboardingStatus: ov.verificationStatus.status,
+        submissionsCount: subs.length
+      });
       setLoading(false);
-      return;
-    }
-    setLoading(true);
-    setError(null);
+    },
+    [allowOwner, apiUrl, token, activeStore, onAuthExpired, onStatusSync]
+  );
 
-    const [ovRes, subRes] = await Promise.all([
-      fetchSellerOnboardingOverview({ apiUrl, token, activeStore }),
-      fetchSellerOnboardingSubmissions({ apiUrl, token, activeStore })
-    ]);
-
-    if (ovRes.authExpired || subRes.authExpired) {
-      onAuthExpired(ovRes.error || subRes.error || undefined);
-      return;
-    }
-
-    if (!ovRes.ok || !ovRes.data) {
-      setError(ovRes.error || 'Unable to load store onboarding workspace.');
-      setLoading(false);
-      return;
-    }
-
-    const ov = ovRes.data;
-    setOverview(ov);
-    setBusinessName(ov.profile.businessName || ov.store.businessName || '');
-    setCategory(ov.profile.category || ov.store.category || 'GROCERY');
-    setBusinessTypeConfirmed(Boolean(ov.profile.businessTypeConfirmed));
-    setFixedPremisesConfirmed(Boolean(ov.profile.fixedPremisesConfirmed));
-    setPremisesOwnershipType(ov.profile.premisesOwnershipType || 'RENTED');
-    setAddress(ov.profile.address || '');
-    setPincode(ov.profile.pincode || '');
-    setLatitude(ov.profile.latitude !== null ? String(ov.profile.latitude) : '');
-    setLongitude(ov.profile.longitude !== null ? String(ov.profile.longitude) : '');
-    setGpsAccuracyMeters(
-      ov.profile.gpsAccuracyMeters !== null ? String(ov.profile.gpsAccuracyMeters) : ''
-    );
-
-    const subs = subRes.ok && subRes.data ? subRes.data.submissions : [];
-    setSubmissions(subs);
-    onStatusSync?.({
-      onboardingStatus: ov.verificationStatus.status,
-      submissionsCount: subs.length
-    });
-    setLoading(false);
-  }, [allowOwner, apiUrl, token, activeStore, onAuthExpired, onStatusSync]);
-
+  // Immediately clear previous store onboarding state and abort in-flight fetches on store switch
   useEffect(() => {
-    void hydrateOverview();
-  }, [hydrateOverview]);
+    setOverview(null);
+    setSubmissions([]);
+    setPreviewTarget(null);
+    setSuccessMsg(null);
+    setError(null);
+    setLocationWarningBanner(null);
+
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    void hydrateOverview(controller?.signal);
+    return () => {
+      controller?.abort();
+    };
+  }, [activeStore.id, hydrateOverview]);
 
   const handleSaveDraft = async (e: React.FormEvent) => {
     e.preventDefault();

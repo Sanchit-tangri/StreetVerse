@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   AdminAccountPublic,
   clearAdminSession,
@@ -57,15 +57,18 @@ export function useAdminSession(): UseAdminSessionState {
     setAuthChecked(true);
   }, []);
 
-  return {
-    apiUrl,
-    authChecked,
-    status,
-    admin,
-    token,
-    errorMessage,
-    refresh,
-    logout,
-    acceptLogin
-  };
+  return useMemo(
+    () => ({
+      apiUrl,
+      authChecked,
+      status,
+      admin,
+      token,
+      errorMessage,
+      refresh,
+      logout,
+      acceptLogin
+    }),
+    [apiUrl, authChecked, status, admin, token, errorMessage, refresh, logout, acceptLogin]
+  );
 }

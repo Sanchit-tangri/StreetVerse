@@ -24,10 +24,10 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
 }) => {
   const [fullName, setFullName] = useState(user.fullName || '');
   const [email, setEmail] = useState(user.email || '');
-  
+
   const [isVerifyingEmail, setIsVerifyingEmail] = useState(false);
   const [otp, setOtp] = useState('');
-  
+
   const [status, setStatus] = useState<{ type: 'error' | 'success' | 'info'; message: string } | null>(null);
   const [loading, setLoading] = useState(false);
 
@@ -63,8 +63,6 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
       return;
     }
 
-    // If only name changed, we could just update it. 
-    // For simplicity, let's assume we trigger OTP if email changes.
     if (email !== user.email) {
       setLoading(true);
       try {
@@ -73,18 +71,19 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
           { newEmail: email },
           { withCredentials: true, headers: getAuthHeaders() }
         );
-        
+
         setIsVerifyingEmail(true);
-        setStatus({ type: 'success', message: 'OTP sent to your new email!' });
+        setStatus({ type: 'success', message: 'Verification code sent to your new email.' });
       } catch (err: any) {
-        handleUnauthorizedResponse(err, 'Failed to send OTP.');
+        handleUnauthorizedResponse(err, 'Failed to send verification code.');
       } finally {
         setLoading(false);
       }
     } else {
-      // Just update name
-      // TODO: Implement name only update in gateway if needed
-      setStatus({ type: 'info', message: 'Name update API pending implementation.' });
+      setStatus({
+        type: 'info',
+        message: 'Name updates are not supported separately yet; enter a new email to update via OTP.'
+      });
     }
   };
 
@@ -102,102 +101,124 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
         { newEmail: email, otp },
         { withCredentials: true, headers: getAuthHeaders() }
       );
-      
-      setStatus({ type: 'success', message: 'Email updated successfully!' });
+
+      setStatus({ type: 'success', message: 'Email updated successfully.' });
       onUserUpdated({ ...user, ...res.data.user });
-      setTimeout(() => onClose(), 1500);
+      setTimeout(() => onClose(), 1200);
     } catch (err: any) {
-      handleUnauthorizedResponse(err, 'Invalid OTP.');
+      handleUnauthorizedResponse(err, 'Invalid verification code.');
     } finally {
       setLoading(false);
     }
   };
 
   return (
-    <div style={{ position: 'fixed', inset: 0, backgroundColor: 'rgba(0,0,0,0.5)', display: 'flex', alignItems: 'center', justifyContent: 'center', zIndex: 100 }}>
-      <div style={{ backgroundColor: '#FFFDF9', borderRadius: '24px', width: '100%', maxWidth: '400px', padding: '2rem', position: 'relative', boxShadow: '0 20px 40px rgba(0,0,0,0.2)' }}>
-        
-        <button 
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="profile-settings-title"
+      className="fixed inset-0 z-50 bg-black/50 backdrop-blur-[2px] flex items-center justify-center p-4"
+    >
+      <div className="w-full max-w-md rounded-2xl bg-surface-container-lowest border border-outline-variant p-6 shadow-xl relative flex flex-col gap-5">
+        <button
+          type="button"
           onClick={onClose}
-          style={{ position: 'absolute', top: '1.25rem', right: '1.25rem', background: 'none', border: 'none', cursor: 'pointer', color: '#A8A29E' }}
+          aria-label="Close email settings"
+          className="absolute top-4 right-4 min-h-[36px] min-w-[36px] rounded-lg hover:bg-surface-container-low flex items-center justify-center text-on-surface-variant"
         >
-          <X size={24} />
+          <X className="w-5 h-5" aria-hidden="true" />
         </button>
 
-        <h2 style={{ fontSize: '1.5rem', fontWeight: 800, color: '#292524', marginBottom: '1.5rem', marginTop: 0 }}>
-          Profile Settings
+        <h2 id="profile-settings-title" className="font-display text-xl font-bold text-on-surface pr-8">
+          Account &amp; email settings
         </h2>
 
         {status && (
-          <div style={{ 
-            padding: '0.75rem', 
-            borderRadius: '12px', 
-            marginBottom: '1.5rem',
-            display: 'flex',
-            alignItems: 'center',
-            gap: '0.5rem',
-            backgroundColor: status.type === 'error' ? '#FEF2F2' : status.type === 'success' ? '#ECFDF5' : '#EFF6FF',
-            color: status.type === 'error' ? '#B91C1C' : status.type === 'success' ? '#059669' : '#1D4ED8',
-            fontSize: '0.85rem',
-            fontWeight: 600
-          }}>
-            {status.type === 'error' ? <ShieldAlert size={16} /> : <CheckCircle2 size={16} />}
-            {status.message}
+          <div
+            role="status"
+            className={`rounded-xl px-3.5 py-2.5 text-sm font-medium flex items-start gap-2 border ${
+              status.type === 'error'
+                ? 'bg-error-container border-error/30 text-on-error-container'
+                : status.type === 'success'
+                  ? 'bg-secondary-container border-secondary/30 text-on-secondary-container'
+                  : 'bg-surface-container-low border-outline-variant text-on-surface-variant'
+            }`}
+          >
+            {status.type === 'error' ? (
+              <ShieldAlert className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+            ) : (
+              <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+            )}
+            <span>{status.message}</span>
           </div>
         )}
 
         {!isVerifyingEmail ? (
-          <form onSubmit={handleRequestEmailChange} style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-            <div>
-              <label style={{ display: 'block', fontSize: '0.85rem', fontWeight: 600, color: '#44403C', marginBottom: '0.4rem' }}>Full Name</label>
-              <input 
-                type="text" 
+          <form onSubmit={handleRequestEmailChange} className="flex flex-col gap-4">
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="profile-fullname-input" className="text-sm font-medium text-on-surface">
+                Full name
+              </label>
+              <input
+                id="profile-fullname-input"
+                type="text"
+                readOnly
                 value={fullName}
                 onChange={(e) => setFullName(e.target.value)}
-                style={{ width: '100%', padding: '0.75rem 1rem', borderRadius: '12px', border: '1px solid #E7E5E4', backgroundColor: '#FFF', fontSize: '0.9rem', color: '#292524', outline: 'none' }}
+                className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-surface-container-low border border-outline-variant text-sm text-on-surface-variant"
               />
             </div>
-            
-            <div>
-              <label style={{ display: 'block', fontSize: '0.85rem', fontWeight: 600, color: '#44403C', marginBottom: '0.4rem' }}>Email Address</label>
-              <input 
-                type="email" 
+
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="profile-email-input" className="text-sm font-medium text-on-surface">
+                Email address
+              </label>
+              <input
+                id="profile-email-input"
+                type="email"
+                required
                 value={email}
                 onChange={(e) => setEmail(e.target.value)}
-                style={{ width: '100%', padding: '0.75rem 1rem', borderRadius: '12px', border: '1px solid #E7E5E4', backgroundColor: '#FFF', fontSize: '0.9rem', color: '#292524', outline: 'none' }}
+                className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-surface-container-low border border-outline-variant text-sm text-on-surface"
               />
             </div>
 
-            <div style={{ fontSize: '0.75rem', color: '#78716C', marginTop: '-0.5rem' }}>
-              Note: Changing your email will require verification.
-            </div>
+            <p className="text-xs text-on-surface-variant">
+              Changing your email sends a 6-digit verification code to confirm ownership.
+            </p>
 
-            <button 
-              type="submit" 
+            <button
+              type="submit"
               disabled={loading}
-              style={{ marginTop: '0.5rem', backgroundColor: '#D97706', color: '#FFF', border: 'none', padding: '0.85rem', borderRadius: '12px', fontWeight: 700, cursor: loading ? 'not-allowed' : 'pointer', opacity: loading ? 0.7 : 1 }}
+              className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-primary text-on-primary text-sm font-semibold hover:opacity-95 disabled:opacity-50"
             >
-              {loading ? 'Processing...' : 'Save Changes'}
+              {loading ? 'Sending code...' : 'Save changes'}
             </button>
           </form>
         ) : (
-          <form onSubmit={handleVerifyEmail} style={{ display: 'flex', flexDirection: 'column', gap: '1rem' }}>
-            <div>
-              <label style={{ display: 'block', fontSize: '0.85rem', fontWeight: 600, color: '#44403C', marginBottom: '0.4rem' }}>Enter Verification OTP</label>
-              <input 
-                type="text" 
+          <form onSubmit={handleVerifyEmail} className="flex flex-col gap-4">
+            <div className="flex flex-col gap-1.5">
+              <label htmlFor="profile-otp-input" className="text-sm font-medium text-on-surface">
+                Verification code
+              </label>
+              <input
+                id="profile-otp-input"
+                type="text"
+                inputMode="numeric"
+                maxLength={6}
+                required
                 value={otp}
-                onChange={(e) => setOtp(e.target.value)}
-                placeholder="6-digit code"
-                style={{ width: '100%', padding: '0.75rem 1rem', borderRadius: '12px', border: '1px solid #E7E5E4', backgroundColor: '#FFF', fontSize: '0.9rem', color: '#292524', outline: 'none', textAlign: 'center', letterSpacing: '0.1em', fontWeight: 700 }}
+                onChange={(e) => setOtp(e.target.value.replace(/\D/g, ''))}
+                placeholder="000000"
+                className="w-full min-h-[48px] px-4 py-2 rounded-xl bg-surface-container-low border border-outline-variant text-center text-lg font-semibold tracking-[0.35em] text-on-surface tabular-nums"
               />
             </div>
-            <button 
-              type="submit" 
-              disabled={loading}
-              style={{ marginTop: '0.5rem', backgroundColor: '#16A34A', color: '#FFF', border: 'none', padding: '0.85rem', borderRadius: '12px', fontWeight: 700, cursor: loading ? 'not-allowed' : 'pointer', opacity: loading ? 0.7 : 1 }}
+            <button
+              type="submit"
+              disabled={loading || otp.length < 6}
+              className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-primary text-on-primary text-sm font-semibold hover:opacity-95 disabled:opacity-50"
             >
-              {loading ? 'Verifying...' : 'Verify & Update Email'}
+              {loading ? 'Verifying...' : 'Verify and save email'}
             </button>
           </form>
         )}

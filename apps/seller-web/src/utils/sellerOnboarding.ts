@@ -246,6 +246,7 @@ export interface SellerApiCallResult<T> {
   details?: Record<string, unknown> | null;
   authExpired: boolean;
   forbidden: boolean;
+  aborted?: boolean;
 }
 
 const DEFAULT_TIMEOUT_MS = 12000;
@@ -292,15 +293,30 @@ function guardStoreOwnerAccess<T>(
   return null;
 }
 
-async function requestSellerJson<T>(params: {
+export async function requestSellerJson<T>(params: {
   apiUrl?: string;
   token: string;
   path: string;
-  method?: 'GET' | 'POST' | 'PUT' | 'DELETE';
+  method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   body?: unknown;
+  headers?: Record<string, string>;
+  signal?: AbortSignal;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
 }): Promise<SellerApiCallResult<T>> {
+  if (params.signal?.aborted) {
+    return {
+      ok: false,
+      status: 0,
+      data: null,
+      error: 'Request cancelled.',
+      code: 'REQUEST_CANCELLED',
+      authExpired: false,
+      forbidden: false,
+      aborted: true
+    };
+  }
+
   const fetchImpl = params.fetchImpl || (typeof fetch !== 'undefined' ? fetch : null);
   if (!fetchImpl) {
     return {
@@ -317,13 +333,26 @@ async function requestSellerJson<T>(params: {
   const baseUrl = resolveSellerApiUrl(params.apiUrl);
   const timeoutMs = params.timeoutMs ?? DEFAULT_TIMEOUT_MS;
   const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
-  const timer = controller && timeoutMs > 0 ? setTimeout(() => controller.abort(), timeoutMs) : null;
+  let timedOut = false;
+  const onExternalAbort = () => {
+    controller?.abort();
+  };
+  if (controller && params.signal) {
+    params.signal.addEventListener('abort', onExternalAbort, { once: true });
+  }
+  const timer =
+    controller && timeoutMs > 0
+      ? setTimeout(() => {
+          timedOut = true;
+          controller.abort();
+        }, timeoutMs)
+      : null;
 
   try {
-    const headers = buildSellerAuthHeaders(
-      params.token,
-      params.body !== undefined ? { 'Content-Type': 'application/json' } : undefined
-    );
+    const headers = buildSellerAuthHeaders(params.token, {
+      ...(params.body !== undefined ? { 'Content-Type': 'application/json' } : {}),
+      ...(params.headers || {})
+    });
     const res = await fetchImpl(`${baseUrl}${params.path}`, {
       method: params.method || 'GET',
       headers,
@@ -386,6 +415,18 @@ async function requestSellerJson<T>(params: {
       forbidden: false
     };
   } catch (err: any) {
+    if (params.signal?.aborted || (err?.name === 'AbortError' && !timedOut)) {
+      return {
+        ok: false,
+        status: 0,
+        data: null,
+        error: 'Request cancelled.',
+        code: 'REQUEST_CANCELLED',
+        authExpired: false,
+        forbidden: false,
+        aborted: true
+      };
+    }
     const isAbort = err?.name === 'AbortError';
     return {
       ok: false,
@@ -402,6 +443,9 @@ async function requestSellerJson<T>(params: {
     if (timer !== null) {
       clearTimeout(timer);
     }
+    if (params.signal) {
+      params.signal.removeEventListener('abort', onExternalAbort);
+    }
   }
 }
 
@@ -409,6 +453,7 @@ export async function fetchSellerOnboardingOverview(params: {
   apiUrl?: string;
   token: string | null | undefined;
   activeStore: AuthorizedSellerStore | null | undefined;
+  signal?: AbortSignal;
   fetchImpl?: typeof fetch;
 }): Promise<SellerApiCallResult<{ success: true } & OnboardingOverview>> {
   const denied = guardStoreOwnerAccess<{ success: true } & OnboardingOverview>(
@@ -421,6 +466,7 @@ export async function fetchSellerOnboardingOverview(params: {
     apiUrl: params.apiUrl,
     token: params.token!.trim(),
     path: `/api/v1/seller/stores/${encodeURIComponent(params.activeStore!.id)}/onboarding`,
+    signal: params.signal,
     fetchImpl: params.fetchImpl
   });
 }
@@ -774,6 +820,7 @@ export async function fetchSellerOnboardingSubmissions(params: {
   apiUrl?: string;
   token: string | null | undefined;
   activeStore: AuthorizedSellerStore | null | undefined;
+  signal?: AbortSignal;
   fetchImpl?: typeof fetch;
 }): Promise<SellerApiCallResult<{ success: true; submissions: SubmissionSummary[] }>> {
   const denied = guardStoreOwnerAccess<{ success: true; submissions: SubmissionSummary[] }>(
@@ -786,6 +833,7 @@ export async function fetchSellerOnboardingSubmissions(params: {
     apiUrl: params.apiUrl,
     token: params.token!.trim(),
     path: `/api/v1/seller/stores/${encodeURIComponent(params.activeStore!.id)}/onboarding/submissions`,
+    signal: params.signal,
     fetchImpl: params.fetchImpl
   });
 }
@@ -794,6 +842,7 @@ export async function fetchSellerStoreCompliance(params: {
   apiUrl?: string;
   token: string | null | undefined;
   activeStore: AuthorizedSellerStore | null | undefined;
+  signal?: AbortSignal;
   fetchImpl?: typeof fetch;
 }): Promise<SellerApiCallResult<{ success: true } & OwnerStoreComplianceView>> {
   const denied = guardStoreOwnerAccess<{ success: true } & OwnerStoreComplianceView>(
@@ -806,6 +855,7 @@ export async function fetchSellerStoreCompliance(params: {
     apiUrl: params.apiUrl,
     token: params.token!.trim(),
     path: `/api/v1/seller/stores/${encodeURIComponent(params.activeStore!.id)}/compliance`,
+    signal: params.signal,
     fetchImpl: params.fetchImpl
   });
 }
@@ -896,6 +946,7 @@ export async function fetchStoreOwnerNotifications(params: {
   unreadOnly?: boolean;
   limit?: number;
   offset?: number;
+  signal?: AbortSignal;
   fetchImpl?: typeof fetch;
 }): Promise<
   SellerApiCallResult<{
@@ -929,6 +980,7 @@ export async function fetchStoreOwnerNotifications(params: {
     apiUrl: params.apiUrl,
     token: params.token!.trim(),
     path: `/api/v1/seller/stores/${encodeURIComponent(params.activeStore!.id)}/notifications${query}`,
+    signal: params.signal,
     fetchImpl: params.fetchImpl
   });
 }
@@ -961,6 +1013,7 @@ export async function fetchAccountOwnerNotifications(params: {
   unreadOnly?: boolean;
   limit?: number;
   offset?: number;
+  signal?: AbortSignal;
   fetchImpl?: typeof fetch;
 }): Promise<
   SellerApiCallResult<{
@@ -987,6 +1040,7 @@ export async function fetchAccountOwnerNotifications(params: {
     apiUrl: params.apiUrl,
     token: params.token.trim(),
     path: `/api/v1/seller/notifications${query}`,
+    signal: params.signal,
     fetchImpl: params.fetchImpl
   });
 }

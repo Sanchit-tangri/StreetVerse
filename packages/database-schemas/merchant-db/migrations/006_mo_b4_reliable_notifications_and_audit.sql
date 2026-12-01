@@ -32,38 +32,82 @@ ALTER TABLE owner_notification_events
 
 DO $$
 DECLARE
-    chk_name TEXT;
+    req_vals TEXT[] := ARRAY[
+        'PENDING',
+        'PROCESSING',
+        'RETRYING',
+        'DELIVERED',
+        'SENT',
+        'TERMINAL_FAILED',
+        'FAILED',
+        'CANCELLED'
+    ];
+    existing_vals TEXT[];
+    merged_vals   TEXT[];
+    missing_cnt   INT;
+    unnamed_cnt   INT;
+    drop_row      RECORD;
+    list_sql      TEXT;
 BEGIN
-    SELECT c.conname INTO chk_name
+    SELECT ARRAY(
+        SELECT DISTINCT m[1]
+        FROM pg_constraint c,
+             LATERAL regexp_matches(pg_get_constraintdef(c.oid), '''([A-Z][A-Z0-9_]+)''', 'g') AS m
+        WHERE c.conrelid = 'owner_notification_events'::regclass
+          AND c.contype = 'c'
+          AND (
+              c.conname = 'chk_owner_notification_delivery_status'
+              OR (
+                  pg_get_constraintdef(c.oid) LIKE '%delivery_status%'
+                  AND pg_get_constraintdef(c.oid) LIKE '%PENDING%'
+              )
+          )
+    ) INTO existing_vals;
+
+    SELECT COUNT(*) INTO missing_cnt
+    FROM unnest(req_vals) AS r(v)
+    WHERE NOT (r.v = ANY(COALESCE(existing_vals, ARRAY[]::text[])));
+
+    SELECT COUNT(*) INTO unnamed_cnt
     FROM pg_constraint c
     WHERE c.conrelid = 'owner_notification_events'::regclass
       AND c.contype = 'c'
       AND pg_get_constraintdef(c.oid) LIKE '%delivery_status%'
       AND pg_get_constraintdef(c.oid) LIKE '%PENDING%'
-      AND c.conname <> 'chk_owner_notification_delivery_status'
-    LIMIT 1;
+      AND c.conname <> 'chk_owner_notification_delivery_status';
 
-    IF chk_name IS NOT NULL THEN
-        EXECUTE format('ALTER TABLE owner_notification_events DROP CONSTRAINT %I', chk_name);
-    END IF;
-
-    IF NOT EXISTS (
+    IF missing_cnt > 0 OR unnamed_cnt > 0 OR NOT EXISTS (
         SELECT 1 FROM pg_constraint
         WHERE conrelid = 'owner_notification_events'::regclass
           AND conname = 'chk_owner_notification_delivery_status'
     ) THEN
-        ALTER TABLE owner_notification_events
-            ADD CONSTRAINT chk_owner_notification_delivery_status
-            CHECK (delivery_status IN (
-                'PENDING',
-                'PROCESSING',
-                'RETRYING',
-                'DELIVERED',
-                'SENT',
-                'TERMINAL_FAILED',
-                'FAILED',
-                'CANCELLED'
-            ));
+        SELECT ARRAY(
+            SELECT DISTINCT val
+            FROM unnest(COALESCE(existing_vals, ARRAY[]::text[]) || req_vals) AS t(val)
+            ORDER BY val
+        ) INTO merged_vals;
+
+        FOR drop_row IN
+            SELECT c.conname
+            FROM pg_constraint c
+            WHERE c.conrelid = 'owner_notification_events'::regclass
+              AND c.contype = 'c'
+              AND (
+                  c.conname = 'chk_owner_notification_delivery_status'
+                  OR (
+                      pg_get_constraintdef(c.oid) LIKE '%delivery_status%'
+                      AND pg_get_constraintdef(c.oid) LIKE '%PENDING%'
+                  )
+              )
+        LOOP
+            EXECUTE format('ALTER TABLE owner_notification_events DROP CONSTRAINT %I', drop_row.conname);
+        END LOOP;
+
+        SELECT string_agg(quote_literal(v), ', ') INTO list_sql FROM unnest(merged_vals) AS v;
+        EXECUTE format(
+            'ALTER TABLE owner_notification_events ADD CONSTRAINT chk_owner_notification_delivery_status CHECK (delivery_status IN (%s))',
+            list_sql
+        );
     END IF;
 END $$;
 

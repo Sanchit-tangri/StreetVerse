@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   AuthorizedSellerStore,
   canManageStoreKyc
@@ -18,14 +18,20 @@ export interface OwnerNotificationsWorkspaceProps {
   activeStore: AuthorizedSellerStore;
   authorizedStores: AuthorizedSellerStore[];
   onUnreadCountChange?: (totalUnread: number) => void;
-  onNavigateTarget: (target: { storeId: string; tab: 'ONBOARDING' | 'COMPLIANCE' }) => void;
+  onNavigateTarget: (target: { storeId: string; tab: 'ONBOARDING' | 'COMPLIANCE' | 'ORDERS' | 'BILLING' }) => void;
   onAuthExpired: (message?: string) => void;
 }
 
 const COMPLIANCE_EVENT_PREFIXES = ['WARNING_', 'SUSPENSION_', 'STORE_SUSPENDED', 'STORE_REACTIVATED', 'COMPLIANCE_'];
 
-export function resolveNotificationTargetTab(eventType: string): 'ONBOARDING' | 'COMPLIANCE' {
+export function resolveNotificationTargetTab(eventType: string): 'ONBOARDING' | 'COMPLIANCE' | 'ORDERS' | 'BILLING' {
   const upper = String(eventType || '').toUpperCase();
+  if (upper.startsWith('SUBSCRIPTION_')) {
+    return 'BILLING';
+  }
+  if (upper.startsWith('ORDER_')) {
+    return 'ORDERS';
+  }
   if (COMPLIANCE_EVENT_PREFIXES.some((prefix) => upper.includes(prefix))) {
     return 'COMPLIANCE';
   }
@@ -59,6 +65,9 @@ export const OwnerNotificationsWorkspace: React.FC<OwnerNotificationsWorkspacePr
   const [markingAll, setMarkingAll] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
+  const activeStoreIdRef = useRef(activeStore.id);
+  activeStoreIdRef.current = activeStore.id;
+
   const refreshUnreadSummary = useCallback(async () => {
     const summaryRes = await fetchAccountUnreadSummary({ apiUrl, token });
     if (summaryRes.ok && summaryRes.data) {
@@ -67,32 +76,62 @@ export const OwnerNotificationsWorkspace: React.FC<OwnerNotificationsWorkspacePr
     }
   }, [apiUrl, token, onUnreadCountChange]);
 
-  const loadNotifications = useCallback(async () => {
-    setLoading(true);
-    setError(null);
+  const loadNotifications = useCallback(
+    async (signal?: AbortSignal) => {
+      const requestedStoreId = activeStore.id;
+      setLoading(true);
+      setError(null);
 
-    if (scope === 'STORE') {
-      if (!allowOwner) {
-        setNotifications([]);
-        setTotalCount(0);
-        setUnreadCount(0);
+      if (scope === 'STORE') {
+        if (!allowOwner) {
+          setNotifications([]);
+          setTotalCount(0);
+          setUnreadCount(0);
+          setLoading(false);
+          return;
+        }
+        const res = await fetchStoreOwnerNotifications({
+          apiUrl,
+          token,
+          activeStore,
+          unreadOnly,
+          limit,
+          offset,
+          signal
+        });
+        if (res.aborted || requestedStoreId !== activeStoreIdRef.current) return;
+        if (res.authExpired) {
+          onAuthExpired(res.error || undefined);
+          return;
+        }
+        if (!res.ok || !res.data) {
+          setError(res.error || 'Failed to load store notifications.');
+          setLoading(false);
+          return;
+        }
+        setNotifications(res.data.notifications);
+        setTotalCount(res.data.totalCount);
+        setUnreadCount(res.data.unreadCount);
         setLoading(false);
+        void refreshUnreadSummary();
         return;
       }
-      const res = await fetchStoreOwnerNotifications({
+
+      const res = await fetchAccountOwnerNotifications({
         apiUrl,
         token,
-        activeStore,
         unreadOnly,
         limit,
-        offset
+        offset,
+        signal
       });
+      if (res.aborted || requestedStoreId !== activeStoreIdRef.current) return;
       if (res.authExpired) {
         onAuthExpired(res.error || undefined);
         return;
       }
       if (!res.ok || !res.data) {
-        setError(res.error || 'Failed to load store notifications.');
+        setError(res.error || 'Failed to load account notifications.');
         setLoading(false);
         return;
       }
@@ -101,34 +140,25 @@ export const OwnerNotificationsWorkspace: React.FC<OwnerNotificationsWorkspacePr
       setUnreadCount(res.data.unreadCount);
       setLoading(false);
       void refreshUnreadSummary();
-      return;
-    }
-
-    const res = await fetchAccountOwnerNotifications({
-      apiUrl,
-      token,
-      unreadOnly,
-      limit,
-      offset
-    });
-    if (res.authExpired) {
-      onAuthExpired(res.error || undefined);
-      return;
-    }
-    if (!res.ok || !res.data) {
-      setError(res.error || 'Failed to load account notifications.');
-      setLoading(false);
-      return;
-    }
-    setNotifications(res.data.notifications);
-    setTotalCount(res.data.totalCount);
-    setUnreadCount(res.data.unreadCount);
-    setLoading(false);
-    void refreshUnreadSummary();
-  }, [scope, allowOwner, apiUrl, token, activeStore, unreadOnly, offset, onAuthExpired, refreshUnreadSummary]);
+    },
+    [scope, allowOwner, apiUrl, token, activeStore, unreadOnly, offset, onAuthExpired, refreshUnreadSummary]
+  );
 
   useEffect(() => {
-    void loadNotifications();
+    setNotifications([]);
+    setTotalCount(0);
+    setUnreadCount(0);
+    setOffset(0);
+    setError(null);
+    setScope(allowOwner ? 'STORE' : 'ACCOUNT');
+  }, [activeStore.id, allowOwner]);
+
+  useEffect(() => {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    void loadNotifications(controller?.signal);
+    return () => {
+      controller?.abort();
+    };
   }, [loadNotifications]);
 
   const handleMarkOneRead = async (notification: OwnerNotificationRecord) => {
@@ -316,7 +346,11 @@ export const OwnerNotificationsWorkspace: React.FC<OwnerNotificationsWorkspacePr
                       onClick={() => onNavigateTarget({ storeId: n.storeId, tab: targetTab })}
                       className="px-3 py-1.5 rounded-lg bg-surface-container-lowest border border-surface-container hover:border-primary text-primary text-xs font-bold"
                     >
-                      {targetTab === 'COMPLIANCE' ? 'Open Compliance' : 'Open Onboarding'}
+                      {targetTab === 'ORDERS'
+                        ? 'Open Orders'
+                        : targetTab === 'COMPLIANCE'
+                          ? 'Open Compliance'
+                          : 'Open Onboarding'}
                     </button>
                   )}
                   {!n.isRead && (

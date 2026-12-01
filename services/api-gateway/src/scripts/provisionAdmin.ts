@@ -1,7 +1,6 @@
 import dotenv from 'dotenv';
 import { createStrictPgPool } from '../db/postgres';
-import { applyMob1Migration } from '../db/migrations/mob1AdminMigration';
-import { applyGroceryCatalogueMigration } from '../db/migrations/groceryCatalogueMigration';
+import { runMerchantMigrations } from '../db/migrations';
 import { provisionAdminAccount, validateAdminPasswordStrength } from '../services/adminAuth';
 
 dotenv.config();
@@ -36,8 +35,7 @@ async function main(): Promise<void> {
   const pool = createStrictPgPool(merchantDbUrl, 'merchant');
 
   try {
-    await applyMob1Migration(pool);
-    await applyGroceryCatalogueMigration(pool);
+    await runMerchantMigrations(pool);
     const result = await provisionAdminAccount(pool, {
       email,
       fullName,

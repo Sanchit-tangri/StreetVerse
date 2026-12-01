@@ -1,12 +1,14 @@
-import React, { useState, useEffect } from 'react';
-import { 
-  Store, 
-  ArrowRight, 
-  CheckCircle2, 
-  AlertCircle, 
-  RotateCw,
+import React, { useEffect, useState } from 'react';
+import { useRouter } from 'next/router';
+import {
+  AlertCircle,
+  CheckCircle2,
   Eye,
-  EyeOff
+  EyeOff,
+  Loader2,
+  ShieldCheck,
+  ShoppingBag,
+  Store
 } from 'lucide-react';
 import {
   AuthorizedSellerStore,
@@ -16,7 +18,9 @@ import {
   saveSellerAccessToken,
   SellerAccountProfile
 } from '../../utils/sellerSession';
+import { loginAdminAccount } from '../../utils/adminSession';
 import { STORE_CATEGORY_OPTIONS } from '../../utils/onboardingConstants';
+import { buildWorkspaceLoginUrl } from '../../utils/portalOrigins';
 
 export interface AuthenticatedSellerSessionPayload {
   status: 'authenticated' | 'no_stores';
@@ -29,13 +33,22 @@ export interface AuthenticatedSellerSessionPayload {
 interface SellerAuthProps {
   onAuthSuccess: (session: AuthenticatedSellerSessionPayload) => void;
   sessionNotice?: string | null;
+  initialWorkspace?: 'SELLER' | 'ADMIN';
+  onAdminLoginRedirect?: () => void;
 }
 
-export const SellerAuth: React.FC<SellerAuthProps> = ({ onAuthSuccess, sessionNotice = null }) => {
+export const SellerAuth: React.FC<SellerAuthProps> = ({
+  onAuthSuccess,
+  sessionNotice = null,
+  initialWorkspace = 'SELLER',
+  onAdminLoginRedirect
+}) => {
+  const router = useRouter();
+  const [workspace, setWorkspace] = useState<'SELLER' | 'ADMIN'>(initialWorkspace);
   const [isLogin, setIsLogin] = useState(true);
   const [step, setStep] = useState<'CREDENTIALS' | 'OTP'>('CREDENTIALS');
 
-  // Form fields
+  // Seller login / registration fields
   const [identifier, setIdentifier] = useState('');
   const [password, setPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
@@ -47,11 +60,16 @@ export const SellerAuth: React.FC<SellerAuthProps> = ({ onAuthSuccess, sessionNo
   const [address, setAddress] = useState('');
   const [pincode, setPincode] = useState('411038');
 
-  // OTP
+  // Admin fields (when user toggles Admin Portal tab in-place on origin :3001)
+  const [adminEmail, setAdminEmail] = useState('');
+  const [adminPassword, setAdminPassword] = useState('');
+  const [retryAfterSeconds, setRetryAfterSeconds] = useState<number | null>(null);
+
+  // OTP state
   const [emailForOtp, setEmailForOtp] = useState('');
   const [otp, setOtp] = useState('');
 
-  // UI state
+  // Status UI
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(sessionNotice || null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
@@ -60,20 +78,49 @@ export const SellerAuth: React.FC<SellerAuthProps> = ({ onAuthSuccess, sessionNo
   const API_URL = resolveSellerApiUrl();
 
   useEffect(() => {
+    setWorkspace(initialWorkspace);
+  }, [initialWorkspace]);
+
+  useEffect(() => {
     if (sessionNotice) {
       setError(sessionNotice);
     }
   }, [sessionNotice]);
+
+  useEffect(() => {
+    if (resendCooldown <= 0) return;
+    const timer = window.setInterval(() => {
+      setResendCooldown((prev) => (prev <= 1 ? 0 : prev - 1));
+    }, 1000);
+    return () => window.clearInterval(timer);
+  }, [resendCooldown]);
 
   const defaultHeaders = {
     'Content-Type': 'application/json',
     'ngrok-skip-browser-warning': 'true'
   };
 
-  const handleSubmitCredentials = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const handleSelectBuyerWorkspace = () => {
+    if (typeof window !== 'undefined') {
+      window.location.assign(buildWorkspaceLoginUrl('BUYER'));
+    }
+  };
+
+  const switchLocalWorkspace = (next: 'SELLER' | 'ADMIN') => {
+    setWorkspace(next);
+    setStep('CREDENTIALS');
+    setIsLogin(true);
     setError(null);
     setSuccessMsg(null);
+    setRetryAfterSeconds(null);
+  };
+
+  const handleSubmitCredentials = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (loading) return;
+    setError(null);
+    setSuccessMsg(null);
+    setRetryAfterSeconds(null);
     setLoading(true);
 
     try {
@@ -81,31 +128,32 @@ export const SellerAuth: React.FC<SellerAuthProps> = ({ onAuthSuccess, sessionNo
         const res = await fetch(`${API_URL}/api/v1/auth/seller/login`, {
           method: 'POST',
           headers: defaultHeaders,
-          body: JSON.stringify({ identifier, password })
+          body: JSON.stringify({ identifier: identifier.trim(), password })
         });
         const data = await res.json();
 
         if (!res.ok) {
-          throw new Error(data.error || 'Merchant login failed. Check credentials.');
+          throw new Error(data.error || 'Store sign in failed. Check your credentials.');
         }
 
         setEmailForOtp(data.email);
         setStep('OTP');
-        setSuccessMsg(data.message || 'Verification code sent to merchant email.');
-        startCooldown();
+        setOtp('');
+        setSuccessMsg(data.message || 'Verification code sent to your registered email.');
+        setResendCooldown(45);
       } else {
         const res = await fetch(`${API_URL}/api/v1/auth/seller/register`, {
           method: 'POST',
           headers: defaultHeaders,
           body: JSON.stringify({
-            business_name: businessName,
+            business_name: businessName.trim(),
             category,
-            owner_phone: ownerPhone,
-            owner_email: ownerEmail,
+            owner_phone: ownerPhone.trim(),
+            owner_email: ownerEmail.trim(),
             password,
-            upi_vpa: upiVpa,
-            address,
-            pincode,
+            upi_vpa: upiVpa.trim(),
+            address: address.trim(),
+            pincode: pincode.trim(),
             latitude: 18.5074,
             longitude: 73.8077
           })
@@ -113,16 +161,17 @@ export const SellerAuth: React.FC<SellerAuthProps> = ({ onAuthSuccess, sessionNo
         const data = await res.json();
 
         if (!res.ok) {
-          throw new Error(data.error || 'Merchant registration failed.');
+          throw new Error(data.error || 'Store registration failed.');
         }
 
         setEmailForOtp(data.email);
         setStep('OTP');
-        setSuccessMsg(data.message || 'Verification code sent to email.');
-        startCooldown();
+        setOtp('');
+        setSuccessMsg(data.message || 'Verification code sent to your owner email.');
+        setResendCooldown(45);
       }
     } catch (err: any) {
-      setError(err.message);
+      setError(err?.message || 'Unable to reach authentication service.');
     } finally {
       setLoading(false);
     }
@@ -130,6 +179,7 @@ export const SellerAuth: React.FC<SellerAuthProps> = ({ onAuthSuccess, sessionNo
 
   const handleVerifyOtp = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (loading) return;
     setError(null);
     setSuccessMsg(null);
     setLoading(true);
@@ -138,7 +188,7 @@ export const SellerAuth: React.FC<SellerAuthProps> = ({ onAuthSuccess, sessionNo
       const res = await fetch(`${API_URL}/api/v1/auth/seller/verify-otp`, {
         method: 'POST',
         headers: defaultHeaders,
-        body: JSON.stringify({ email: emailForOtp, otp })
+        body: JSON.stringify({ email: emailForOtp.trim(), otp: otp.trim() })
       });
       const data = await res.json();
 
@@ -148,7 +198,7 @@ export const SellerAuth: React.FC<SellerAuthProps> = ({ onAuthSuccess, sessionNo
 
       if (!saveSellerAccessToken(data?.token)) {
         clearSellerSession();
-        throw new Error('Authentication server did not issue a valid seller session token.');
+        throw new Error('Authentication server did not issue a valid store session token.');
       }
 
       const hydration = await hydrateSellerSession({
@@ -164,7 +214,7 @@ export const SellerAuth: React.FC<SellerAuthProps> = ({ onAuthSuccess, sessionNo
         if (hydration.status === 'unauthenticated' || hydration.status === 'forbidden') {
           clearSellerSession();
         }
-        throw new Error(hydration.errorMessage || 'Unable to verify seller session.');
+        throw new Error(hydration.errorMessage || 'Unable to verify store session.');
       }
 
       onAuthSuccess({
@@ -175,14 +225,14 @@ export const SellerAuth: React.FC<SellerAuthProps> = ({ onAuthSuccess, sessionNo
         token: hydration.token
       });
     } catch (err: any) {
-      setError(err.message);
+      setError(err?.message || 'Verification failed.');
     } finally {
       setLoading(false);
     }
   };
 
   const handleResendOtp = async () => {
-    if (resendCooldown > 0) return;
+    if (resendCooldown > 0 || loading) return;
     setError(null);
     setLoading(true);
 
@@ -190,582 +240,511 @@ export const SellerAuth: React.FC<SellerAuthProps> = ({ onAuthSuccess, sessionNo
       const res = await fetch(`${API_URL}/api/v1/auth/resend-otp`, {
         method: 'POST',
         headers: defaultHeaders,
-        body: JSON.stringify({ scope: 'seller', email: emailForOtp })
+        body: JSON.stringify({ scope: 'seller', email: emailForOtp.trim() })
       });
       const data = await res.json();
-      if (!res.ok) throw new Error(data.error || 'Failed to resend code.');
-      setSuccessMsg('A new verification code has been dispatched.');
-      startCooldown();
+      if (!res.ok) throw new Error(data.error || 'Failed to resend verification code.');
+      setSuccessMsg('A new 6-digit verification code has been sent.');
+      setResendCooldown(45);
     } catch (err: any) {
-      setError(err.message);
+      setError(err?.message || 'Could not resend verification code.');
     } finally {
       setLoading(false);
     }
   };
 
-  const startCooldown = () => {
-    setResendCooldown(45);
-    const interval = setInterval(() => {
-      setResendCooldown((prev) => {
-        if (prev <= 1) {
-          clearInterval(interval);
-          return 0;
-        }
-        return prev - 1;
-      });
-    }, 1000);
+  const handleAdminSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (loading) return;
+    setError(null);
+    setSuccessMsg(null);
+    setRetryAfterSeconds(null);
+    setLoading(true);
+
+    const res = await loginAdminAccount({
+      apiUrl: API_URL,
+      email: adminEmail.trim(),
+      password: adminPassword
+    });
+
+    setLoading(false);
+
+    if (!res.ok || !res.data) {
+      if (res.retryAfterSeconds) {
+        setRetryAfterSeconds(res.retryAfterSeconds);
+      }
+      setError(res.error || 'Administrator authentication failed.');
+      return;
+    }
+
+    if (onAdminLoginRedirect) {
+      onAdminLoginRedirect();
+    } else {
+      void router.push('/admin');
+    }
   };
 
   return (
-    <div className="auth-wrapper">
-      <div className="auth-card">
-        
-        {/* Clean Header */}
-        <div className="auth-header">
-          <div className="brand-badge">
-            <Store size={24} color="#FFF" />
-          </div>
-          <h1 className="brand-title">Merchant Portal</h1>
-          <p className="brand-subtitle">
-            {step === 'OTP' ? 'Enter security verification code' : isLogin ? 'Sign in to manage your store' : 'Register your local business'}
-          </p>
-        </div>
-
-        {/* Tab Switcher */}
-        {step === 'CREDENTIALS' && (
-          <div className="tab-container">
-            <button
-              type="button"
-              onClick={() => { setIsLogin(true); setError(null); }}
-              className={`tab-btn ${isLogin ? 'active' : ''}`}
-            >
-              Sign In
-            </button>
-            <button
-              type="button"
-              onClick={() => { setIsLogin(false); setError(null); }}
-              className={`tab-btn ${!isLogin ? 'active' : ''}`}
-            >
-              Register Store
-            </button>
-          </div>
-        )}
-
-        {/* Status Alerts */}
-        {error && (
-          <div className="alert-box error">
-            <AlertCircle size={16} />
-            <span>{error}</span>
-          </div>
-        )}
-
-        {successMsg && (
-          <div className="alert-box success">
-            <CheckCircle2 size={16} />
-            <span>{successMsg}</span>
-          </div>
-        )}
-
-        {/* Form View */}
-        {step === 'CREDENTIALS' && (
-          <form onSubmit={handleSubmitCredentials} className="auth-form">
-            {isLogin ? (
-              <>
-                <div className="form-group">
-                  <label className="form-label">Owner Email or Phone</label>
-                  <input
-                    type="text"
-                    required
-                    value={identifier}
-                    onChange={(e) => setIdentifier(e.target.value)}
-                    placeholder="owner@store.example"
-                    className="form-input"
-                  />
-                </div>
-
-                <div className="form-group">
-                  <label className="form-label">Password</label>
-                  <div className="input-with-icon">
-                    <input
-                      type={showPassword ? 'text' : 'password'}
-                      required
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder="••••••••"
-                      className="form-input"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowPassword(!showPassword)}
-                      className="eye-btn"
-                    >
-                      {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
-                    </button>
-                  </div>
-                </div>
-              </>
-            ) : (
-              <>
-                <div className="form-group">
-                  <label className="form-label">Store / Business Name</label>
-                  <input
-                    type="text"
-                    required
-                    value={businessName}
-                    onChange={(e) => setBusinessName(e.target.value)}
-                    placeholder="e.g. Pune Organics Mart"
-                    className="form-input"
-                  />
-                </div>
-
-                <div className="form-row">
-                  <div className="form-group flex-1">
-                    <label className="form-label">Category</label>
-                    <select
-                      value={category}
-                      onChange={(e) => setCategory(e.target.value)}
-                      className="form-input"
-                    >
-                      {STORE_CATEGORY_OPTIONS.map((opt) => (
-                        <option key={opt.value} value={opt.value}>
-                          {opt.label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div className="form-group flex-1">
-                    <label className="form-label">UPI ID (VPA)</label>
-                    <input
-                      type="text"
-                      required
-                      value={upiVpa}
-                      onChange={(e) => setUpiVpa(e.target.value)}
-                      placeholder="store@okhdfcbank"
-                      className="form-input"
-                    />
-                  </div>
-                </div>
-
-                <div className="form-row">
-                  <div className="form-group flex-1">
-                    <label className="form-label">Owner Phone</label>
-                    <input
-                      type="tel"
-                      required
-                      value={ownerPhone}
-                      onChange={(e) => setOwnerPhone(e.target.value)}
-                      placeholder="+919876543210"
-                      className="form-input"
-                    />
-                  </div>
-
-                  <div className="form-group flex-1">
-                    <label className="form-label">Owner Email</label>
-                    <input
-                      type="email"
-                      required
-                      value={ownerEmail}
-                      onChange={(e) => setOwnerEmail(e.target.value)}
-                      placeholder="owner@store.com"
-                      className="form-input"
-                    />
-                  </div>
-                </div>
-
-                <div className="form-group">
-                  <label className="form-label">Password</label>
-                  <div className="input-with-icon">
-                    <input
-                      type={showPassword ? 'text' : 'password'}
-                      required
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      placeholder="Min 8 characters"
-                      className="form-input"
-                    />
-                    <button
-                      type="button"
-                      onClick={() => setShowPassword(!showPassword)}
-                      className="eye-btn"
-                    >
-                      {showPassword ? <EyeOff size={16} /> : <Eye size={16} />}
-                    </button>
-                  </div>
-                </div>
-
-                <div className="form-row">
-                  <div className="form-group flex-2">
-                    <label className="form-label">Store Address</label>
-                    <input
-                      type="text"
-                      required
-                      value={address}
-                      onChange={(e) => setAddress(e.target.value)}
-                      placeholder="Shop 4, Mayur Colony, Kothrud"
-                      className="form-input"
-                    />
-                  </div>
-                  <div className="form-group flex-1">
-                    <label className="form-label">Pincode</label>
-                    <input
-                      type="text"
-                      required
-                      value={pincode}
-                      onChange={(e) => setPincode(e.target.value)}
-                      placeholder="411038"
-                      className="form-input"
-                    />
-                  </div>
-                </div>
-              </>
-            )}
-
-            <button type="submit" disabled={loading} className="primary-btn">
-              {loading ? (
-                <RotateCw size={16} className="spin" />
-              ) : (
-                <>
-                  <span>{isLogin ? 'Continue' : 'Register Store'}</span>
-                  <ArrowRight size={16} />
-                </>
-              )}
-            </button>
-          </form>
-        )}
-
-        {/* Step 2: 6-Digit OTP */}
-        {step === 'OTP' && (
-          <form onSubmit={handleVerifyOtp} className="auth-form">
-            <p className="otp-desc">
-              Security verification code sent to <strong>{emailForOtp}</strong>
-            </p>
-
-            <div className="form-group">
-              <input
-                type="text"
-                maxLength={6}
-                required
-                autoFocus
-                value={otp}
-                onChange={(e) => setOtp(e.target.value.replace(/\D/g, ''))}
-                placeholder="000000"
-                className="otp-input"
-              />
-            </div>
-
-            <button type="submit" disabled={loading || otp.length < 6} className="primary-btn">
-              {loading ? <RotateCw size={16} className="spin" /> : <span>Verify & Access Dashboard</span>}
-            </button>
-
-            <div className="otp-actions">
-              <button
-                type="button"
-                onClick={() => setStep('CREDENTIALS')}
-                className="back-btn"
-              >
-                &larr; Back
-              </button>
-              <button
-                type="button"
-                disabled={resendCooldown > 0 || loading}
-                onClick={handleResendOtp}
-                className="resend-btn"
-              >
-                {resendCooldown > 0 ? `Resend in ${resendCooldown}s` : 'Resend code'}
-              </button>
-            </div>
-          </form>
-        )}
-
+    <div className="w-full max-w-md bg-surface-container-lowest border border-outline-variant rounded-2xl p-6 sm:p-7 shadow-sm flex flex-col gap-5">
+      {/* Header */}
+      <div className="flex flex-col gap-1">
+        <h1 className="font-display text-2xl font-bold tracking-tight text-on-surface">
+          Welcome to StreetVerse
+        </h1>
+        <p className="text-sm text-on-surface-variant">
+          Choose where you want to continue
+        </p>
       </div>
 
-      <style jsx>{`
-        .auth-wrapper {
-          min-height: 100vh;
-          background-color: #FAF7F2;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          padding: 1.5rem;
-          font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', sans-serif;
-        }
+      {/* Unified Workspace Switcher */}
+      <div
+        role="tablist"
+        aria-label="Choose workspace"
+        className="grid grid-cols-1 sm:grid-cols-3 gap-2"
+      >
+        <button
+          type="button"
+          role="tab"
+          aria-selected="false"
+          onClick={handleSelectBuyerWorkspace}
+          className="flex items-center justify-center sm:flex-col gap-2 sm:gap-1 min-h-[44px] px-3 py-2.5 rounded-xl border border-outline-variant bg-surface-container-low hover:bg-surface-container text-on-surface-variant hover:text-on-surface text-xs sm:text-[13px] font-medium text-center transition-colors"
+        >
+          <ShoppingBag className="w-4 h-4 shrink-0" aria-hidden="true" />
+          <span>Shop as a Buyer</span>
+        </button>
 
-        .auth-card {
-          width: 100%;
-          max-width: 440px;
-          background: #FFFFFF;
-          border: 1px solid #E7E3DC;
-          border-radius: 20px;
-          box-shadow: 0 16px 36px -12px rgba(41, 37, 36, 0.08);
-          padding: 2.25rem 2rem;
-        }
+        <button
+          type="button"
+          role="tab"
+          aria-selected={workspace === 'SELLER'}
+          onClick={() => switchLocalWorkspace('SELLER')}
+          className={`flex items-center justify-center sm:flex-col gap-2 sm:gap-1 min-h-[44px] px-3 py-2.5 rounded-xl text-xs sm:text-[13px] text-center transition-colors ${
+            workspace === 'SELLER'
+              ? 'border-2 border-primary bg-primary/10 text-primary font-semibold'
+              : 'border border-outline-variant bg-surface-container-low hover:bg-surface-container text-on-surface-variant hover:text-on-surface font-medium'
+          }`}
+        >
+          <Store className="w-4 h-4 shrink-0" aria-hidden="true" />
+          <span>Manage your Store</span>
+        </button>
 
-        .auth-header {
-          text-align: center;
-          margin-bottom: 1.75rem;
-        }
+        <button
+          type="button"
+          role="tab"
+          aria-selected={workspace === 'ADMIN'}
+          onClick={() => switchLocalWorkspace('ADMIN')}
+          className={`flex items-center justify-center sm:flex-col gap-2 sm:gap-1 min-h-[44px] px-3 py-2.5 rounded-xl text-xs sm:text-[13px] text-center transition-colors ${
+            workspace === 'ADMIN'
+              ? 'border-2 border-primary bg-primary/10 text-primary font-semibold'
+              : 'border border-outline-variant bg-surface-container-low hover:bg-surface-container text-on-surface-variant hover:text-on-surface font-medium'
+          }`}
+        >
+          <ShieldCheck className="w-4 h-4 shrink-0" aria-hidden="true" />
+          <span>Admin Portal</span>
+        </button>
+      </div>
 
-        .brand-badge {
-          width: 48px;
-          height: 48px;
-          background: linear-gradient(135deg, #059669, #047857);
-          border-radius: 14px;
-          display: inline-flex;
-          align-items: center;
-          justify-content: center;
-          box-shadow: 0 6px 14px rgba(5, 150, 105, 0.25);
-          margin-bottom: 0.85rem;
-        }
+      {/* Mode Switch (Seller only; Admin has no public registration) */}
+      {workspace === 'SELLER' && step === 'CREDENTIALS' && (
+        <div className="flex p-1 rounded-xl bg-surface-container-low border border-outline-variant/60">
+          <button
+            type="button"
+            onClick={() => {
+              setIsLogin(true);
+              setError(null);
+            }}
+            className={`flex-1 min-h-[40px] px-3 py-1.5 rounded-lg text-sm font-semibold transition-colors ${
+              isLogin
+                ? 'bg-surface-container-lowest text-on-surface shadow-xs'
+                : 'text-on-surface-variant hover:text-on-surface'
+            }`}
+          >
+            Sign in
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              setIsLogin(false);
+              setError(null);
+            }}
+            className={`flex-1 min-h-[40px] px-3 py-1.5 rounded-lg text-sm font-semibold transition-colors ${
+              !isLogin
+                ? 'bg-surface-container-lowest text-on-surface shadow-xs'
+                : 'text-on-surface-variant hover:text-on-surface'
+            }`}
+          >
+            Register store
+          </button>
+        </div>
+      )}
 
-        .brand-title {
-          font-size: 1.5rem;
-          font-weight: 800;
-          color: #292524;
-          margin: 0;
-          letter-spacing: -0.02em;
-        }
+      {workspace === 'ADMIN' && (
+        <div className="rounded-xl bg-surface-container-low border border-outline-variant/70 px-3.5 py-2.5 text-xs text-on-surface-variant">
+          Authorized platform administrators only. Store and Buyer credentials are not valid here.
+        </div>
+      )}
 
-        .brand-subtitle {
-          font-size: 0.85rem;
-          color: #78716C;
-          margin-top: 0.35rem;
-        }
+      {error && (
+        <div
+          role="alert"
+          className="rounded-xl border border-error/30 bg-error-container px-3.5 py-2.5 text-sm text-on-error-container flex items-start gap-2.5"
+        >
+          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+          <div>
+            <p>{error}</p>
+            {retryAfterSeconds !== null && (
+              <p className="text-xs mt-1">
+                Sign-in temporarily limited. Try again in about {retryAfterSeconds}s.
+              </p>
+            )}
+          </div>
+        </div>
+      )}
 
-        .tab-container {
-          display: flex;
-          background: #F4EFEB;
-          border-radius: 12px;
-          padding: 3px;
-          margin-bottom: 1.5rem;
-        }
+      {successMsg && (
+        <div className="rounded-xl border border-secondary/30 bg-secondary-container px-3.5 py-2.5 text-sm text-on-secondary-container flex items-start gap-2.5">
+          <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
+          <span>{successMsg}</span>
+        </div>
+      )}
 
-        .tab-btn {
-          flex: 1;
-          padding: 0.55rem;
-          font-size: 0.82rem;
-          font-weight: 600;
-          color: #78716C;
-          background: transparent;
-          border: none;
-          border-radius: 9px;
-          cursor: pointer;
-          transition: all 0.2s ease;
-        }
+      {workspace === 'ADMIN' ? (
+        <form onSubmit={handleAdminSubmit} className="flex flex-col gap-4">
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor="unified-admin-email" className="text-sm font-medium text-on-surface">
+              Administrator email
+            </label>
+            <input
+              id="unified-admin-email"
+              type="email"
+              required
+              autoComplete="username"
+              value={adminEmail}
+              onChange={(e) => setAdminEmail(e.target.value)}
+              placeholder="admin@streetverse.in"
+              className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-surface-container-low border border-outline-variant text-sm text-on-surface placeholder:text-outline"
+            />
+          </div>
 
-        .tab-btn.active {
-          background: #FFFFFF;
-          color: #292524;
-          box-shadow: 0 2px 6px rgba(0, 0, 0, 0.04);
-        }
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor="unified-admin-password" className="text-sm font-medium text-on-surface">
+              Password
+            </label>
+            <div className="relative">
+              <input
+                id="unified-admin-password"
+                type={showPassword ? 'text' : 'password'}
+                required
+                autoComplete="current-password"
+                value={adminPassword}
+                onChange={(e) => setAdminPassword(e.target.value)}
+                placeholder="Enter administrator password"
+                className="w-full min-h-[44px] px-3.5 pr-11 py-2 rounded-xl bg-surface-container-low border border-outline-variant text-sm text-on-surface placeholder:text-outline"
+              />
+              <button
+                type="button"
+                onClick={() => setShowPassword((prev) => !prev)}
+                aria-label={showPassword ? 'Hide password' : 'Show password'}
+                className="absolute right-2 top-1/2 -translate-y-1/2 p-2 rounded-lg text-on-surface-variant hover:text-on-surface"
+              >
+                {showPassword ? (
+                  <EyeOff className="w-4 h-4" aria-hidden="true" />
+                ) : (
+                  <Eye className="w-4 h-4" aria-hidden="true" />
+                )}
+              </button>
+            </div>
+          </div>
 
-        .auth-form {
-          display: flex;
-          flex-direction: column;
-          gap: 1rem;
-        }
+          <button
+            type="submit"
+            disabled={loading}
+            className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-primary text-on-primary text-sm font-semibold hover:opacity-95 disabled:opacity-50 inline-flex items-center justify-center gap-2"
+          >
+            {loading ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                <span>Verifying access...</span>
+              </>
+            ) : (
+              <span>Sign in to Admin Portal</span>
+            )}
+          </button>
+        </form>
+      ) : step === 'CREDENTIALS' ? (
+        <form onSubmit={handleSubmitCredentials} className="flex flex-col gap-4">
+          {isLogin ? (
+            <>
+              <div className="flex flex-col gap-1.5">
+                <label htmlFor="seller-login-identifier" className="text-sm font-medium text-on-surface">
+                  Email or phone number
+                </label>
+                <input
+                  id="seller-login-identifier"
+                  type="text"
+                  required
+                  autoComplete="username"
+                  value={identifier}
+                  onChange={(e) => setIdentifier(e.target.value)}
+                  placeholder="owner@yourstore.com or +919800000000"
+                  className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-surface-container-low border border-outline-variant text-sm text-on-surface placeholder:text-outline"
+                />
+              </div>
 
-        .form-row {
-          display: flex;
-          gap: 0.75rem;
-        }
+              <div className="flex flex-col gap-1.5">
+                <label htmlFor="seller-login-password" className="text-sm font-medium text-on-surface">
+                  Password
+                </label>
+                <div className="relative">
+                  <input
+                    id="seller-login-password"
+                    type={showPassword ? 'text' : 'password'}
+                    required
+                    autoComplete="current-password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Enter your password"
+                    className="w-full min-h-[44px] px-3.5 pr-11 py-2 rounded-xl bg-surface-container-low border border-outline-variant text-sm text-on-surface placeholder:text-outline"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((prev) => !prev)}
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-2 rounded-lg text-on-surface-variant hover:text-on-surface"
+                  >
+                    {showPassword ? (
+                      <EyeOff className="w-4 h-4" aria-hidden="true" />
+                    ) : (
+                      <Eye className="w-4 h-4" aria-hidden="true" />
+                    )}
+                  </button>
+                </div>
+              </div>
+            </>
+          ) : (
+            <>
+              <div className="flex flex-col gap-1.5">
+                <label htmlFor="seller-reg-name" className="text-sm font-medium text-on-surface">
+                  Store or shop name
+                </label>
+                <input
+                  id="seller-reg-name"
+                  type="text"
+                  required
+                  value={businessName}
+                  onChange={(e) => setBusinessName(e.target.value)}
+                  placeholder="e.g. Kothrud Kirana Mart"
+                  className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-surface-container-low border border-outline-variant text-sm text-on-surface placeholder:text-outline"
+                />
+              </div>
 
-        .flex-1 { flex: 1; }
-        .flex-2 { flex: 2; }
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="flex flex-col gap-1.5">
+                  <label htmlFor="seller-reg-category" className="text-sm font-medium text-on-surface">
+                    Category
+                  </label>
+                  <select
+                    id="seller-reg-category"
+                    value={category}
+                    onChange={(e) => setCategory(e.target.value)}
+                    className="w-full min-h-[44px] px-3 py-2 rounded-xl bg-surface-container-low border border-outline-variant text-sm text-on-surface"
+                  >
+                    {STORE_CATEGORY_OPTIONS.map((opt) => (
+                      <option key={opt.value} value={opt.value}>
+                        {opt.label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
 
-        .form-group {
-          display: flex;
-          flex-direction: column;
-          gap: 0.35rem;
-        }
+                <div className="flex flex-col gap-1.5">
+                  <label htmlFor="seller-reg-upi" className="text-sm font-medium text-on-surface">
+                    Store UPI ID
+                  </label>
+                  <input
+                    id="seller-reg-upi"
+                    type="text"
+                    required
+                    value={upiVpa}
+                    onChange={(e) => setUpiVpa(e.target.value)}
+                    placeholder="shop@okaxis"
+                    className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-surface-container-low border border-outline-variant text-sm text-on-surface placeholder:text-outline"
+                  />
+                </div>
+              </div>
 
-        .form-label {
-          font-size: 0.78rem;
-          font-weight: 600;
-          color: #57534E;
-        }
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <div className="flex flex-col gap-1.5">
+                  <label htmlFor="seller-reg-phone" className="text-sm font-medium text-on-surface">
+                    Owner phone
+                  </label>
+                  <input
+                    id="seller-reg-phone"
+                    type="tel"
+                    required
+                    value={ownerPhone}
+                    onChange={(e) => setOwnerPhone(e.target.value)}
+                    placeholder="+919876543210"
+                    className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-surface-container-low border border-outline-variant text-sm text-on-surface placeholder:text-outline"
+                  />
+                </div>
 
-        .form-input {
-          width: 100%;
-          padding: 0.7rem 0.9rem;
-          font-size: 0.88rem;
-          color: #292524;
-          background: #FAF8F5;
-          border: 1px solid #E7E3DC;
-          border-radius: 11px;
-          outline: none;
-          transition: border-color 0.2s, box-shadow 0.2s;
-        }
+                <div className="flex flex-col gap-1.5">
+                  <label htmlFor="seller-reg-email" className="text-sm font-medium text-on-surface">
+                    Owner email
+                  </label>
+                  <input
+                    id="seller-reg-email"
+                    type="email"
+                    required
+                    value={ownerEmail}
+                    onChange={(e) => setOwnerEmail(e.target.value)}
+                    placeholder="owner@yourstore.com"
+                    className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-surface-container-low border border-outline-variant text-sm text-on-surface placeholder:text-outline"
+                  />
+                </div>
+              </div>
 
-        .form-input:focus {
-          border-color: #059669;
-          box-shadow: 0 0 0 3px rgba(5, 150, 105, 0.12);
-          background: #FFFFFF;
-        }
+              <div className="flex flex-col gap-1.5">
+                <label htmlFor="seller-reg-password" className="text-sm font-medium text-on-surface">
+                  Password (min 8 characters)
+                </label>
+                <div className="relative">
+                  <input
+                    id="seller-reg-password"
+                    type={showPassword ? 'text' : 'password'}
+                    required
+                    autoComplete="new-password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    placeholder="Create a password"
+                    className="w-full min-h-[44px] px-3.5 pr-11 py-2 rounded-xl bg-surface-container-low border border-outline-variant text-sm text-on-surface placeholder:text-outline"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setShowPassword((prev) => !prev)}
+                    aria-label={showPassword ? 'Hide password' : 'Show password'}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 p-2 rounded-lg text-on-surface-variant hover:text-on-surface"
+                  >
+                    {showPassword ? (
+                      <EyeOff className="w-4 h-4" aria-hidden="true" />
+                    ) : (
+                      <Eye className="w-4 h-4" aria-hidden="true" />
+                    )}
+                  </button>
+                </div>
+              </div>
 
-        .input-with-icon {
-          position: relative;
-          display: flex;
-          align-items: center;
-        }
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                <div className="sm:col-span-2 flex flex-col gap-1.5">
+                  <label htmlFor="seller-reg-address" className="text-sm font-medium text-on-surface">
+                    Shop address
+                  </label>
+                  <input
+                    id="seller-reg-address"
+                    type="text"
+                    required
+                    value={address}
+                    onChange={(e) => setAddress(e.target.value)}
+                    placeholder="Shop 4, Main Road"
+                    className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-surface-container-low border border-outline-variant text-sm text-on-surface placeholder:text-outline"
+                  />
+                </div>
+                <div className="flex flex-col gap-1.5">
+                  <label htmlFor="seller-reg-pincode" className="text-sm font-medium text-on-surface">
+                    PIN code
+                  </label>
+                  <input
+                    id="seller-reg-pincode"
+                    type="text"
+                    required
+                    value={pincode}
+                    onChange={(e) => setPincode(e.target.value)}
+                    placeholder="411038"
+                    className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-surface-container-low border border-outline-variant text-sm text-on-surface placeholder:text-outline"
+                  />
+                </div>
+              </div>
+            </>
+          )}
 
-        .eye-btn {
-          position: absolute;
-          right: 0.85rem;
-          background: transparent;
-          border: none;
-          color: #A8A29E;
-          cursor: pointer;
-          display: flex;
-          align-items: center;
-          padding: 0;
-        }
+          <button
+            type="submit"
+            disabled={loading}
+            className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-primary text-on-primary text-sm font-semibold hover:opacity-95 disabled:opacity-50 inline-flex items-center justify-center gap-2"
+          >
+            {loading ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                <span>{isLogin ? 'Checking credentials...' : 'Registering store...'}</span>
+              </>
+            ) : (
+              <span>{isLogin ? 'Continue to verification code' : 'Register store'}</span>
+            )}
+          </button>
+        </form>
+      ) : (
+        <form onSubmit={handleVerifyOtp} className="flex flex-col gap-4">
+          <p className="text-sm text-on-surface-variant">
+            Enter the 6-digit verification code sent to <strong className="text-on-surface">{emailForOtp}</strong>.
+          </p>
 
-        .eye-btn:hover {
-          color: #57534E;
-        }
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor="seller-otp-input" className="text-sm font-medium text-on-surface">
+              6-digit verification code
+            </label>
+            <input
+              id="seller-otp-input"
+              type="text"
+              inputMode="numeric"
+              autoComplete="one-time-code"
+              maxLength={6}
+              required
+              autoFocus
+              value={otp}
+              onChange={(e) => setOtp(e.target.value.replace(/\D/g, ''))}
+              placeholder="000000"
+              className="w-full min-h-[48px] px-4 py-2 rounded-xl bg-surface-container-low border border-outline-variant text-lg font-semibold tracking-[0.35em] text-center text-on-surface tabular-nums"
+            />
+          </div>
 
-        .primary-btn {
-          margin-top: 0.5rem;
-          width: 100%;
-          padding: 0.75rem;
-          background: #059669;
-          color: #FFFFFF;
-          border: none;
-          border-radius: 12px;
-          font-size: 0.9rem;
-          font-weight: 600;
-          cursor: pointer;
-          display: flex;
-          align-items: center;
-          justify-content: center;
-          gap: 0.5rem;
-          transition: all 0.2s ease;
-          box-shadow: 0 4px 12px rgba(5, 150, 105, 0.2);
-        }
+          <button
+            type="submit"
+            disabled={loading || otp.length < 6}
+            className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-primary text-on-primary text-sm font-semibold hover:opacity-95 disabled:opacity-50 inline-flex items-center justify-center gap-2"
+          >
+            {loading ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                <span>Verifying...</span>
+              </>
+            ) : (
+              <span>Verify and open Store</span>
+            )}
+          </button>
 
-        .primary-btn:hover:not(:disabled) {
-          background: #047857;
-          transform: translateY(-1px);
-          box-shadow: 0 6px 16px rgba(5, 150, 105, 0.3);
-        }
-
-        .primary-btn:disabled {
-          opacity: 0.6;
-          cursor: not-allowed;
-        }
-
-        .demo-footer {
-          text-align: center;
-          margin-top: 0.25rem;
-        }
-
-        .demo-link {
-          background: transparent;
-          border: none;
-          color: #A8A29E;
-          font-size: 0.75rem;
-          cursor: pointer;
-          text-decoration: underline;
-        }
-
-        .demo-link:hover {
-          color: #059669;
-        }
-
-        .otp-desc {
-          text-align: center;
-          font-size: 0.82rem;
-          color: #78716C;
-          margin: 0;
-        }
-
-        .otp-input {
-          width: 100%;
-          text-align: center;
-          letter-spacing: 12px;
-          font-family: monospace;
-          font-size: 1.6rem;
-          font-weight: 700;
-          color: #292524;
-          padding: 0.65rem 0.5rem;
-          background: #FAF8F5;
-          border: 1px solid #E7E3DC;
-          border-radius: 12px;
-          outline: none;
-        }
-
-        .otp-input:focus {
-          border-color: #059669;
-          box-shadow: 0 0 0 3px rgba(5, 150, 105, 0.12);
-          background: #FFFFFF;
-        }
-
-        .otp-actions {
-          display: flex;
-          justify-content: space-between;
-          align-items: center;
-          font-size: 0.8rem;
-          margin-top: 0.25rem;
-        }
-
-        .back-btn {
-          background: transparent;
-          border: none;
-          color: #78716C;
-          cursor: pointer;
-          padding: 0;
-        }
-
-        .back-btn:hover {
-          color: #292524;
-        }
-
-        .resend-btn {
-          background: transparent;
-          border: none;
-          color: #059669;
-          font-weight: 600;
-          cursor: pointer;
-          padding: 0;
-        }
-
-        .resend-btn:disabled {
-          color: #A8A29E;
-          cursor: not-allowed;
-        }
-
-        .alert-box {
-          display: flex;
-          align-items: center;
-          gap: 0.5rem;
-          padding: 0.65rem 0.85rem;
-          border-radius: 10px;
-          font-size: 0.78rem;
-          margin-bottom: 1rem;
-        }
-
-        .alert-box.error {
-          background: #FEF2F2;
-          color: #B91C1C;
-          border: 1px solid #FEE2E2;
-        }
-
-        .alert-box.success {
-          background: #ECFDF5;
-          color: #047857;
-          border: 1px solid #D1FAE5;
-        }
-
-        :global(.spin) {
-          animation: spin 1s linear infinite;
-        }
-
-        @keyframes spin {
-          from { transform: rotate(0deg); }
-          to { transform: rotate(360deg); }
-        }
-      `}</style>
+          <div className="flex items-center justify-between gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => {
+                setStep('CREDENTIALS');
+                setError(null);
+              }}
+              className="text-sm font-medium text-on-surface-variant hover:text-on-surface min-h-[40px] px-2"
+            >
+              Change account
+            </button>
+            <button
+              type="button"
+              disabled={resendCooldown > 0 || loading}
+              onClick={handleResendOtp}
+              className="text-sm font-semibold text-primary hover:underline disabled:opacity-50 min-h-[40px] px-2 tabular-nums"
+            >
+              {resendCooldown > 0 ? `Resend code in ${resendCooldown}s` : 'Resend code'}
+            </button>
+          </div>
+        </form>
+      )}
     </div>
   );
 };

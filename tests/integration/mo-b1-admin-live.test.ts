@@ -233,7 +233,8 @@ CREATE TABLE IF NOT EXISTS service_slots (
 `;
 
 async function runProvisionCli(envVars: Record<string, string>): Promise<{ stdout: string; stderr: string }> {
-  const tsxCli = path.resolve('services/api-gateway/node_modules/tsx/dist/cli.mjs');
+  const localTsxCli = path.resolve('services/api-gateway/node_modules/tsx/dist/cli.mjs');
+  const tsxCli = fs.existsSync(localTsxCli) ? localTsxCli : path.resolve('node_modules/tsx/dist/cli.mjs');
   const scriptPath = path.resolve('services/api-gateway/src/scripts/provisionAdmin.ts');
   return execFileAsync(process.execPath, [tsxCli, scriptPath], {
     cwd: os.tmpdir(),

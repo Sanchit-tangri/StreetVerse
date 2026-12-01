@@ -36,6 +36,26 @@ export interface GatewayConfig {
   notificationWorkerMaxAttempts?: number;
   notificationWorkerBaseRetryMs?: number;
   notificationWorkerMaxRetryMs?: number;
+  razorpayMode?: 'test' | 'live';
+  razorpayKeyId?: string;
+  razorpayKeySecret?: string;
+  razorpaySubscriptionWebhookSecret?: string;
+  razorpayPaymentWebhookSecret?: string;
+  razorpayRecurringMaxYears?: number;
+  subscriptionEnforcementEnabled?: boolean;
+  subscriptionWorkerEnabled?: boolean;
+  orderPaymentWorkerEnabled?: boolean;
+  orderPaymentWorkerPollMs?: number;
+  orderPaymentWorkerBatchSize?: number;
+  orderPaymentWorkerLeaseMs?: number;
+  subscriptionWorkerPollMs?: number;
+  subscriptionWorkerBatchSize?: number;
+  subscriptionWorkerLeaseMs?: number;
+  /**
+   * Phase 2.4C internal delivery simulation. Disabled by default in production.
+   * This flag never contacts an external courier provider.
+   */
+  deliverySimulationEnabled?: boolean;
 }
 
 export interface LoadEnvOptions {
@@ -278,6 +298,52 @@ export function parseGatewayConfig(env: NodeJS.ProcessEnv): GatewayConfig {
     ? rawWorkerEnabled !== 'false' && rawWorkerEnabled !== '0'
     : nodeEnv !== 'test';
 
+  const rawRzpMode = (env.RAZORPAY_MODE ?? 'test').trim().toLowerCase();
+  if (rawRzpMode !== 'test' && rawRzpMode !== 'live') {
+    throw new Error(`Configuration error: Invalid RAZORPAY_MODE "${env.RAZORPAY_MODE}". Allowed values: test, live.`);
+  }
+  const razorpayMode: 'test' | 'live' = rawRzpMode;
+  const razorpayKeyId = (env.RAZORPAY_KEY_ID ?? '').trim();
+  const razorpayKeySecret = (env.RAZORPAY_KEY_SECRET ?? '').trim();
+  const razorpaySubscriptionWebhookSecret = (env.RAZORPAY_SUBSCRIPTION_WEBHOOK_SECRET ?? '').trim();
+  const razorpayPaymentWebhookSecret = (env.RAZORPAY_PAYMENT_WEBHOOK_SECRET ?? '').trim();
+
+  if (razorpayKeyId) {
+    if (razorpayMode === 'test' && razorpayKeyId.startsWith('rzp_live_')) {
+      throw new Error('Configuration error: Live RAZORPAY_KEY_ID cannot be used when RAZORPAY_MODE=test.');
+    }
+    if (razorpayMode === 'live' && razorpayKeyId.startsWith('rzp_test_')) {
+      throw new Error('Configuration error: Test RAZORPAY_KEY_ID cannot be used when RAZORPAY_MODE=live.');
+    }
+  }
+
+  const razorpayRecurringMaxYears = parsePositiveIntOrDefault(
+    env.RAZORPAY_RECURRING_MAX_YEARS,
+    10,
+    'RAZORPAY_RECURRING_MAX_YEARS'
+  );
+  if (razorpayRecurringMaxYears > 100) {
+    throw new Error('Configuration error: RAZORPAY_RECURRING_MAX_YEARS cannot exceed Razorpay maximum (100).');
+  }
+
+  const rawSubEnf = (env.SUBSCRIPTION_ENFORCEMENT_ENABLED ?? '').trim().toLowerCase();
+  const subscriptionEnforcementEnabled = rawSubEnf === 'true' || rawSubEnf === '1';
+
+  const rawSubWorker = (env.SUBSCRIPTION_WORKER_ENABLED ?? '').trim().toLowerCase();
+  const subscriptionWorkerEnabled = rawSubWorker
+    ? rawSubWorker !== 'false' && rawSubWorker !== '0'
+    : nodeEnv !== 'test';
+
+  const rawDeliverySimulation = (env.DELIVERY_SIMULATION_ENABLED ?? '').trim().toLowerCase();
+  const deliverySimulationEnabled = rawDeliverySimulation
+    ? rawDeliverySimulation !== 'false' && rawDeliverySimulation !== '0'
+    : nodeEnv !== 'production';
+
+  const rawOrderPayWorker = (env.ORDER_PAYMENT_WORKER_ENABLED ?? '').trim().toLowerCase();
+  const orderPaymentWorkerEnabled = rawOrderPayWorker
+    ? rawOrderPayWorker !== 'false' && rawOrderPayWorker !== '0'
+    : nodeEnv !== 'test';
+
   return {
     nodeEnv,
     port,
@@ -300,7 +366,23 @@ export function parseGatewayConfig(env: NodeJS.ProcessEnv): GatewayConfig {
     notificationWorkerLeaseMs: parsePositiveIntOrDefault(env.NOTIFICATION_WORKER_LEASE_MS, 30000, 'NOTIFICATION_WORKER_LEASE_MS'),
     notificationWorkerMaxAttempts: parsePositiveIntOrDefault(env.NOTIFICATION_WORKER_MAX_ATTEMPTS, 5, 'NOTIFICATION_WORKER_MAX_ATTEMPTS'),
     notificationWorkerBaseRetryMs: parsePositiveIntOrDefault(env.NOTIFICATION_WORKER_BASE_RETRY_MS, 2000, 'NOTIFICATION_WORKER_BASE_RETRY_MS'),
-    notificationWorkerMaxRetryMs: parsePositiveIntOrDefault(env.NOTIFICATION_WORKER_MAX_RETRY_MS, 60000, 'NOTIFICATION_WORKER_MAX_RETRY_MS')
+    notificationWorkerMaxRetryMs: parsePositiveIntOrDefault(env.NOTIFICATION_WORKER_MAX_RETRY_MS, 60000, 'NOTIFICATION_WORKER_MAX_RETRY_MS'),
+    razorpayMode,
+    razorpayKeyId: razorpayKeyId || undefined,
+    razorpayKeySecret: razorpayKeySecret || undefined,
+    razorpaySubscriptionWebhookSecret: razorpaySubscriptionWebhookSecret || undefined,
+    razorpayPaymentWebhookSecret: razorpayPaymentWebhookSecret || undefined,
+    razorpayRecurringMaxYears,
+    subscriptionEnforcementEnabled,
+    subscriptionWorkerEnabled,
+    subscriptionWorkerPollMs: parsePositiveIntOrDefault(env.SUBSCRIPTION_WORKER_POLL_MS, 5000, 'SUBSCRIPTION_WORKER_POLL_MS'),
+    subscriptionWorkerBatchSize: parsePositiveIntOrDefault(env.SUBSCRIPTION_WORKER_BATCH_SIZE, 20, 'SUBSCRIPTION_WORKER_BATCH_SIZE'),
+    subscriptionWorkerLeaseMs: parsePositiveIntOrDefault(env.SUBSCRIPTION_WORKER_LEASE_MS, 30000, 'SUBSCRIPTION_WORKER_LEASE_MS'),
+    orderPaymentWorkerEnabled,
+    orderPaymentWorkerPollMs: parsePositiveIntOrDefault(env.ORDER_PAYMENT_WORKER_POLL_MS, 5000, 'ORDER_PAYMENT_WORKER_POLL_MS'),
+    orderPaymentWorkerBatchSize: parsePositiveIntOrDefault(env.ORDER_PAYMENT_WORKER_BATCH_SIZE, 20, 'ORDER_PAYMENT_WORKER_BATCH_SIZE'),
+    orderPaymentWorkerLeaseMs: parsePositiveIntOrDefault(env.ORDER_PAYMENT_WORKER_LEASE_MS, 30000, 'ORDER_PAYMENT_WORKER_LEASE_MS'),
+    deliverySimulationEnabled
   };
 }
 

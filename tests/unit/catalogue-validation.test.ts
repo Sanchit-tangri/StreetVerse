@@ -3,7 +3,14 @@
  * No database; the route handlers are covered by the live PostgreSQL suite.
  */
 
-import { validateCatalogueAttributes } from '../../services/api-gateway/src/services/catalogueValidation';
+import {
+  escapeSqlLikePattern,
+  parseAdminCatalogueListQuery,
+  parsePublicCatalogueProductsQuery,
+  parsePublicCatalogueStoresQuery,
+  parsePublicStoreListingsQuery,
+  validateCatalogueAttributes
+} from '../../services/api-gateway/src/services/catalogueValidation';
 
 type TestFn = () => void | Promise<void>;
 const TESTS: Array<{ name: string; fn: TestFn }> = [];
@@ -58,6 +65,98 @@ test('PERSONAL_CARE and FRESH_PRODUCE accept their optional fields', () => {
   const care = validateCatalogueAttributes('PERSONAL_CARE', { unit: 'ML', skinType: 'dry' });
   const produce = validateCatalogueAttributes('FRESH_PRODUCE', { unit: 'PCS', organic: false });
   assert(care.ok && produce.ok, 'optional category fields accepted');
+});
+
+test('parseAdminCatalogueListQuery validates status, category, search escaping, and pagination', () => {
+  const valid = parseAdminCatalogueListQuery({
+    status: 'merged',
+    category: 'pantry',
+    q: '50%_off\\oil',
+    limit: '25',
+    offset: '5'
+  });
+  assert(valid.ok, 'valid admin query parsed');
+  if (valid.ok) {
+    assert(valid.value.status === 'MERGED', 'status uppercased');
+    assert(valid.value.category === 'PANTRY', 'category uppercased');
+    assert(valid.value.q === '50\\%\\_off\\\\oil', 'LIKE wildcards escaped');
+    assert(valid.value.limit === 25 && valid.value.offset === 5, 'bounded pagination parsed');
+  }
+  assert(!parseAdminCatalogueListQuery({ status: 'DELETED' }).ok, 'invalid status rejected');
+  assert(!parseAdminCatalogueListQuery({ category: 'ELECTRONICS' }).ok, 'invalid category rejected');
+  assert(!parseAdminCatalogueListQuery({ limit: '101' }).ok, 'limit > 100 rejected');
+  assert(!parseAdminCatalogueListQuery({ offset: '-1' }).ok, 'negative offset rejected');
+});
+
+test('parsePublicCatalogueStoresQuery validates category, productId UUID, search, and bounded limit', () => {
+  const valid = parsePublicCatalogueStoresQuery({
+    category: 'dairy',
+    productId: '11111111-1111-4111-8111-111111111101',
+    q: 'fresh',
+    limit: '10',
+    offset: '0'
+  });
+  assert(valid.ok, 'valid public store query parsed');
+  if (valid.ok) {
+    assert(valid.value.category === 'DAIRY', 'category uppercased');
+    assert(valid.value.limit === 10 && valid.value.offset === 0, 'pagination parsed');
+  }
+  assert(!parsePublicCatalogueStoresQuery({ productId: 'bad-uuid' }).ok, 'non-UUID productId rejected');
+  assert(!parsePublicCatalogueStoresQuery({ category: 'TOYS' }).ok, 'non-grocery category rejected');
+  assert(!parsePublicCatalogueStoresQuery({ limit: '51' }).ok, 'limit > 50 rejected');
+  assert(escapeSqlLikePattern('a%b_c\\d') === 'a\\%b\\_c\\\\d', 'escapeSqlLikePattern escapes %, _, \\');
+});
+
+test('parsePublicStoreListingsQuery validates category, search, default limit=50, and offset', () => {
+  const defaulted = parsePublicStoreListingsQuery({});
+  assert(defaulted.ok && defaulted.value.limit === 50 && defaulted.value.offset === 0, 'defaults to limit 50 offset 0');
+
+  const valid = parsePublicStoreListingsQuery({ category: 'grocery', q: 'atta_5kg', limit: '100', offset: '12' });
+  assert(
+    valid.ok &&
+      valid.value.category === 'GROCERY' &&
+      valid.value.q === 'atta\\_5kg' &&
+      valid.value.limit === 100 &&
+      valid.value.offset === 12,
+    'parses category, escaped query, limit<=100, offset'
+  );
+  assert(!parsePublicStoreListingsQuery({ category: 'INVALID_CAT' }).ok, 'invalid category rejected');
+  assert(!parsePublicStoreListingsQuery({ limit: '101' }).ok, 'limit > 100 rejected');
+});
+
+test('parsePublicCatalogueStoresQuery validates spatial lat/lng pairs and bounded radiusKm <= 5', () => {
+  const spatial = parsePublicCatalogueStoresQuery({
+    lat: '18.5074',
+    lng: '73.8077',
+    radiusKm: '3',
+    limit: '10',
+    offset: '0'
+  });
+  assert(
+    spatial.ok &&
+      spatial.value.lat === 18.5074 &&
+      spatial.value.lng === 73.8077 &&
+      spatial.value.radiusKm === 3,
+    'accepts valid lat/lng and radiusKm <= 5'
+  );
+  assert(!parsePublicCatalogueStoresQuery({ lat: '18.5074' }).ok, 'lat without lng rejected');
+  assert(!parsePublicCatalogueStoresQuery({ lat: '95', lng: '73.8' }).ok, 'out-of-range lat rejected');
+  assert(!parsePublicCatalogueStoresQuery({ lat: '18.5', lng: '73.8', radiusKm: '8' }).ok, 'radiusKm > 5 rejected');
+  assert(!parsePublicCatalogueStoresQuery({ radiusKm: '2' }).ok, 'radiusKm without coordinates rejected');
+});
+
+test('parsePublicCatalogueProductsQuery validates category, search escaping, and bounded pagination', () => {
+  const prod = parsePublicCatalogueProductsQuery({ category: 'dairy', q: 'milk%20', limit: '15', offset: '30' });
+  assert(
+    prod.ok &&
+      prod.value.category === 'DAIRY' &&
+      prod.value.q === 'milk\\%20' &&
+      prod.value.limit === 15 &&
+      prod.value.offset === 30,
+    'parses product pagination and filters'
+  );
+  assert(!parsePublicCatalogueProductsQuery({ limit: '51' }).ok, 'limit > 50 rejected');
+  assert(!parsePublicCatalogueProductsQuery({ offset: '-1' }).ok, 'negative offset rejected');
 });
 
 async function run() {

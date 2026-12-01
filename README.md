@@ -100,10 +100,27 @@ docker compose up -d
 - **Merchant DB:** `localhost:5434` (`streetverse_merchant_db` with PostGIS + pgvector)
 - **Redis Cache:** `localhost:6380`
 
-### 2. Start Services
+### 2. Optional Local Capstone Demo Data (Opt-In, Non-Production Only)
+Populate realistic local demo accounts, a pending KYC store (`[DEMO] Sunrise Grocers`), two approved open stores (`[DEMO] FreshBasket Kirana` and `[DEMO] UrbanMart Express`), multi-variant catalogue products, online inventory, and sample KYC files:
+```bash
+npm run demo:setup
+```
+To reset ONLY the deterministic `[DEMO]` records cleanly before another dry run:
+```bash
+npm run demo:reset
+```
+> Note: Both scripts refuse to run when `NODE_ENV=production` and leave any existing non-demo data untouched.
+
+### 3. Start Services
 - **API Gateway:** `npm run dev:gateway` (Port `5000`)
 - **AI Agent Engine:** `npm run dev:ai` (Port `8000`)
 - **Buyer Web:** `npm run dev:buyer` (Port `3000`)
 - **Seller Web:** `npm run dev:seller` (Port `3001`)
 
-hii This is Dishank
+### 4. End-to-End Capstone Demo Walkthrough (`ADMIN → SELLER → BUYER → SELLER → ADMIN → BUYER`)
+1. **Admin (`/admin`)**: Sign in with `admin.demo@demo.streetverse.local`, inspect `[DEMO] Sunrise Grocers` KYC documents & checklist, and approve onboarding.
+2. **Seller (`:3001`)**: Sign in as `owner@demo.streetverse.local` (OTP printed to gateway console in `development` mode), open `[DEMO] Sunrise Grocers` or manage `[DEMO] FreshBasket Kirana` catalogue/inventory, and check Orders.
+3. **Buyer (`:3000`)**: Set Koramangala location (`12.9355, 77.6248`), browse products, switch variants (`1 kg` ↔ `5 kg`), compare prices across stores, test single-store cart switch confirmation, and place a **COD** order (or **UPI** if `RAZORPAY_MODE=test` + fee policy permits).
+4. **Seller Orders (`:3001`)**: Accept the COD order and mark **Ready for Pickup** in the Delivery Simulation card (`DEMO SIMULATION`).
+5. **Admin Delivery Operations (`/admin` → Delivery Operations)**: Dispatch and advance simulated stages (`PICKED_UP` → `OUT_FOR_DELIVERY` → `DELIVERED`).
+6. **Buyer Tracking (`:3000/orders/[orderId]`)**: Observe live status separation across Order (`ACCEPTED`), Payment (`PENDING` for COD cash-on-delivery), and Simulated Delivery (`DELIVERED`).
