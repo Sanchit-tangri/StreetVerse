@@ -144,12 +144,13 @@ jobs:
           $pm2Raw = if ($hasGlobalPm2) { (pm2 jlist) | Out-String } else { (npx --yes pm2 jlist) | Out-String }
           $global:LASTEXITCODE = 0
 
-          $pm2JsonLine = ($pm2Raw -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_.StartsWith("[") -and $_.EndsWith("]") } | Select-Object -Last 1)
+          $pm2SummaryJson = $pm2Raw | node -e "const fs = require('fs'); const raw = fs.readFileSync(0, 'utf8'); const lines = raw.split(/\r?\n/).map(s => s.trim()).filter(s => s.startsWith('[') && s.endsWith(']')); if (!lines.length) { console.log('[]'); process.exit(0); } const arr = JSON.parse(lines[lines.length - 1]); console.log(JSON.stringify(arr.map(p => ({ name: p.name, status: (p.pm2_env && p.pm2_env.status) || 'unknown' }))));"
           $existingNames = @()
-          if ($pm2JsonLine) {
-            $existingProcs = @($pm2JsonLine | ConvertFrom-Json)
+          if ($LASTEXITCODE -eq 0 -and $pm2SummaryJson) {
+            $existingProcs = @($pm2SummaryJson | ConvertFrom-Json)
             $existingNames = @($existingProcs | ForEach-Object { $_.name })
           }
+          $global:LASTEXITCODE = 0
 
           Write-Host "Reloading PM2 services with latest deployment build..."
           foreach ($procName in @("streetverse-gateway", "streetverse-ai-engine", "streetverse-tunnel")) {
@@ -190,16 +191,16 @@ jobs:
             $pm2Raw = if ($hasGlobalPm2) { (pm2 jlist) | Out-String } else { (npx --yes pm2 jlist) | Out-String }
             if ($LASTEXITCODE -ne 0) { throw "pm2 jlist failed with exit code $LASTEXITCODE." }
 
-            $pm2JsonLine = ($pm2Raw -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_.StartsWith("[") -and $_.EndsWith("]") } | Select-Object -Last 1)
-            if (-not $pm2JsonLine) {
+            $pm2SummaryJson = $pm2Raw | node -e "const fs = require('fs'); const raw = fs.readFileSync(0, 'utf8'); const lines = raw.split(/\r?\n/).map(s => s.trim()).filter(s => s.startsWith('[') && s.endsWith(']')); if (!lines.length) process.exit(2); const arr = JSON.parse(lines[lines.length - 1]); console.log(JSON.stringify(arr.map(p => ({ name: p.name, status: (p.pm2_env && p.pm2_env.status) || 'unknown' }))));"
+            if ($LASTEXITCODE -ne 0 -or -not $pm2SummaryJson) {
               throw "pm2 jlist did not return valid JSON array. Raw output: $pm2Raw"
             }
 
-            $pm2List = @($pm2JsonLine | ConvertFrom-Json)
+            $pm2List = @($pm2SummaryJson | ConvertFrom-Json)
             $allOnline = $true
             foreach ($requiredApp in @("streetverse-gateway", "streetverse-ai-engine")) {
               $proc = $pm2List | Where-Object { $_.name -eq $requiredApp } | Select-Object -First 1
-              if (-not $proc -or $proc.pm2_env.status -ne "online") {
+              if (-not $proc -or $proc.status -ne "online") {
                 $allOnline = $false
                 break
               }
@@ -218,8 +219,8 @@ jobs:
             Invoke-Pm2 list
             foreach ($requiredApp in @("streetverse-gateway", "streetverse-ai-engine")) {
               $proc = $pm2List | Where-Object { $_.name -eq $requiredApp } | Select-Object -First 1
-              if (-not $proc -or $proc.pm2_env.status -ne "online") {
-                $actualStatus = if ($proc) { $proc.pm2_env.status } else { "missing" }
+              if (-not $proc -or $proc.status -ne "online") {
+                $actualStatus = if ($proc) { $proc.status } else { "missing" }
                 Write-Host "--- Recent PM2 Logs for $requiredApp ---" -ForegroundColor Yellow
                 Invoke-Pm2 logs $requiredApp --nostream --lines 40
                 throw "PM2 process '$requiredApp' is not online (status=$actualStatus)."
