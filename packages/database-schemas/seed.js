@@ -18,6 +18,15 @@ const merchantPool = new pg.Pool({
 });
 
 async function runSeed() {
+  const nodeEnv = (process.env.NODE_ENV || '').trim().toLowerCase();
+  if (nodeEnv === 'production' || nodeEnv === 'staging') {
+    console.error(
+      `[StreetVerse Seed Blocked] Legacy seed.js is forbidden when NODE_ENV=${nodeEnv}. ` +
+      'Use "npm run db:init-schemas" for safe production schema initialization.'
+    );
+    process.exit(1);
+  }
+
   console.log('========================================================');
   console.log('   StreetVerse Dual Database Migration & Seeding       ');
   console.log('========================================================\n');
@@ -212,7 +221,8 @@ async function runSeed() {
     console.log('   ✓ StreetVerse Database Initialization Complete!      ');
     console.log('========================================================');
   } catch (error) {
-    console.error('Migration/Seeding Error:', error);
+    console.error('Migration/Seeding Error:', error instanceof Error ? error.message : 'Unknown error');
+    process.exitCode = 1;
   } finally {
     await customerPool.end();
     await merchantPool.end();

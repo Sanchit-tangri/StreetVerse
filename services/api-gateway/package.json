@@ -6,6 +6,8 @@
   "scripts": {
     "build": "tsc",
     "admin:provision": "tsx src/scripts/provisionAdmin.ts",
+    "db:init-schemas": "tsx src/scripts/initSchemas.ts",
+    "db:init-schemas:prod": "node dist/scripts/initSchemas.js",
     "demo:setup": "tsx src/scripts/demoSetup.ts --confirm-demo",
     "demo:reset": "tsx src/scripts/demoSetup.ts --reset --confirm-demo",
     "start": "node dist/index.js",

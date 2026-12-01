@@ -112,6 +112,7 @@ npm run demo:reset
 > Note: Both scripts refuse to run when `NODE_ENV=production` and leave any existing non-demo data untouched.
 
 ### 3. Start Services
+- **Production Deployment Guide:** See [docs/DEPLOYMENT.md](docs/DEPLOYMENT.md) for Vercel cross-origin env vars, production schema initialization, and PM2 readiness checks.
 - **API Gateway:** `npm run dev:gateway` (Port `5000`)
 - **AI Agent Engine:** `npm run dev:ai` (Port `8000`)
 - **Buyer Web:** `npm run dev:buyer` (Port `3000`)

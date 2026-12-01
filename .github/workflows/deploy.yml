@@ -18,7 +18,7 @@ jobs:
 
       - name: Diagnostic Environment Check
         run: |
-          $ErrorActionPreference = 'Continue'
+          $ErrorActionPreference = 'Stop'
           Write-Host "==========================================" -ForegroundColor Cyan
           Write-Host "   Node version: $(node -v 2>$null)"
           Write-Host "   NPM version:  $(npm -v 2>$null)"
@@ -28,50 +28,121 @@ jobs:
 
       - name: Install Dependencies & Build API Gateway
         run: |
-          $ErrorActionPreference = 'Continue'
+          $ErrorActionPreference = 'Stop'
+
           Write-Host "Installing root dependencies..."
           npm install --no-audit --no-fund
-          
+          if ($LASTEXITCODE -ne 0) { throw "Root npm install failed with exit code $LASTEXITCODE." }
+
           Write-Host "Installing API Gateway dependencies..."
           npm --prefix services/api-gateway install --no-audit --no-fund
-          
+          if ($LASTEXITCODE -ne 0) { throw "API Gateway npm install failed with exit code $LASTEXITCODE." }
+
           Write-Host "Building API Gateway..."
           npm --prefix services/api-gateway run build
-          
+          if ($LASTEXITCODE -ne 0) { throw "API Gateway build failed with exit code $LASTEXITCODE." }
+
           Write-Host "Installing Python AI Engine dependencies..."
           python -m pip install --upgrade pip
-          python -m pip install -r services/ai-agent-engine/requirements.txt
+          if ($LASTEXITCODE -ne 0) { throw "pip upgrade failed with exit code $LASTEXITCODE." }
 
-      - name: Ensure Database Containers & Run Seed Migrations
-        continue-on-error: true
+          python -m pip install -r services/ai-agent-engine/requirements.txt
+          if ($LASTEXITCODE -ne 0) { throw "AI Engine pip install failed with exit code $LASTEXITCODE." }
+
+      - name: Ensure Database Containers & Initialize Schemas (Schema-Only)
         run: |
-          $ErrorActionPreference = 'Continue'
-          try {
-            $docker = Get-Command docker -ErrorAction SilentlyContinue
-            if ($docker) {
-              Write-Host "Attempting to start Docker containers..."
-              docker compose up -d
-              
-              Write-Host "Syncing database schemas and seeding new merchants/items..."
-              node packages/database-schemas/seed.js
-            } else {
-              Write-Host "Docker not in PATH. Resilient database pool active."
-            }
-          } catch {
-            Write-Host "Docker not running. Resilient pool will handle storage."
+          $ErrorActionPreference = 'Stop'
+
+          $docker = Get-Command docker -ErrorAction SilentlyContinue
+          if ($docker) {
+            Write-Host "Starting Docker database and Redis containers..."
+            docker compose up -d
+            if ($LASTEXITCODE -ne 0) { throw "docker compose up -d failed with exit code $LASTEXITCODE." }
+          } else {
+            Write-Host "Docker CLI not in PATH; assuming managed PostgreSQL and Redis services are running."
           }
+
+          Write-Host "Applying schema-only DB initialization and Gateway migrations (no demo seed)..."
+          npm --prefix services/api-gateway run db:init-schemas:prod
+          if ($LASTEXITCODE -ne 0) { throw "Production schema initialization failed with exit code $LASTEXITCODE." }
 
       - name: Launch or Reload Backend with PM2
         run: |
-          $ErrorActionPreference = 'Continue'
+          $ErrorActionPreference = 'Stop'
           $npmPath = Join-Path $env:APPDATA "npm"
           if ($env:Path -notlike "*$npmPath*") {
             $env:Path = "$npmPath;$env:Path"
           }
 
-          Write-Host "Updating PM2 services with latest deployment build..."
-          npx --yes pm2 delete streetverse-gateway 2>$null
-          npx --yes pm2 delete streetverse-ai-engine 2>$null
+          Write-Host "Reloading PM2 services with latest deployment build..."
+          foreach ($procName in @("streetverse-gateway", "streetverse-ai-engine", "streetverse-tunnel")) {
+            try {
+              npx --yes pm2 delete $procName 2>$null | Out-Null
+            } catch {
+              # Ignore if process is not currently registered in PM2
+            }
+            $global:LASTEXITCODE = 0
+          }
+
           npx --yes pm2 start ecosystem.config.js
+          if ($LASTEXITCODE -ne 0) { throw "pm2 start ecosystem.config.js failed with exit code $LASTEXITCODE." }
+
           npx --yes pm2 save
-          Write-Host "StreetVerse Home Server successfully deployed and active!" -ForegroundColor Green
+          if ($LASTEXITCODE -ne 0) { throw "pm2 save failed with exit code $LASTEXITCODE." }
+
+      - name: Verify PM2 Status & Gateway Dependency Readiness
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $npmPath = Join-Path $env:APPDATA "npm"
+          if ($env:Path -notlike "*$npmPath*") {
+            $env:Path = "$npmPath;$env:Path"
+          }
+
+          $pm2Json = npx --yes pm2 jlist
+          if ($LASTEXITCODE -ne 0) { throw "pm2 jlist failed with exit code $LASTEXITCODE." }
+          $pm2List = $pm2Json | ConvertFrom-Json
+          foreach ($requiredApp in @("streetverse-gateway", "streetverse-ai-engine")) {
+            $proc = $pm2List | Where-Object { $_.name -eq $requiredApp } | Select-Object -First 1
+            if (-not $proc -or $proc.pm2_env.status -ne "online") {
+              $actualStatus = if ($proc) { $proc.pm2_env.status } else { "missing" }
+              throw "PM2 process '$requiredApp' is not online (status=$actualStatus)."
+            }
+          }
+          Write-Host "PM2 processes online: streetverse-gateway, streetverse-ai-engine"
+
+          $readinessUrl = "http://127.0.0.1:5000/api/ready"
+          $maxAttempts = 15
+          $retryIntervalSec = 2
+          $readyVerified = $false
+
+          for ($attempt = 1; $attempt -le $maxAttempts; $attempt++) {
+            try {
+              $resp = Invoke-WebRequest -UseBasicParsing -Uri $readinessUrl -TimeoutSec 4
+              if ($resp.StatusCode -eq 200) {
+                $payload = $resp.Content | ConvertFrom-Json
+                $custOk = $payload.checks.customerDb.status -eq "up"
+                $merchOk = $payload.checks.merchantDb.status -eq "up"
+                $redisOk = $payload.checks.redis.status -eq "up"
+                if ($payload.ready -eq $true -and $custOk -and $merchOk -and $redisOk) {
+                  Write-Host ("Readiness OK (attempt {0}/{1}): customerDb={2}({3}ms), merchantDb={4}({5}ms), redis={6}({7}ms)" -f `
+                    $attempt, $maxAttempts, `
+                    $payload.checks.customerDb.status, $payload.checks.customerDb.latencyMs, `
+                    $payload.checks.merchantDb.status, $payload.checks.merchantDb.latencyMs, `
+                    $payload.checks.redis.status, $payload.checks.redis.latencyMs)
+                  $readyVerified = $true
+                  break
+                }
+              }
+            } catch {
+              Write-Host "Waiting for Gateway readiness (attempt $attempt/$maxAttempts)..."
+            }
+            if ($attempt -lt $maxAttempts) {
+              Start-Sleep -Seconds $retryIntervalSec
+            }
+          }
+
+          if (-not $readyVerified) {
+            throw "Gateway readiness verification failed at $readinessUrl after $maxAttempts attempts."
+          }
+
+          Write-Host "StreetVerse Home Server successfully deployed and verified!" -ForegroundColor Green
