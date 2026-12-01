@@ -51,6 +51,9 @@ function run(): void {
     assert.ok(!yml.includes("ErrorActionPreference = 'Continue'"), 'deploy.yml must not use ErrorActionPreference = Continue');
     assert.ok(yml.includes("ErrorActionPreference = 'Stop'"), 'deploy.yml must enforce ErrorActionPreference = Stop');
     assert.ok(yml.includes('db:init-schemas:prod'), 'deploy.yml must run schema-only db:init-schemas:prod');
+    assert.ok(yml.includes('clean: false'), 'deploy.yml must preserve host .env files across checkout');
+    assert.ok(yml.includes('RUNNER_TRACKING_ID'), 'deploy.yml must detach PM2 daemon from runner job cleanup');
+    assert.ok(yml.includes('bootstrapGatewayConfig'), 'deploy.yml must preflight production gateway config before PM2');
     assert.ok(yml.includes('pm2 jlist'), 'deploy.yml must verify PM2 process status');
     assert.ok(yml.includes('streetverse-gateway') && yml.includes('streetverse-ai-engine'), 'deploy.yml must verify core PM2 services');
     assert.ok(yml.includes('/api/ready'), 'deploy.yml must probe /api/ready');

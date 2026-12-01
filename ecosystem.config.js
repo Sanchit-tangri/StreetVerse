@@ -11,6 +11,8 @@ const apps = [
     script: 'dist/index.js',
     instances: 1,
     autorestart: true,
+    restart_delay: 2000,
+    min_uptime: '5s',
     watch: false,
     max_memory_restart: '500M',
     env: {
@@ -24,6 +26,8 @@ const apps = [
     script: 'main.py',
     interpreter: pythonInterpreter,
     autorestart: true,
+    restart_delay: 2000,
+    min_uptime: '5s',
     watch: false,
     max_memory_restart: '500M',
   },

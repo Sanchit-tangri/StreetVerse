@@ -15,8 +15,10 @@ jobs:
     steps:
       - name: Checkout Latest Code
         uses: actions/checkout@v4
+        with:
+          clean: false
 
-      - name: Diagnostic Environment Check
+      - name: Diagnostic Environment & Host Config Sync
         run: |
           $ErrorActionPreference = 'Stop'
           Write-Host "==========================================" -ForegroundColor Cyan
@@ -25,6 +27,44 @@ jobs:
           Write-Host "   Git version:  $(git --version 2>$null)"
           Write-Host "   Python:       $(python --version 2>$null)"
           Write-Host "==========================================" -ForegroundColor Cyan
+
+          $envMappings = @(
+            @{
+              Target = "services\api-gateway\.env"
+              Sources = @(
+                (Join-Path $env:USERPROFILE ".streetverse\api-gateway.env"),
+                (Join-Path $env:USERPROFILE "StreetVerse\services\api-gateway\.env")
+              )
+            },
+            @{
+              Target = "services\ai-agent-engine\.env"
+              Sources = @(
+                (Join-Path $env:USERPROFILE ".streetverse\ai-agent-engine.env"),
+                (Join-Path $env:USERPROFILE "StreetVerse\services\ai-agent-engine\.env")
+              )
+            },
+            @{
+              Target = ".env"
+              Sources = @(
+                (Join-Path $env:USERPROFILE ".streetverse\root.env"),
+                (Join-Path $env:USERPROFILE "StreetVerse\.env")
+              )
+            }
+          )
+
+          foreach ($mapping in $envMappings) {
+            foreach ($source in $mapping.Sources) {
+              if (Test-Path $source) {
+                $targetDir = Split-Path -Parent $mapping.Target
+                if ($targetDir -and -not (Test-Path $targetDir)) {
+                  New-Item -ItemType Directory -Path $targetDir -Force | Out-Null
+                }
+                Copy-Item -Path $source -Destination $mapping.Target -Force
+                Write-Host "Synced host env config -> $($mapping.Target)"
+                break
+              }
+            }
+          }
 
       - name: Install Dependencies & Build API Gateway
         run: |
@@ -48,6 +88,22 @@ jobs:
 
           python -m pip install -r services/ai-agent-engine/requirements.txt
           if ($LASTEXITCODE -ne 0) { throw "AI Engine pip install failed with exit code $LASTEXITCODE." }
+
+          Write-Host "Validating production API Gateway configuration (no secrets printed)..."
+          $prevNodeEnv = $env:NODE_ENV
+          $env:NODE_ENV = "production"
+          try {
+            node -e "try { const { bootstrapGatewayConfig } = require('./services/api-gateway/dist/config/env.js'); const cfg = bootstrapGatewayConfig(); console.log('Gateway config OK: env=' + cfg.nodeEnv + ', port=' + cfg.port + ', allowedOrigins=' + cfg.allowedOrigins.length); } catch (err) { console.log(err && err.message ? err.message : String(err)); process.exit(1); }"
+            if ($LASTEXITCODE -ne 0) {
+              throw "Production Gateway configuration check failed. Ensure host services/api-gateway/.env sets a strong JWT_SECRET (>=32 bytes, non-legacy) and HTTPS ALLOWED_ORIGINS (see docs/DEPLOYMENT.md)."
+            }
+          } finally {
+            if ($null -eq $prevNodeEnv) {
+              Remove-Item Env:NODE_ENV -ErrorAction SilentlyContinue
+            } else {
+              $env:NODE_ENV = $prevNodeEnv
+            }
+          }
 
       - name: Ensure Database Containers & Initialize Schemas (Schema-Only)
         run: |
@@ -74,20 +130,39 @@ jobs:
             $env:Path = "$npmPath;$env:Path"
           }
 
-          Write-Host "Reloading PM2 services with latest deployment build..."
-          foreach ($procName in @("streetverse-gateway", "streetverse-ai-engine", "streetverse-tunnel")) {
-            try {
-              npx --yes pm2 delete $procName 2>$null | Out-Null
-            } catch {
-              # Ignore if process is not currently registered in PM2
-            }
-            $global:LASTEXITCODE = 0
+          # Detach PM2 daemon from GitHub Actions runner process cleanup on job completion
+          [Environment]::SetEnvironmentVariable("RUNNER_TRACKING_ID", $null, "Process")
+          Remove-Item Env:RUNNER_TRACKING_ID -ErrorAction SilentlyContinue
+
+          $hasGlobalPm2 = [bool](Get-Command pm2 -ErrorAction SilentlyContinue)
+          function Invoke-Pm2 {
+            param([Parameter(ValueFromRemainingArguments = $true)][string[]]$Pm2Args)
+            if ($hasGlobalPm2) { & pm2 @Pm2Args } else { & npx --yes pm2 @Pm2Args }
           }
 
-          npx --yes pm2 start ecosystem.config.js
+          Invoke-Pm2 ping | Out-Null
+          $pm2Raw = if ($hasGlobalPm2) { (pm2 jlist) | Out-String } else { (npx --yes pm2 jlist) | Out-String }
+          $global:LASTEXITCODE = 0
+
+          $pm2JsonLine = ($pm2Raw -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_.StartsWith("[") -and $_.EndsWith("]") } | Select-Object -Last 1)
+          $existingNames = @()
+          if ($pm2JsonLine) {
+            $existingProcs = @($pm2JsonLine | ConvertFrom-Json)
+            $existingNames = @($existingProcs | ForEach-Object { $_.name })
+          }
+
+          Write-Host "Reloading PM2 services with latest deployment build..."
+          foreach ($procName in @("streetverse-gateway", "streetverse-ai-engine", "streetverse-tunnel")) {
+            if ($existingNames -contains $procName) {
+              Invoke-Pm2 delete $procName | Out-Null
+              if ($LASTEXITCODE -ne 0) { throw "pm2 delete $procName failed with exit code $LASTEXITCODE." }
+            }
+          }
+
+          Invoke-Pm2 start ecosystem.config.js
           if ($LASTEXITCODE -ne 0) { throw "pm2 start ecosystem.config.js failed with exit code $LASTEXITCODE." }
 
-          npx --yes pm2 save
+          Invoke-Pm2 save
           if ($LASTEXITCODE -ne 0) { throw "pm2 save failed with exit code $LASTEXITCODE." }
 
       - name: Verify PM2 Status & Gateway Dependency Readiness
@@ -98,14 +173,57 @@ jobs:
             $env:Path = "$npmPath;$env:Path"
           }
 
-          $pm2Json = npx --yes pm2 jlist
-          if ($LASTEXITCODE -ne 0) { throw "pm2 jlist failed with exit code $LASTEXITCODE." }
-          $pm2List = $pm2Json | ConvertFrom-Json
-          foreach ($requiredApp in @("streetverse-gateway", "streetverse-ai-engine")) {
-            $proc = $pm2List | Where-Object { $_.name -eq $requiredApp } | Select-Object -First 1
-            if (-not $proc -or $proc.pm2_env.status -ne "online") {
-              $actualStatus = if ($proc) { $proc.pm2_env.status } else { "missing" }
-              throw "PM2 process '$requiredApp' is not online (status=$actualStatus)."
+          [Environment]::SetEnvironmentVariable("RUNNER_TRACKING_ID", $null, "Process")
+          Remove-Item Env:RUNNER_TRACKING_ID -ErrorAction SilentlyContinue
+
+          $hasGlobalPm2 = [bool](Get-Command pm2 -ErrorAction SilentlyContinue)
+          function Invoke-Pm2 {
+            param([Parameter(ValueFromRemainingArguments = $true)][string[]]$Pm2Args)
+            if ($hasGlobalPm2) { & pm2 @Pm2Args } else { & npx --yes pm2 @Pm2Args }
+          }
+
+          Invoke-Pm2 ping | Out-Null
+
+          $pm2Online = $false
+          $pm2List = @()
+          for ($pm2Attempt = 1; $pm2Attempt -le 5; $pm2Attempt++) {
+            $pm2Raw = if ($hasGlobalPm2) { (pm2 jlist) | Out-String } else { (npx --yes pm2 jlist) | Out-String }
+            if ($LASTEXITCODE -ne 0) { throw "pm2 jlist failed with exit code $LASTEXITCODE." }
+
+            $pm2JsonLine = ($pm2Raw -split "`r?`n" | ForEach-Object { $_.Trim() } | Where-Object { $_.StartsWith("[") -and $_.EndsWith("]") } | Select-Object -Last 1)
+            if (-not $pm2JsonLine) {
+              throw "pm2 jlist did not return valid JSON array. Raw output: $pm2Raw"
+            }
+
+            $pm2List = @($pm2JsonLine | ConvertFrom-Json)
+            $allOnline = $true
+            foreach ($requiredApp in @("streetverse-gateway", "streetverse-ai-engine")) {
+              $proc = $pm2List | Where-Object { $_.name -eq $requiredApp } | Select-Object -First 1
+              if (-not $proc -or $proc.pm2_env.status -ne "online") {
+                $allOnline = $false
+                break
+              }
+            }
+            if ($allOnline) {
+              $pm2Online = $true
+              break
+            }
+            if ($pm2Attempt -lt 5) {
+              Start-Sleep -Seconds 2
+            }
+          }
+
+          if (-not $pm2Online) {
+            Write-Host "--- PM2 Process Table ---" -ForegroundColor Yellow
+            Invoke-Pm2 list
+            foreach ($requiredApp in @("streetverse-gateway", "streetverse-ai-engine")) {
+              $proc = $pm2List | Where-Object { $_.name -eq $requiredApp } | Select-Object -First 1
+              if (-not $proc -or $proc.pm2_env.status -ne "online") {
+                $actualStatus = if ($proc) { $proc.pm2_env.status } else { "missing" }
+                Write-Host "--- Recent PM2 Logs for $requiredApp ---" -ForegroundColor Yellow
+                Invoke-Pm2 logs $requiredApp --nostream --lines 40
+                throw "PM2 process '$requiredApp' is not online (status=$actualStatus)."
+              }
             }
           }
           Write-Host "PM2 processes online: streetverse-gateway, streetverse-ai-engine"
