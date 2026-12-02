@@ -813,7 +813,14 @@ export async function approveSubmissionDecision(
         [submissionId, address, pincode, lat, lng, reviewedAt, merchantId]
       );
 
-      // Explicitly do NOT set merchants.is_open = true (activation & opening rules belong to MO-C)
+      // Mark merchant verified upon Admin KYC approval while keeping merchants.is_open untouched
+      // (storefront remains closed by default until the Store Owner explicitly opens it).
+      await client.query(
+        `UPDATE merchants
+         SET is_verified = true
+         WHERE id = $1`,
+        [merchantId]
+      );
       const isOpen = Boolean(merchant.is_open);
 
       const evidenceDocIds = docsRes.rows.map((d) => String(d.id));
