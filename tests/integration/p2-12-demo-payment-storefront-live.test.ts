@@ -19,6 +19,7 @@ import { startGatewayServer } from '../../services/api-gateway/src/app';
 import { GatewayConfig } from '../../services/api-gateway/src/config/env';
 import { createStrictPgPool, StrictPgPool } from '../../services/api-gateway/src/db/postgres';
 import { runMerchantMigrations } from '../../services/api-gateway/src/db/migrations';
+import { applyPhase212bKycVerifiedMigration } from '../../services/api-gateway/src/db/migrations/phase212bKycVerifiedMigration';
 import {
   ADMIN_ACCOUNT_PRINCIPAL_TYPE,
   SELLER_ACCOUNT_PRINCIPAL_TYPE
@@ -1103,6 +1104,150 @@ async function run(): Promise<void> {
         auditRows.rows.map((r: any) => r.event_type),
         ['STOREFRONT_OPENED', 'STOREFRONT_PAUSED']
       );
+    });
+
+    await runCase('Part B5: Admin KYC approval sets merchants.is_verified=true (is_open stays false), unlocks Storefront OPEN/PAUSE, and migration 018 backfills legacy approved stores', async () => {
+      const poonaStoreId = crypto.randomUUID();
+      const poonaOwnerId = crypto.randomUUID();
+      const poonaSubId = crypto.randomUUID();
+      const poonaOwnerTok = signSeller(poonaOwnerId);
+
+      await merchPool.query(
+        `INSERT INTO seller_accounts(id, phone, email, is_email_verified, status)
+         VALUES ($1, '+919822334455', 'poona-owner@test.local', true, 'ACTIVE')`,
+        [poonaOwnerId]
+      );
+      await merchPool.query(
+        `INSERT INTO merchants(id, business_name, category, owner_phone, upi_vpa, address, pincode, latitude, longitude, is_open, is_verified)
+         VALUES ($1, 'Poona General Stores', 'GROCERY', '+919822334455', 'poona@upi', '10 Laxmi Road, Pune', '411030', 18.5167, 73.8562, false, false)`,
+        [poonaStoreId]
+      );
+      await merchPool.query(
+        `INSERT INTO store_memberships(merchant_id, seller_account_id, role, status)
+         VALUES ($1, $2, 'OWNER', 'ACTIVE')`,
+        [poonaStoreId, poonaOwnerId]
+      );
+      await merchPool.query(
+        `INSERT INTO store_onboarding_profiles(
+           merchant_id, business_name, category, business_type, business_type_confirmed, fixed_premises_confirmed,
+           premises_ownership_type, address, pincode, latitude, longitude, gps_captured_at, status
+         ) VALUES ($1, 'Poona General Stores', 'GROCERY', 'FIXED_SHOP', true, true, 'OWNED', '10 Laxmi Road, Pune', '411030', 18.5167, 73.8562, NOW(), 'UNDER_REVIEW')`,
+        [poonaStoreId]
+      );
+      await merchPool.query(
+        `INSERT INTO store_kyc_submissions(
+           id, merchant_id, submission_version, submitted_by_seller_account_id, status,
+           business_name_snapshot, category_snapshot, address_snapshot, pincode_snapshot,
+           latitude_snapshot, longitude_snapshot, business_type_snapshot,
+           fixed_premises_confirmed_snapshot,
+           submitted_requirements_version, requirements_snapshot, seller_contact_snapshot
+         ) VALUES (
+           $1, $2, 1, $3, 'DRAFT',
+           'Poona General Stores', 'GROCERY', '10 Laxmi Road, Pune', '411030',
+           18.5167, 73.8562, 'FIXED_SHOP', true,
+           1,
+           '[{"requirementKey":"STOREFRONT_PHOTO_1","isMandatory":true},{"requirementKey":"STOREFRONT_PHOTO_2","isMandatory":true},{"requirementKey":"PREMISES_PROOF","isMandatory":true}]'::jsonb,
+           '{"isEmailVerified":true,"email":"poona-owner@test.local"}'::jsonb
+         )`,
+        [poonaSubId, poonaStoreId, poonaOwnerId]
+      );
+      await merchPool.query(
+        `UPDATE store_onboarding_profiles SET current_submission_id = $1 WHERE merchant_id = $2`,
+        [poonaSubId, poonaStoreId]
+      );
+      for (const docSpec of [
+        { key: 'STOREFRONT_PHOTO_1', type: 'STOREFRONT_PHOTO', photo: true, prem: false, mime: 'image/jpeg' },
+        { key: 'STOREFRONT_PHOTO_2', type: 'STOREFRONT_PHOTO', photo: true, prem: false, mime: 'image/png' },
+        { key: 'PREMISES_PROOF', type: 'PREMISES_PROOF', photo: false, prem: true, mime: 'application/pdf' }
+      ]) {
+        await merchPool.query(
+          `INSERT INTO kyc_documents(
+             submission_id, merchant_id, requirement_key, document_type,
+             original_filename_sanitized, storage_key, mime_type, file_size_bytes,
+             sha256_checksum, uploaded_by_seller_account_id, is_storefront_photo, is_premises_proof
+           ) VALUES ($1, $2, $3, $4, $5, $6, $7, 1024, $8, $9, $10, $11)`,
+          [
+            poonaSubId, poonaStoreId, docSpec.key, docSpec.type,
+            `${docSpec.key.toLowerCase()}.dat`, `${crypto.randomBytes(16).toString('hex')}.dat`,
+            docSpec.mime, crypto.randomBytes(32).toString('hex'), poonaOwnerId, docSpec.photo, docSpec.prem
+          ]
+        );
+      }
+      await merchPool.query(
+        `UPDATE store_kyc_submissions SET status = 'UNDER_REVIEW', submitted_at = NOW() WHERE id = $1`,
+        [poonaSubId]
+      );
+
+      // Admin approves submission -> merchants.is_verified must become true while is_open remains false
+      const approveRes = await httpRequest({
+        port: apiEnabledPort,
+        method: 'POST',
+        path: `/api/v1/admin/onboarding/submissions/${poonaSubId}/approve`,
+        headers: { Authorization: `Bearer ${adminTok}` },
+        body: {
+          reviewNotes: 'Physical shop and documents verified.',
+          checklist: {
+            sellerIdentityReviewed: true,
+            businessNameAndCategoryConfirmed: true,
+            fixedPhysicalShopConfirmed: true,
+            gpsLocationChecked: true,
+            storefrontPhotosInspected: true,
+            premisesEvidenceChecked: true,
+            categoryDocumentsChecked: true,
+            informationConsistent: true,
+            noUnresolvedDiscrepancy: true,
+            confirmedRequirementKeys: ['STOREFRONT_PHOTO_1', 'STOREFRONT_PHOTO_2', 'PREMISES_PROOF']
+          }
+        }
+      });
+      assert.equal(approveRes.statusCode, 200, JSON.stringify(approveRes.json));
+
+      const poonaRow = (await merchPool.query(`SELECT is_verified, is_open FROM merchants WHERE id = $1`, [poonaStoreId])).rows[0];
+      assert.equal(poonaRow.is_verified, true);
+      assert.equal(poonaRow.is_open, false);
+
+      const getStorefront = await httpRequest({
+        port: apiEnabledPort,
+        method: 'GET',
+        path: `/api/v1/seller/stores/${poonaStoreId}/storefront`,
+        headers: { Authorization: `Bearer ${poonaOwnerTok}` }
+      });
+      assert.equal(getStorefront.statusCode, 200);
+      assert.equal(getStorefront.json.storefront.kycStatus, 'APPROVED');
+      assert.equal(getStorefront.json.storefront.isVerified, true);
+      assert.equal(getStorefront.json.storefront.canOpen, true);
+      assert.equal(getStorefront.json.storefront.isOpen, false);
+
+      // Owner can open and close (pause) storefront freely
+      const openRes = await httpRequest({
+        port: apiEnabledPort,
+        method: 'PUT',
+        path: `/api/v1/seller/stores/${poonaStoreId}/storefront`,
+        headers: { Authorization: `Bearer ${poonaOwnerTok}` },
+        body: { action: 'OPEN' }
+      });
+      assert.equal(openRes.statusCode, 200);
+      assert.equal(openRes.json.storefront.isOpen, true);
+
+      const closeRes = await httpRequest({
+        port: apiEnabledPort,
+        method: 'PUT',
+        path: `/api/v1/seller/stores/${poonaStoreId}/storefront`,
+        headers: { Authorization: `Bearer ${poonaOwnerTok}` },
+        body: { action: 'PAUSE' }
+      });
+      assert.equal(closeRes.statusCode, 200);
+      assert.equal(closeRes.json.storefront.isOpen, false);
+
+      // Also verify migration 018 backfills legacy APPROVED stores with is_verified=false without opening them
+      await merchPool.query(`UPDATE merchants SET is_verified = false, is_open = false WHERE id = $1`, [poonaStoreId]);
+      const mig018 = await applyPhase212bKycVerifiedMigration(merchPool);
+      assert.equal(mig018.applied, true);
+      assert.equal(mig018.backfilledMerchantsCount >= 1, true);
+
+      const backfilledRow = (await merchPool.query(`SELECT is_verified, is_open FROM merchants WHERE id = $1`, [poonaStoreId])).rows[0];
+      assert.equal(backfilledRow.is_verified, true);
+      assert.equal(backfilledRow.is_open, false);
     });
   } finally {
     for (const fn of cleanups.reverse()) await fn().catch(() => {});
