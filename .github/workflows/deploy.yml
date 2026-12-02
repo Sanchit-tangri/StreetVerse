@@ -122,6 +122,10 @@ jobs:
           npm --prefix services/api-gateway run db:init-schemas:prod
           if ($LASTEXITCODE -ne 0) { throw "Production schema initialization failed with exit code $LASTEXITCODE." }
 
+          Write-Host "Seeding Kothrud Pune shortlisted stores (idempotent one-time seed)..."
+          npm --prefix services/api-gateway run seed:kothrud:prod
+          if ($LASTEXITCODE -ne 0) { throw "Kothrud store seed failed with exit code $LASTEXITCODE." }
+
       - name: Launch or Reload Backend with PM2
         run: |
           $ErrorActionPreference = 'Stop'
