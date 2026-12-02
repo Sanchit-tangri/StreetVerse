@@ -311,28 +311,80 @@ function buildMinimalPdf(title: string): Buffer {
   return Buffer.from(content, 'utf8');
 }
 
+function buildPlusEmail(baseSmtpUser: string, tag: string): string {
+  const trimmed = baseSmtpUser.trim();
+  const atIdx = trimmed.indexOf('@');
+  if (atIdx > 0 && atIdx < trimmed.length - 1) {
+    const local = trimmed.slice(0, atIdx).split('+')[0];
+    const domain = trimmed.slice(atIdx + 1);
+    return `${local}+${tag}@${domain}`.toLowerCase();
+  }
+  return `${tag}@kothrud.streetverse.local`.toLowerCase();
+}
+
+function getStoreEmailSlug(store: KothrudStoreSeed): string {
+  const prefix = 'owner.';
+  const idx = store.sellerEmail.indexOf('@');
+  const local = idx > 0 ? store.sellerEmail.slice(0, idx) : store.sellerEmail;
+  return local.startsWith(prefix) ? local.slice(prefix.length) : local;
+}
+
 async function seedSingleKothrudStore(params: {
   client: StrictPgClient;
   kycStorage: KycDocumentStorage;
   createdStorageKeys: string[];
   store: KothrudStoreSeed;
   passwordHash: string;
-}): Promise<boolean> {
-  const { client, kycStorage, store, passwordHash } = params;
+  smtpUser: string;
+}): Promise<'inserted' | 'updated' | 'skipped'> {
+  const { client, kycStorage, store, passwordHash, smtpUser } = params;
+  const slug = getStoreEmailSlug(store);
+  const resolvedSellerEmail = buildPlusEmail(smtpUser, slug);
+  const resolvedOwnerEmail = buildPlusEmail(smtpUser, `store.${slug}`);
 
   const existingMerchant = await client.query(
-    `SELECT id FROM merchants WHERE id = $1 OR owner_phone = $2 OR owner_email = $3 LIMIT 1`,
-    [store.merchantId, store.ownerPhone, store.ownerEmail]
+    `SELECT id, owner_email FROM merchants WHERE id = $1 OR owner_phone = $2 OR owner_email = $3 LIMIT 1`,
+    [store.merchantId, store.ownerPhone, resolvedOwnerEmail]
   );
   if (existingMerchant.rows.length > 0) {
-    return false;
+    const currentEmail = String(existingMerchant.rows[0]?.owner_email ?? '').toLowerCase();
+    if (currentEmail !== resolvedOwnerEmail) {
+      await client.query(
+        `UPDATE seller_accounts
+         SET email = $1, password_hash = $2, is_email_verified = true, updated_at = CURRENT_TIMESTAMP
+         WHERE id = $3`,
+        [resolvedSellerEmail, passwordHash, store.sellerAccountId]
+      );
+      await client.query(
+        `UPDATE merchants
+         SET owner_email = $1, password_hash = $2
+         WHERE id = $3`,
+        [resolvedOwnerEmail, passwordHash, store.merchantId]
+      );
+      await client.query(
+        `UPDATE store_kyc_submissions
+         SET seller_contact_snapshot = $1::jsonb, updated_at = CURRENT_TIMESTAMP
+         WHERE id = $2`,
+        [
+          JSON.stringify({
+            sellerAccountId: store.sellerAccountId,
+            email: resolvedSellerEmail,
+            phone: store.sellerPhone,
+            isEmailVerified: true
+          }),
+          store.submissionId
+        ]
+      );
+      return 'updated';
+    }
+    return 'skipped';
   }
 
   await client.query(
     `INSERT INTO seller_accounts (id, phone, email, password_hash, is_email_verified, status)
      VALUES ($1, $2, $3, $4, true, 'ACTIVE')
      ON CONFLICT (id) DO NOTHING`,
-    [store.sellerAccountId, store.sellerPhone, store.sellerEmail, passwordHash]
+    [store.sellerAccountId, store.sellerPhone, resolvedSellerEmail, passwordHash]
   );
 
   await client.query(
@@ -344,7 +396,7 @@ async function seedSingleKothrudStore(params: {
       store.merchantId,
       store.businessName,
       store.ownerPhone,
-      store.ownerEmail,
+      resolvedOwnerEmail,
       passwordHash,
       store.upiVpa,
       store.address,
@@ -428,7 +480,7 @@ async function seedSingleKothrudStore(params: {
       ),
       JSON.stringify({
         sellerAccountId: store.sellerAccountId,
-        email: store.sellerEmail,
+        email: resolvedSellerEmail,
         phone: store.sellerPhone,
         isEmailVerified: true
       })
@@ -559,10 +611,10 @@ async function seedSingleKothrudStore(params: {
     [store.merchantId, store.sellerAccountId, store.locality, store.submissionId]
   );
 
-  return true;
+  return 'inserted';
 }
 
-export async function seedKothrudStores(): Promise<{ inserted: number; skipped: number }> {
+export async function seedKothrudStores(): Promise<{ inserted: number; updated: number; skipped: number }> {
   loadGatewayEnvFiles();
   validateNodeEnv(process.env.NODE_ENV);
 
@@ -575,6 +627,9 @@ export async function seedKothrudStores(): Promise<{ inserted: number; skipped: 
       path.resolve(__dirname, '..', '..', 'data', 'kyc-documents')
   );
 
+  const smtpUser = (process.env.SMTP_USER ?? '').trim();
+  const sellerPassword = (process.env.SEED_SELLER_PASSWORD ?? '').trim() || 'KothrudStore!2026';
+
   const merchantPool = createStrictPgPool(merchantDbUrl, 'merchant');
   const kycStorage = new FilesystemKycDocumentStorage(kycStorageDir);
   const createdStorageKeys: string[] = [];
@@ -582,30 +637,33 @@ export async function seedKothrudStores(): Promise<{ inserted: number; skipped: 
   try {
     await runMerchantMigrations(merchantPool);
 
-    const ephemeralPassword = crypto.randomBytes(16).toString('hex');
-    const passwordHash = await bcrypt.hash(ephemeralPassword, 10);
+    const passwordHash = await bcrypt.hash(sellerPassword, 10);
 
     let inserted = 0;
+    let updated = 0;
     let skipped = 0;
 
     await withPgTransaction(merchantPool, async (client) => {
       for (const store of KOTHRUD_STORES) {
-        const created = await seedSingleKothrudStore({
+        const outcome = await seedSingleKothrudStore({
           client,
           kycStorage,
           createdStorageKeys,
           store,
-          passwordHash
+          passwordHash,
+          smtpUser
         });
-        if (created) {
+        if (outcome === 'inserted') {
           inserted += 1;
+        } else if (outcome === 'updated') {
+          updated += 1;
         } else {
           skipped += 1;
         }
       }
     });
 
-    return { inserted, skipped };
+    return { inserted, updated, skipped };
   } catch (err) {
     for (const key of createdStorageKeys) {
       await kycStorage.delete(key).catch(() => undefined);
@@ -620,7 +678,7 @@ if (require.main === module) {
   seedKothrudStores()
     .then((res) => {
       console.log(
-        `[StreetVerse Kothrud Seed] Complete: inserted=${res.inserted}, skipped=${res.skipped} (status=SUBMITTED, ready for Admin Portal approval).`
+        `[StreetVerse Kothrud Seed] Complete: inserted=${res.inserted}, updated=${res.updated}, skipped=${res.skipped} (status=SUBMITTED, ready for Admin Portal approval).`
       );
       process.exit(0);
     })
