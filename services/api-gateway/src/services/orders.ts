@@ -1,6 +1,17 @@
 import { StrictPgClient, StrictPgPool, withPgTransaction } from '../db/postgres';
+import { GatewayConfig } from '../config/env';
 import { UUID_REGEX } from './inventory';
 import { minorToPrice, parseCartUuid, priceToMinor, resolveFirstImageUrl } from './cart';
+import {
+  appendOrderFulfilmentAudit,
+  FULFILMENT_OPTION_LABELS,
+  FulfilmentApprovalStatus,
+  FulfilmentOption,
+  FulfilmentStage,
+  getBuyerUnpaidStatus,
+  parseFulfilmentOption,
+  resolveFulfilmentFeeForOrder
+} from './fulfilment';
 
 // ===========================================================================
 // Phase 2.3A: Order Domain Error
@@ -30,7 +41,7 @@ export class OrderDomainError extends Error {
 // Types
 // ===========================================================================
 
-export const ORDER_STATUSES = ['PENDING', 'ACCEPTED', 'REJECTED', 'CANCELLED'] as const;
+export const ORDER_STATUSES = ['PENDING', 'ACCEPTED', 'REJECTED', 'CANCELLED', 'EXPIRED'] as const;
 export const PAYMENT_METHODS = ['UPI', 'COD'] as const;
 export type OrderStatus = (typeof ORDER_STATUSES)[number];
 export type PaymentMethod = (typeof PAYMENT_METHODS)[number];
@@ -71,6 +82,7 @@ export interface SellerOrderSummaryMetrics {
   acceptedCount: number;
   rejectedCount: number;
   cancelledCount: number;
+  expiredCount?: number;
   pendingSubtotalMinor: number;
 }
 
@@ -79,11 +91,16 @@ export interface Order {
   buyerId: string;
   storeId: string;
   storeName: string;
+  storeAddress?: string | null;
+  storePincode?: string | null;
   buyerSnapshot: Record<string, unknown>;
   addressSnapshot: Record<string, unknown>;
   paymentMethod: PaymentMethod;
   paymentStatus: PaymentStatus;
   status: OrderStatus;
+  fulfilmentOption: FulfilmentOption;
+  fulfilmentApprovalStatus: FulfilmentApprovalStatus;
+  fulfilmentStage: FulfilmentStage;
   subtotalMinor: number;
   deliveryFeeStatus: 'UNCONFIGURED' | 'CONFIGURED';
   deliveryFeeMinor: number | null;
@@ -94,6 +111,24 @@ export interface Order {
   rejectedBySellerAccountId: string | null;
   rejectedAt: string | null;
   cancelledAt: string | null;
+  paymentDueAt: string | null;
+  paymentReminderSentAt: string | null;
+  paymentExpiredAt: string | null;
+  packingStartedAt: string | null;
+  readyForCollectionAt: string | null;
+  collectedAt: string | null;
+  fulfilmentApprovedAt: string | null;
+  fulfilmentRejectedAt: string | null;
+  fulfilmentRejectionReason: string | null;
+  lateCaptureReconciliationRequired: boolean;
+  isDemoPaymentApproved?: boolean;
+  demoPaymentApproval?: {
+    approvalMode: 'DEMO_MANUAL';
+    isDemo: true;
+    status: 'APPROVED';
+    reason: string;
+    approvedAt: string;
+  } | null;
   items: OrderItem[];
   reservationSummary?: OrderReservationSummary;
   itemCount?: number;
@@ -105,6 +140,7 @@ export interface Order {
 export interface ParsedPlaceOrderInput {
   storeId: string | null;
   paymentMethod: PaymentMethod;
+  fulfilmentOption?: FulfilmentOption;
   addressSnapshot: Record<string, unknown>;
   buyerSnapshot: Record<string, unknown>;
   idempotencyKey: string | null;
@@ -142,8 +178,14 @@ export function resolveOrderIdempotencyKey(bodyValue: unknown, headerValue: unkn
   return trimmed;
 }
 
-export function validateAddressSnapshot(raw: unknown): Record<string, unknown> {
+export function validateAddressSnapshot(
+  raw: unknown,
+  options: { allowPickupWithoutAddress?: boolean } = {}
+): Record<string, unknown> {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    if (options.allowPickupWithoutAddress) {
+      return { fulfillmentType: 'STORE_PICKUP', line1: 'Store Counter Pickup' };
+    }
     throw new OrderDomainError(
       'INVALID_ADDRESS',
       400,
@@ -153,7 +195,10 @@ export function validateAddressSnapshot(raw: unknown): Record<string, unknown> {
   const obj = raw as Record<string, unknown>;
   const addressText = [obj.line1, obj.addressLine, obj.address, obj.fullAddress]
     .find((v): v is string => typeof v === 'string' && v.trim().length >= 3);
-  const isPickup = obj.fulfillmentType === 'PICKUP';
+  const isPickup =
+    options.allowPickupWithoutAddress === true ||
+    obj.fulfillmentType === 'PICKUP' ||
+    obj.fulfillmentType === 'STORE_PICKUP';
 
   if (!addressText && !isPickup) {
     throw new OrderDomainError(
@@ -162,10 +207,20 @@ export function validateAddressSnapshot(raw: unknown): Record<string, unknown> {
       'Delivery address requires at least one non-empty address field (line1, addressLine, address, or fullAddress).'
     );
   }
-  if (obj.pincode !== undefined && obj.pincode !== null) {
+  if (obj.pincode !== undefined && obj.pincode !== null && String(obj.pincode).trim() !== '') {
     if (typeof obj.pincode !== 'string' || !/^[A-Za-z0-9\-\s]{4,12}$/.test(obj.pincode.trim())) {
       throw new OrderDomainError('INVALID_ADDRESS', 400, 'addressSnapshot.pincode format is invalid.');
     }
+  }
+  if (isPickup && !addressText) {
+    return {
+      ...obj,
+      fulfillmentType:
+        typeof obj.fulfillmentType === 'string' && obj.fulfillmentType.trim()
+          ? obj.fulfillmentType.trim()
+          : 'STORE_PICKUP',
+      ...(obj.fulfillmentType === 'PICKUP' ? {} : { line1: 'Store Counter Pickup' })
+    };
   }
   return obj;
 }
@@ -199,7 +254,23 @@ export function parsePlaceOrderInput(params: {
   }
   const paymentMethod = rawPayment as PaymentMethod;
 
-  const addressSnapshot = validateAddressSnapshot(b.addressSnapshot);
+  let fulfilmentOption: FulfilmentOption;
+  try {
+    fulfilmentOption = parseFulfilmentOption(b.fulfilmentOption, {
+      allowUndefined: true,
+      defaultOption: 'PRIORITY_DELIVERY'
+    });
+  } catch (err: any) {
+    throw new OrderDomainError(
+      'INVALID_FULFILMENT_OPTION',
+      400,
+      err?.message || 'fulfilmentOption must be PRIORITY_DELIVERY, ECO_DELIVERY, or STORE_PICKUP.'
+    );
+  }
+
+  const addressSnapshot = validateAddressSnapshot(b.addressSnapshot, {
+    allowPickupWithoutAddress: fulfilmentOption === 'STORE_PICKUP'
+  });
   const idempotencyKey = resolveOrderIdempotencyKey(b.idempotencyKey, params.headerIdempotencyKey);
 
   let expectedTotalMinor: number | null = null;
@@ -222,6 +293,7 @@ export function parsePlaceOrderInput(params: {
   return {
     storeId,
     paymentMethod,
+    fulfilmentOption,
     addressSnapshot,
     buyerSnapshot,
     idempotencyKey,
@@ -249,7 +321,9 @@ const ORDER_STATUS_ALIASES: Record<string, OrderStatus> = {
   REJECTED: 'REJECTED',
   MERCHANT_REJECTED: 'REJECTED',
   CANCELLED: 'CANCELLED',
-  BUYER_CANCELLED: 'CANCELLED'
+  BUYER_CANCELLED: 'CANCELLED',
+  EXPIRED: 'EXPIRED',
+  PAYMENT_EXPIRED: 'EXPIRED'
 };
 
 export function parseOrderListQuery(query: Record<string, unknown>): {
@@ -318,11 +392,16 @@ function mapOrderRowWithoutItems(o: any): Omit<Order, 'items'> {
     buyerId: String(o.buyer_id),
     storeId: String(o.store_id),
     storeName: String(o.store_name || ''),
+    ...(o.store_address !== undefined ? { storeAddress: o.store_address ? String(o.store_address) : null } : {}),
+    ...(o.store_pincode !== undefined ? { storePincode: o.store_pincode ? String(o.store_pincode) : null } : {}),
     buyerSnapshot: (o.buyer_snapshot && typeof o.buyer_snapshot === 'object' ? o.buyer_snapshot : {}) as Record<string, unknown>,
     addressSnapshot: (o.address_snapshot && typeof o.address_snapshot === 'object' ? o.address_snapshot : {}) as Record<string, unknown>,
     paymentMethod: o.payment_method,
     paymentStatus: o.payment_status,
     status: o.status,
+    fulfilmentOption: (o.fulfilment_option || 'PRIORITY_DELIVERY') as FulfilmentOption,
+    fulfilmentApprovalStatus: (o.fulfilment_approval_status || 'NOT_APPLICABLE') as FulfilmentApprovalStatus,
+    fulfilmentStage: (o.fulfilment_stage || 'PLACED') as FulfilmentStage,
     subtotalMinor: Number(o.subtotal_minor),
     deliveryFeeStatus: o.delivery_fee_status,
     deliveryFeeMinor: o.delivery_fee_minor === null || o.delivery_fee_minor === undefined ? null : Number(o.delivery_fee_minor),
@@ -333,6 +412,27 @@ function mapOrderRowWithoutItems(o: any): Omit<Order, 'items'> {
     rejectedBySellerAccountId: o.rejected_by_seller_account_id ? String(o.rejected_by_seller_account_id) : null,
     rejectedAt: toIsoNullable(o.rejected_at),
     cancelledAt: toIsoNullable(o.cancelled_at),
+    paymentDueAt: toIsoNullable(o.payment_due_at),
+    paymentReminderSentAt: toIsoNullable(o.payment_reminder_sent_at),
+    paymentExpiredAt: toIsoNullable(o.payment_expired_at),
+    packingStartedAt: toIsoNullable(o.packing_started_at),
+    readyForCollectionAt: toIsoNullable(o.ready_for_collection_at),
+    collectedAt: toIsoNullable(o.collected_at),
+    fulfilmentApprovedAt: toIsoNullable(o.fulfilment_approved_at),
+    fulfilmentRejectedAt: toIsoNullable(o.fulfilment_rejected_at),
+    fulfilmentRejectionReason: o.fulfilment_rejection_reason ?? null,
+    lateCaptureReconciliationRequired: Boolean(o.late_capture_reconciliation_required),
+    isDemoPaymentApproved: Boolean(o.demo_approval_id && o.demo_approval_status === 'APPROVED'),
+    demoPaymentApproval:
+      o.demo_approval_id && o.demo_approval_status === 'APPROVED'
+        ? {
+            approvalMode: 'DEMO_MANUAL',
+            isDemo: true,
+            status: 'APPROVED',
+            reason: String(o.demo_approval_reason || ''),
+            approvedAt: toIsoRequired(o.demo_approved_at)
+          }
+        : null,
     ...(o.item_count !== undefined ? { itemCount: Number(o.item_count) } : {}),
     ...(o.total_units !== undefined ? { totalUnits: Number(o.total_units) } : {}),
     placedAt: toIsoRequired(o.placed_at),
@@ -431,9 +531,12 @@ async function fetchOrderWithItems(
   orderId: string
 ): Promise<Order> {
   const orderRes = await client.query(
-    `SELECT o.*, m.business_name AS store_name
+    `SELECT o.*, m.business_name AS store_name, m.address AS store_address, m.pincode AS store_pincode,
+            dpa.id AS demo_approval_id, dpa.status AS demo_approval_status,
+            dpa.reason AS demo_approval_reason, dpa.approved_at AS demo_approved_at
      FROM buyer_orders o
      JOIN merchants m ON m.id = o.store_id
+     LEFT JOIN demo_order_payment_approvals dpa ON dpa.order_id = o.id AND dpa.is_demo = true
      WHERE o.id = $1`,
     [orderId]
   );
@@ -457,22 +560,37 @@ async function fetchOrderWithItems(
 
 async function findExistingIdempotentOrder(
   client: Pick<StrictPgClient, 'query'>,
-  params: { buyerId: string; idempotencyKey: string; storeId: string | null; paymentMethod: PaymentMethod }
+  params: {
+    buyerId: string;
+    idempotencyKey: string;
+    storeId: string | null;
+    paymentMethod: PaymentMethod;
+    fulfilmentOption: FulfilmentOption;
+  }
 ): Promise<Order | null> {
   const existing = await client.query(
-    `SELECT id, store_id, payment_method
+    `SELECT id, store_id, payment_method, fulfilment_option
      FROM buyer_orders
      WHERE buyer_id = $1 AND idempotency_key = $2`,
     [params.buyerId, params.idempotencyKey]
   );
   if (existing.rows.length === 0) return null;
 
-  const row = existing.rows[0] as { id: string; store_id: string; payment_method: string };
-  if ((params.storeId && row.store_id !== params.storeId) || row.payment_method !== params.paymentMethod) {
+  const row = existing.rows[0] as {
+    id: string;
+    store_id: string;
+    payment_method: string;
+    fulfilment_option: string;
+  };
+  if (
+    (params.storeId && row.store_id !== params.storeId) ||
+    row.payment_method !== params.paymentMethod ||
+    row.fulfilment_option !== params.fulfilmentOption
+  ) {
     throw new OrderDomainError(
       'IDEMPOTENCY_KEY_CONFLICT',
       409,
-      'Idempotency key was already used for a different store or payment method.'
+      'Idempotency key was already used for a different store, payment method, or fulfilment option.'
     );
   }
   return fetchOrderWithItems(client, String(row.id));
@@ -517,9 +635,9 @@ async function queueOrderBuyerOutboxEvent(
   );
 }
 
-async function releaseOrderReservations(
-  client: StrictPgClient,
-  params: { orderId: string; storeId: string; actorType: 'BUYER' | 'SELLER'; actorId: string; reason: string | null }
+export async function releaseOrderReservations(
+  client: Pick<StrictPgClient, 'query'>,
+  params: { orderId: string; storeId: string; actorType: 'BUYER' | 'SELLER' | 'SYSTEM'; actorId: string | null; reason: string | null }
 ): Promise<void> {
   const rsvRes = await client.query(
     `SELECT r.id, r.listing_id, r.reserved_qty
@@ -586,18 +704,24 @@ export async function placeOrder(
   params: {
     buyerId: string;
     input: ParsedPlaceOrderInput;
+    expiryPolicyConfig?: Pick<
+      GatewayConfig,
+      'unpaidOrderSoftRestrictionEnabled' | 'unpaidOrderSoftRestrictionThreshold'
+    >;
   },
   deps: PlaceOrderDeps = {}
 ): Promise<{ order: Order; idempotentReplay: boolean }> {
   const buyerId = parseCartUuid(params.buyerId, 'buyerId');
   const { input } = params;
+  const effectiveFulfilmentOption: FulfilmentOption = input.fulfilmentOption ?? 'PRIORITY_DELIVERY';
 
   if (input.idempotencyKey) {
     const fastExisting = await findExistingIdempotentOrder(pool, {
       buyerId,
       idempotencyKey: input.idempotencyKey,
       storeId: input.storeId,
-      paymentMethod: input.paymentMethod
+      paymentMethod: input.paymentMethod,
+      fulfilmentOption: effectiveFulfilmentOption
     });
     if (fastExisting) {
       return { order: fastExisting, idempotentReplay: true };
@@ -605,6 +729,23 @@ export async function placeOrder(
   }
 
   return withPgTransaction(pool, async (client) => {
+    const policyStatus = await getBuyerUnpaidStatus(
+      client,
+      params.expiryPolicyConfig ?? {
+        unpaidOrderSoftRestrictionEnabled: false,
+        unpaidOrderSoftRestrictionThreshold: 3
+      },
+      buyerId
+    );
+    if (policyStatus.softRestricted) {
+      throw new OrderDomainError(
+        'BUYER_UNPAID_POLICY_RESTRICTED',
+        409,
+        policyStatus.restrictionReason ||
+        'New checkout is temporarily restricted due to repeated unpaid expired orders. Contact Admin support.'
+      );
+    }
+
     // 1. Lock active cart for buyer
     const cartRes = await client.query(
       `SELECT c.id, c.store_id, m.business_name AS store_name,
@@ -623,7 +764,8 @@ export async function placeOrder(
         buyerId,
         idempotencyKey: input.idempotencyKey,
         storeId: input.storeId,
-        paymentMethod: input.paymentMethod
+        paymentMethod: input.paymentMethod,
+        fulfilmentOption: effectiveFulfilmentOption
       });
       if (txExisting) {
         return { order: txExisting, idempotentReplay: true };
@@ -807,22 +949,28 @@ export async function placeOrder(
       });
     });
 
-    if (input.expectedTotalMinor !== null && input.expectedTotalMinor !== subtotalMinor) {
+    const feeResolved = await resolveFulfilmentFeeForOrder(client, effectiveFulfilmentOption);
+    const deliveryFeeStatus = feeResolved.feeStatus;
+    const deliveryFeeMinor = feeResolved.feeMinor;
+    const totalMinor = subtotalMinor + (deliveryFeeMinor ?? 0);
+
+    if (input.expectedTotalMinor !== null && input.expectedTotalMinor !== totalMinor) {
       throw new OrderDomainError(
         'CHECKOUT_REVIEW_REQUIRED',
         409,
-        `Order total changed from ₹${minorToPrice(input.expectedTotalMinor).toFixed(2)} to ₹${minorToPrice(subtotalMinor).toFixed(2)}.`,
-        { expectedTotalMinor: input.expectedTotalMinor, actualTotalMinor: subtotalMinor }
+        `Order total changed from ₹${minorToPrice(input.expectedTotalMinor).toFixed(2)} to ₹${minorToPrice(totalMinor).toFixed(2)}.`,
+        { expectedTotalMinor: input.expectedTotalMinor, actualTotalMinor: totalMinor }
       );
     }
 
-    // 6. Insert order header (DB check enforces delivery_fee_status='UNCONFIGURED' & delivery_fee_minor IS NULL)
+    // 6. Insert order header with persisted fulfilment option & Admin-configured (or UNCONFIGURED) demo fee snapshot
     const orderRes = await client.query(
       `INSERT INTO buyer_orders
          (buyer_id, store_id, buyer_snapshot, address_snapshot, payment_method,
-          payment_status, status, subtotal_minor, delivery_fee_status, delivery_fee_minor,
-          total_minor, idempotency_key)
-       VALUES ($1, $2, $3::jsonb, $4::jsonb, $5, 'PENDING', 'PENDING', $6, 'UNCONFIGURED', NULL, $6, $7)
+          payment_status, status, fulfilment_option, fulfilment_approval_status, fulfilment_stage,
+          subtotal_minor, delivery_fee_status, delivery_fee_minor, total_minor, idempotency_key)
+       VALUES ($1, $2, $3::jsonb, $4::jsonb, $5, 'PENDING', 'PENDING', $6, 'NOT_APPLICABLE', 'PLACED',
+               $7, $8, $9, $10, $11)
        RETURNING id`,
       [
         buyerId,
@@ -830,11 +978,32 @@ export async function placeOrder(
         JSON.stringify(input.buyerSnapshot),
         JSON.stringify(input.addressSnapshot),
         input.paymentMethod,
+        effectiveFulfilmentOption,
         subtotalMinor,
+        deliveryFeeStatus,
+        deliveryFeeMinor,
+        totalMinor,
         input.idempotencyKey
       ]
     );
     const orderId = String(orderRes.rows[0].id);
+
+    await appendOrderFulfilmentAudit(client, {
+      orderId,
+      action: 'ORDER_PLACED',
+      previousStage: null,
+      newStage: 'PLACED',
+      previousApprovalStatus: null,
+      newApprovalStatus: 'NOT_APPLICABLE',
+      actorType: 'BUYER',
+      actorId: buyerId,
+      metadata: {
+        fulfilmentOption: effectiveFulfilmentOption,
+        deliveryFeeStatus,
+        deliveryFeeMinor,
+        totalMinor
+      }
+    });
 
     // 7. Insert order items + reservations + reservation ledger + reserve inventory atomically
     for (const line of orderLines) {
@@ -902,8 +1071,9 @@ export async function placeOrder(
         orderId,
         businessName: cart.store_name,
         paymentMethod: input.paymentMethod,
+        fulfilmentOption: effectiveFulfilmentOption,
         itemCount: orderLines.length,
-        totalMinor: subtotalMinor
+        totalMinor
       }
     });
 
@@ -960,9 +1130,12 @@ export async function listBuyerOrders(
   );
 
   const ordersRes = await pool.query(
-    `SELECT o.*, m.business_name AS store_name
+    `SELECT o.*, m.business_name AS store_name, m.address AS store_address, m.pincode AS store_pincode,
+            dpa.id AS demo_approval_id, dpa.status AS demo_approval_status,
+            dpa.reason AS demo_approval_reason, dpa.approved_at AS demo_approved_at
      FROM buyer_orders o
      JOIN merchants m ON m.id = o.store_id
+     LEFT JOIN demo_order_payment_approvals dpa ON dpa.order_id = o.id AND dpa.is_demo = true
      WHERE ${where}
      ORDER BY o.placed_at DESC, o.id DESC
      LIMIT $${idx++} OFFSET $${idx}`,
@@ -1018,10 +1191,25 @@ export async function cancelBuyerOrder(
 
     await client.query(
       `UPDATE buyer_orders
-       SET status = 'CANCELLED', cancelled_at = CURRENT_TIMESTAMP, updated_at = CURRENT_TIMESTAMP
+       SET status = 'CANCELLED',
+           fulfilment_stage = 'CANCELLED',
+           cancelled_at = CURRENT_TIMESTAMP,
+           updated_at = CURRENT_TIMESTAMP
        WHERE id = $1`,
       [orderId]
     );
+
+    await appendOrderFulfilmentAudit(client, {
+      orderId,
+      action: 'ORDER_CANCELLED_BY_BUYER',
+      previousStage: 'PLACED',
+      newStage: 'CANCELLED',
+      previousApprovalStatus: 'NOT_APPLICABLE',
+      newApprovalStatus: 'NOT_APPLICABLE',
+      actorType: 'BUYER',
+      actorId: buyerId,
+      reason: reasonText
+    });
 
     await queueOrderOwnerOutboxEvent(client, {
       merchantId: String(orderRow.store_id),
@@ -1083,6 +1271,7 @@ export async function listSellerOrders(
        COUNT(*) FILTER (WHERE status = 'ACCEPTED')::int AS accepted_count,
        COUNT(*) FILTER (WHERE status = 'REJECTED')::int AS rejected_count,
        COUNT(*) FILTER (WHERE status = 'CANCELLED')::int AS cancelled_count,
+       COUNT(*) FILTER (WHERE status = 'EXPIRED')::int AS expired_count,
        COALESCE(SUM(total_minor) FILTER (WHERE status = 'PENDING'), 0)::bigint AS pending_subtotal_minor
      FROM buyer_orders
      WHERE store_id = $1`,
@@ -1095,11 +1284,14 @@ export async function listSellerOrders(
   );
 
   const ordersRes = await pool.query(
-    `SELECT o.*, m.business_name AS store_name,
+    `SELECT o.*, m.business_name AS store_name, m.address AS store_address, m.pincode AS store_pincode,
+            dpa.id AS demo_approval_id, dpa.status AS demo_approval_status,
+            dpa.reason AS demo_approval_reason, dpa.approved_at AS demo_approved_at,
             COALESCE((SELECT COUNT(*)::int FROM buyer_order_items i WHERE i.order_id = o.id), 0) AS item_count,
             COALESCE((SELECT SUM(i.quantity)::int FROM buyer_order_items i WHERE i.order_id = o.id), 0) AS total_units
      FROM buyer_orders o
      JOIN merchants m ON m.id = o.store_id
+     LEFT JOIN demo_order_payment_approvals dpa ON dpa.order_id = o.id AND dpa.is_demo = true
      WHERE ${where}
      ORDER BY o.placed_at DESC, o.id DESC
      LIMIT $${idx++} OFFSET $${idx}`,
@@ -1115,6 +1307,7 @@ export async function listSellerOrders(
       acceptedCount: Number(sRow.accepted_count ?? 0),
       rejectedCount: Number(sRow.rejected_count ?? 0),
       cancelledCount: Number(sRow.cancelled_count ?? 0),
+      expiredCount: Number(sRow.expired_count ?? 0),
       pendingSubtotalMinor: Number(sRow.pending_subtotal_minor ?? 0)
     },
     orders: ordersRes.rows.map((row) => sanitizeOrderForSeller(mapOrderRowWithoutItems(row)))
@@ -1144,16 +1337,22 @@ export async function getSellerOrderDetail(
 
 export async function acceptOrder(
   pool: StrictPgPool,
-  params: { storeId: string; orderId: string; actorSellerAccountId: string },
+  params: {
+    storeId: string;
+    orderId: string;
+    actorSellerAccountId: string;
+    paymentExpiryMinutes?: number;
+  },
   deps: PlaceOrderDeps = {}
 ): Promise<{ order: Order }> {
   const storeId = parseCartUuid(params.storeId, 'storeId');
   const orderId = parseCartUuid(params.orderId, 'orderId');
   const actorSellerAccountId = parseCartUuid(params.actorSellerAccountId, 'actorSellerAccountId');
+  const expiryMinutes = Math.max(1, Number(params.paymentExpiryMinutes ?? 15) || 15);
 
   return withPgTransaction(pool, async (client) => {
     const orderRes = await client.query(
-      `SELECT o.id, o.status, o.payment_method, o.payment_status, m.business_name AS store_name
+      `SELECT o.id, o.status, o.payment_method, o.payment_status, o.fulfilment_option, m.business_name AS store_name
        FROM buyer_orders o
        JOIN merchants m ON m.id = o.store_id
        WHERE o.id = $1 AND o.store_id = $2
@@ -1168,17 +1367,41 @@ export async function acceptOrder(
       throw new OrderDomainError('ORDER_ALREADY_ACTIONED', 409, `Order is already in status ${o.status}.`);
     }
 
-    // Merchant acceptance confirms order fulfillment only; payment collection (COD cash or UPI payment)
-    // stays PENDING until actual payment collection occurs in fulfillment/payment workflows.
-    await client.query(
+    const opt = (o.fulfilment_option || 'PRIORITY_DELIVERY') as FulfilmentOption;
+
+    // Merchant acceptance moves the order to AWAITING_PAYMENT and starts the bounded payment window for UPI.
+    const updRes = await client.query(
       `UPDATE buyer_orders
        SET status = 'ACCEPTED',
+           fulfilment_stage = 'AWAITING_PAYMENT',
            accepted_by_seller_account_id = $1,
            accepted_at = CURRENT_TIMESTAMP,
+           payment_due_at = CASE
+             WHEN payment_method = 'UPI' THEN CURRENT_TIMESTAMP + ($3::int * interval '1 minute')
+             ELSE NULL
+           END,
            updated_at = CURRENT_TIMESTAMP
-       WHERE id = $2`,
-      [actorSellerAccountId, orderId]
+       WHERE id = $2
+       RETURNING payment_due_at`,
+      [actorSellerAccountId, orderId, expiryMinutes]
     );
+    const paymentDueAtIso = toIsoNullable(updRes.rows[0]?.payment_due_at);
+
+    await appendOrderFulfilmentAudit(client, {
+      orderId,
+      action: 'SELLER_ORDER_ACCEPTED',
+      previousStage: 'PLACED',
+      newStage: 'AWAITING_PAYMENT',
+      previousApprovalStatus: 'NOT_APPLICABLE',
+      newApprovalStatus: 'NOT_APPLICABLE',
+      actorType: 'SELLER',
+      actorId: actorSellerAccountId,
+      metadata: {
+        fulfilmentOption: opt,
+        paymentMethod: o.payment_method,
+        paymentDueAt: paymentDueAtIso
+      }
+    });
 
     await queueOrderBuyerOutboxEvent(client, {
       merchantId: storeId,
@@ -1187,7 +1410,10 @@ export async function acceptOrder(
         orderId,
         businessName: o.store_name,
         paymentMethod: o.payment_method,
-        paymentStatus: o.payment_status
+        paymentStatus: o.payment_status,
+        fulfilmentOption: opt,
+        fulfilmentOptionLabel: FULFILMENT_OPTION_LABELS[opt] ?? opt,
+        paymentDueAt: paymentDueAtIso
       }
     });
 
@@ -1239,6 +1465,7 @@ export async function rejectOrder(
     await client.query(
       `UPDATE buyer_orders
        SET status = 'REJECTED',
+           fulfilment_stage = 'REJECTED',
            rejection_reason = $1,
            rejected_by_seller_account_id = $2,
            rejected_at = CURRENT_TIMESTAMP,
@@ -1246,6 +1473,18 @@ export async function rejectOrder(
        WHERE id = $3`,
       [reason, actorSellerAccountId, orderId]
     );
+
+    await appendOrderFulfilmentAudit(client, {
+      orderId,
+      action: 'SELLER_ORDER_REJECTED',
+      previousStage: 'PLACED',
+      newStage: 'REJECTED',
+      previousApprovalStatus: 'NOT_APPLICABLE',
+      newApprovalStatus: 'NOT_APPLICABLE',
+      actorType: 'SELLER',
+      actorId: actorSellerAccountId,
+      reason
+    });
 
     await queueOrderBuyerOutboxEvent(client, {
       merchantId: storeId,

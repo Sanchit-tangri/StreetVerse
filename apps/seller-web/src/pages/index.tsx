@@ -503,6 +503,19 @@ export default function SellerDashboard() {
               token={authToken}
               activeStore={activeStore}
               onStatusSync={handleStatusSync}
+              onStorefrontUpdated={(sf) => {
+                setAuthorizedStores((prev) =>
+                  prev.map((s) =>
+                    s.id === sf.storeId ? { ...s, isOpen: sf.isOpen, businessName: sf.businessName } : s
+                  )
+                );
+                setActiveStore((prev) =>
+                  prev && prev.id === sf.storeId
+                    ? { ...prev, isOpen: sf.isOpen, businessName: sf.businessName }
+                    : prev
+                );
+                void refreshSellerSession();
+              }}
               onAuthExpired={handleLogout}
             />
           )}

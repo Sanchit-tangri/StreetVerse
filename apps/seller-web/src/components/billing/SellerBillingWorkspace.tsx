@@ -12,9 +12,15 @@ import {
   SellerBillingPlan,
   SellerStoreSubscription,
   SellerSubscriptionInvoice,
-  StoreSubscriptionOverviewResponse
+  StoreSubscriptionOverviewResponse,
+  verifyStoreSubscriptionCheckoutApi
 } from '../../utils/sellerBilling';
+import {
+  loadRazorpaySubscriptionScript,
+  openRazorpaySubscriptionCheckout
+} from '../../utils/razorpaySubscriptionCheckout';
 import { AuthorizedSellerStore } from '../../utils/sellerSession';
+import { SellerPayoutsPanel } from './SellerPayoutsPanel';
 
 interface SellerBillingWorkspaceProps {
   apiUrl?: string;
@@ -24,20 +30,21 @@ interface SellerBillingWorkspaceProps {
 }
 
 type BillingView = 'overview' | 'choose_plan' | 'confirm_cancel';
+type BillingSection = 'SUBSCRIPTION' | 'PAYOUTS';
 
 function StatusBadge({ status }: { status: LocalSubscriptionStatus | string }) {
   const colorMap: Record<string, string> = {
-    ACTIVE: 'bg-green-100 text-green-800 border border-green-200',
-    AWAITING_AUTHORISATION: 'bg-yellow-100 text-yellow-800 border border-yellow-200',
-    AUTHORISED_PENDING_ACTIVATION: 'bg-blue-100 text-blue-800 border border-blue-200',
-    PAYMENT_ATTENTION_REQUIRED: 'bg-orange-100 text-orange-800 border border-orange-200',
-    HALTED: 'bg-red-100 text-red-800 border border-red-200',
-    CANCELLED: 'bg-gray-100 text-gray-700 border border-gray-200',
-    COMPLETED: 'bg-gray-100 text-gray-700 border border-gray-200',
-    EXPIRED: 'bg-gray-100 text-gray-600 border border-gray-200',
-    CREATION_FAILED: 'bg-red-100 text-red-700 border border-red-200'
+    ACTIVE: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30',
+    AWAITING_AUTHORISATION: 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30',
+    AUTHORISED_PENDING_ACTIVATION: 'bg-blue-500/15 text-blue-700 dark:text-blue-300 border border-blue-500/30',
+    PAYMENT_ATTENTION_REQUIRED: 'bg-orange-500/15 text-orange-700 dark:text-orange-300 border border-orange-500/30',
+    HALTED: 'bg-red-500/15 text-red-700 dark:text-red-300 border border-red-500/30',
+    CANCELLED: 'bg-surface-container text-on-surface-variant border border-outline-variant',
+    COMPLETED: 'bg-surface-container text-on-surface-variant border border-outline-variant',
+    EXPIRED: 'bg-surface-container text-on-surface-variant border border-outline-variant',
+    CREATION_FAILED: 'bg-red-500/15 text-red-700 dark:text-red-300 border border-red-500/30'
   };
-  const cls = colorMap[status] || 'bg-gray-100 text-gray-700 border border-gray-200';
+  const cls = colorMap[status] || 'bg-surface-container text-on-surface-variant border border-outline-variant';
   return (
     <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium ${cls}`}>
       {formatLocalSubscriptionStatus(status as LocalSubscriptionStatus)}
@@ -57,10 +64,16 @@ function formatDate(iso: string | null | undefined): string {
 function SubscriptionCard({
   sub,
   isCurrentActive,
+  canLaunchCheckout,
+  checkoutBusy,
+  onLaunchCheckout,
   onCancel
 }: {
   sub: SellerStoreSubscription;
   isCurrentActive: boolean;
+  canLaunchCheckout?: boolean;
+  checkoutBusy?: 'opening' | 'verifying' | null;
+  onLaunchCheckout?: (sub: SellerStoreSubscription) => void;
   onCancel?: (sub: SellerStoreSubscription) => void;
 }) {
   const canCancel =
@@ -68,8 +81,14 @@ function SubscriptionCard({
     !isTerminalSubscriptionStatus(sub.localStatus) &&
     sub.localStatus !== 'CREATION_FAILED';
 
+  const needsCheckoutAction =
+    sub.localStatus === 'AWAITING_AUTHORISATION' || sub.localStatus === 'PAYMENT_ATTENTION_REQUIRED';
+
   return (
-    <div className={`rounded-xl border p-5 ${isCurrentActive ? 'border-primary bg-primary/5' : 'border-surface-container bg-surface-container-low'}`}>
+    <div
+      data-testid={isCurrentActive ? 'seller-current-subscription-card' : undefined}
+      className={`rounded-xl border p-5 ${isCurrentActive ? 'border-primary bg-primary/5' : 'border-surface-container bg-surface-container-low'}`}
+    >
       <div className="flex flex-wrap items-start justify-between gap-3 mb-3">
         <div>
           <p className="font-title-sm text-on-surface font-semibold">{sub.planNameSnapshot}</p>
@@ -81,43 +100,46 @@ function SubscriptionCard({
         <StatusBadge status={sub.localStatus} />
       </div>
 
-      {sub.localStatus === 'AWAITING_AUTHORISATION' && sub.shortUrl && (
-        <div className="mt-3 p-3 bg-yellow-50 border border-yellow-200 rounded-lg">
-          <p className="font-body-sm text-yellow-800 font-medium mb-2">
-            Action Required: Authorise your subscription
+      {needsCheckoutAction && (
+        <div className="mt-3 p-3 bg-amber-500/10 border border-amber-500/30 rounded-lg space-y-2">
+          <p className="font-body-sm text-amber-800 dark:text-amber-200 font-medium">
+            {sub.localStatus === 'PAYMENT_ATTENTION_REQUIRED'
+              ? 'Payment requires attention. Retry authorisation via Razorpay Checkout.'
+              : 'Action Required: Authorise your subscription payment to verify activation.'}
           </p>
-          <a
-            href={sub.shortUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 text-sm font-medium text-yellow-900 underline hover:text-yellow-700"
-          >
-            Open Razorpay Authorisation Page ↗
-          </a>
-        </div>
-      )}
-
-      {sub.localStatus === 'PAYMENT_ATTENTION_REQUIRED' && (
-        <div className="mt-3 p-3 bg-orange-50 border border-orange-200 rounded-lg">
-          <p className="font-body-sm text-orange-800">
-            A recent payment requires attention. Please check your payment method.
-          </p>
-          {sub.shortUrl && (
-            <a
-              href={sub.shortUrl}
-              target="_blank"
-              rel="noopener noreferrer"
-              className="mt-1 inline-flex items-center gap-1 text-sm font-medium text-orange-900 underline"
-            >
-              Resolve via Razorpay ↗
-            </a>
-          )}
+          <div className="flex flex-wrap items-center gap-3">
+            {isCurrentActive && canLaunchCheckout && onLaunchCheckout && sub.razorpaySubscriptionId && (
+              <button
+                type="button"
+                data-testid="seller-open-sub-checkout"
+                disabled={Boolean(checkoutBusy)}
+                onClick={() => onLaunchCheckout(sub)}
+                className="px-4 py-2 rounded-lg bg-primary text-on-primary text-xs font-semibold hover:bg-primary/90 disabled:opacity-60 transition-colors"
+              >
+                {checkoutBusy === 'verifying'
+                  ? 'Verifying Payment…'
+                  : checkoutBusy === 'opening'
+                    ? 'Opening Razorpay…'
+                    : 'Pay & Authorise with Razorpay'}
+              </button>
+            )}
+            {sub.shortUrl && (
+              <a
+                href={sub.shortUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-amber-900 dark:text-amber-100 underline"
+              >
+                Open Razorpay Hosted Page ↗
+              </a>
+            )}
+          </div>
         </div>
       )}
 
       {sub.localStatus === 'HALTED' && sub.providerErrorSummary && (
-        <div className="mt-3 p-3 bg-red-50 border border-red-200 rounded-lg">
-          <p className="font-body-sm text-red-700">{sub.providerErrorSummary}</p>
+        <div className="mt-3 p-3 bg-red-500/10 border border-red-500/30 rounded-lg">
+          <p className="font-body-sm text-red-700 dark:text-red-300">{sub.providerErrorSummary}</p>
         </div>
       )}
 
@@ -145,7 +167,7 @@ function SubscriptionCard({
         {sub.cancelAtCycleEnd && (
           <>
             <span>Cancellation</span>
-            <span className="text-orange-700">At end of current cycle</span>
+            <span className="text-orange-700 dark:text-orange-300">At end of current cycle</span>
           </>
         )}
         {sub.cancelledAt && (
@@ -247,10 +269,10 @@ function InvoicesTable({ invoices }: { invoices: SellerSubscriptionInvoice[] }) 
                 <span
                   className={`inline-flex items-center px-2 py-0.5 rounded-full text-xs font-medium ${
                     inv.status === 'PAID' || inv.status === 'CHARGED'
-                      ? 'bg-green-100 text-green-800'
+                      ? 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
                       : inv.status === 'FAILED'
-                      ? 'bg-red-100 text-red-700'
-                      : 'bg-gray-100 text-gray-700'
+                      ? 'bg-red-500/15 text-red-700 dark:text-red-300'
+                      : 'bg-surface-container text-on-surface-variant'
                   }`}
                 >
                   {inv.status}
@@ -270,6 +292,7 @@ export function SellerBillingWorkspace({
   activeStore,
   onAuthExpired
 }: SellerBillingWorkspaceProps) {
+  const [section, setSection] = useState<BillingSection>('SUBSCRIPTION');
   const [view, setView] = useState<BillingView>('overview');
   const [overview, setOverview] = useState<StoreSubscriptionOverviewResponse | null>(null);
   const [loadingOverview, setLoadingOverview] = useState(false);
@@ -278,6 +301,13 @@ export function SellerBillingWorkspace({
   const [selectedPlan, setSelectedPlan] = useState<SellerBillingPlan | null>(null);
   const [creating, setCreating] = useState(false);
   const [createError, setCreateError] = useState<string | null>(null);
+  const [checkoutBusy, setCheckoutBusy] = useState<'opening' | 'verifying' | null>(null);
+  const [paymentResult, setPaymentResult] = useState<{
+    type: 'success' | 'info' | 'error';
+    title: string;
+    detail: string;
+    paymentId?: string;
+  } | null>(null);
 
   const [cancelTarget, setCancelTarget] = useState<SellerStoreSubscription | null>(null);
   const [cancelAtCycleEnd, setCancelAtCycleEnd] = useState(true);
@@ -295,7 +325,6 @@ export function SellerBillingWorkspace({
 
     setLoadingOverview(true);
     setOverviewError(null);
-    setOverview(null);
 
     const result = await fetchStoreSubscriptionOverview({
       apiUrl,
@@ -309,6 +338,9 @@ export function SellerBillingWorkspace({
     setLoadingOverview(false);
     if (result.ok && result.data) {
       setOverview(result.data);
+      if (!result.data.razorpayRouteEnabled) {
+        setSection('SUBSCRIPTION');
+      }
     } else if (result.authExpired) {
       onAuthExpired?.();
     } else {
@@ -321,6 +353,8 @@ export function SellerBillingWorkspace({
     setView('overview');
     setSelectedPlan(null);
     setCreateError(null);
+    setCheckoutBusy(null);
+    setPaymentResult(null);
     setCancelTarget(null);
     setCancelError(null);
     void loadOverview();
@@ -329,23 +363,166 @@ export function SellerBillingWorkspace({
     };
   }, [loadOverview]);
 
-  async function handleCreateSubscription() {
-    if (!selectedPlan || !activeStore || !token) return;
+  const launchSubscriptionCheckout = useCallback(
+    async (sub: SellerStoreSubscription, keyIdOverride?: string | null) => {
+      if (!activeStore || !token) return;
+      const publicKey = keyIdOverride ?? overview?.razorpayKeyId ?? null;
+      if (!publicKey || !sub.razorpaySubscriptionId) {
+        setPaymentResult({
+          type: 'info',
+          title: 'Razorpay Checkout Unavailable',
+          detail:
+            sub.shortUrl
+              ? 'Public Razorpay key is unavailable for modal Checkout. Use the Razorpay Hosted Page link below to authorise.'
+              : 'Razorpay Subscription ID or Test Mode public key is not available yet.'
+        });
+        return;
+      }
+
+      setCheckoutBusy('opening');
+      setPaymentResult({
+        type: 'info',
+        title: 'Opening Razorpay Subscription Checkout',
+        detail: `Preparing ${sub.planNameSnapshot} (${formatInrFromMinor(sub.priceMinorSnapshot)} / ${formatBillingPeriodLabel(
+          sub.billingPeriodSnapshot,
+          sub.intervalCountSnapshot
+        )})…`
+      });
+
+      const loaded = await loadRazorpaySubscriptionScript();
+      if (!loaded) {
+        setCheckoutBusy(null);
+        setPaymentResult({
+          type: 'error',
+          title: 'Checkout Script Unavailable',
+          detail: 'Could not load Razorpay Checkout in your browser. Check your network or use the hosted page link.'
+        });
+        return;
+      }
+
+      const billingSummary = `${formatInrFromMinor(sub.priceMinorSnapshot)} / ${formatBillingPeriodLabel(
+        sub.billingPeriodSnapshot,
+        sub.intervalCountSnapshot
+      )}`;
+
+      const handle = openRazorpaySubscriptionCheckout({
+        keyId: publicKey,
+        razorpaySubscriptionId: sub.razorpaySubscriptionId,
+        planName: sub.planNameSnapshot,
+        billingSummary,
+        storeId: activeStore.id,
+        storeName: activeStore.businessName,
+        onSuccess: (resp) => {
+          void (async () => {
+            setCheckoutBusy('verifying');
+            setPaymentResult({
+              type: 'info',
+              title: 'Processing — Verifying Subscription Payment',
+              detail: 'Confirming cryptographic signature and live Razorpay subscription status…',
+              paymentId: resp.razorpay_payment_id
+            });
+
+            const verifyRes = await verifyStoreSubscriptionCheckoutApi({
+              apiUrl,
+              token,
+              activeStore,
+              subscriptionId: sub.id,
+              razorpaySubscriptionId: resp.razorpay_subscription_id,
+              razorpayPaymentId: resp.razorpay_payment_id,
+              razorpaySignature: resp.razorpay_signature
+            });
+
+            setCheckoutBusy(null);
+            if (verifyRes.authExpired) {
+              onAuthExpired?.();
+              return;
+            }
+            if (!verifyRes.ok || !verifyRes.data) {
+              setPaymentResult({
+                type: 'error',
+                title: 'Verification Pending / Failed',
+                detail: getSellerBillingErrorMessage(
+                  verifyRes,
+                  'Could not verify subscription payment with Razorpay yet.'
+                )
+              });
+              await loadOverview();
+              return;
+            }
+
+            const verifiedSub = verifyRes.data.subscription;
+            await loadOverview();
+
+            if (verifiedSub.localStatus === 'ACTIVE') {
+              setPaymentResult({
+                type: 'success',
+                title: 'Subscription Active',
+                detail: `${verifiedSub.planNameSnapshot} (${formatInrFromMinor(
+                  verifiedSub.priceMinorSnapshot
+                )}) is verified active by Razorpay.`,
+                paymentId: resp.razorpay_payment_id
+              });
+            } else {
+              setPaymentResult({
+                type: 'info',
+                title: `Status: ${formatLocalSubscriptionStatus(verifiedSub.localStatus)}`,
+                detail:
+                  'Payment signature verified. Final ACTIVE activation will update automatically once Razorpay activates the mandate or delivers the subscription.activated webhook.',
+                paymentId: resp.razorpay_payment_id
+              });
+            }
+          })();
+        },
+        onDismiss: () => {
+          setCheckoutBusy(null);
+          setPaymentResult({
+            type: 'info',
+            title: 'Checkout Cancelled',
+            detail: 'Razorpay Subscription Checkout was closed before completion. Subscription was not activated.'
+          });
+          void loadOverview();
+        },
+        onFailure: (message) => {
+          setCheckoutBusy(null);
+          setPaymentResult({
+            type: 'error',
+            title: 'Subscription Payment Failed',
+            detail: message
+          });
+          void loadOverview();
+        }
+      });
+
+      if (!handle) {
+        setCheckoutBusy(null);
+      }
+    },
+    [activeStore, token, overview?.razorpayKeyId, apiUrl, onAuthExpired, loadOverview]
+  );
+
+  async function handleCreateSubscription(planOverride?: SellerBillingPlan) {
+    const planToUse = planOverride ?? selectedPlan;
+    if (!planToUse || !activeStore || !token) return;
     setCreating(true);
     setCreateError(null);
+    setPaymentResult(null);
 
     const result = await createStoreSubscriptionApi({
       apiUrl,
       token,
       activeStore,
-      planId: selectedPlan.id
+      planId: planToUse.id
     });
 
     setCreating(false);
-    if (result.ok) {
+    if (result.ok && result.data?.subscription) {
+      const createdSub = result.data.subscription;
       setView('overview');
       setSelectedPlan(null);
       await loadOverview();
+      if (createdSub.localStatus === 'AWAITING_AUTHORISATION' && createdSub.razorpaySubscriptionId) {
+        await launchSubscriptionCheckout(createdSub, overview?.razorpayKeyId ?? null);
+      }
     } else if (result.authExpired) {
       onAuthExpired?.();
     } else {
@@ -488,14 +665,16 @@ export function SellerBillingWorkspace({
               {formatBillingPeriodLabel(selectedPlan.billingPeriod, selectedPlan.intervalCount)}.
             </p>
             <p className="font-body-sm text-on-surface-variant mb-4">
-              After confirming, you will be redirected to Razorpay to complete the mandate authorisation.
+              After confirming, Razorpay Test Mode Subscription Checkout will open so you can authorise the plan
+              using supported test payment methods.
             </p>
             <button
+              type="button"
               onClick={() => void handleCreateSubscription()}
               disabled={creating}
               className="w-full py-3 rounded-xl bg-primary text-on-primary font-label-lg font-semibold hover:bg-primary/90 disabled:opacity-60 transition-colors"
             >
-              {creating ? 'Starting subscription…' : 'Confirm & Subscribe'}
+              {creating ? 'Starting subscription…' : 'Subscribe & Launch Razorpay Checkout'}
             </button>
           </div>
         )}
@@ -586,6 +765,7 @@ export function SellerBillingWorkspace({
 
   // ── Overview ─────────────────────────────────────────────────────────────
   const { currentSubscription, history, invoices, hasActiveEntitlement, availablePlans } = overview;
+  const routeEnabled = Boolean(overview.razorpayRouteEnabled);
   const activePlans = availablePlans.filter((p) => p.status === 'ACTIVE');
   const hasNonTerminal =
     currentSubscription !== null &&
@@ -597,15 +777,46 @@ export function SellerBillingWorkspace({
       {/* Header */}
       <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
-          <h1 className="font-headline-sm text-on-surface font-bold">Subscription Billing</h1>
+          <h1 className="font-headline-sm text-on-surface font-bold">
+            {routeEnabled ? 'Billing & Payouts' : 'Subscription Billing'}
+          </h1>
           <p className="font-body-sm text-on-surface-variant mt-1">
-            {activeStore.businessName} &mdash; Manage your store subscription
+            {activeStore.businessName} &mdash;{' '}
+            {routeEnabled
+              ? 'Manage store subscriptions, invoices, and Razorpay Route settlements'
+              : 'Choose a StreetVerse subscription plan and authorise via Razorpay Test Mode'}
           </p>
         </div>
-        <div className="flex items-center gap-2">
+        <div className="flex flex-wrap items-center gap-2">
+          {routeEnabled && (
+            <div className="inline-flex rounded-xl border border-outline-variant bg-surface-container-low p-1">
+              <button
+                type="button"
+                onClick={() => setSection('SUBSCRIPTION')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                  section === 'SUBSCRIPTION'
+                    ? 'bg-primary text-on-primary'
+                    : 'text-on-surface-variant hover:text-on-surface'
+                }`}
+              >
+                Subscription &amp; Invoices
+              </button>
+              <button
+                type="button"
+                onClick={() => setSection('PAYOUTS')}
+                className={`px-3 py-1.5 rounded-lg text-xs font-semibold transition-colors ${
+                  section === 'PAYOUTS'
+                    ? 'bg-primary text-on-primary'
+                    : 'text-on-surface-variant hover:text-on-surface'
+                }`}
+              >
+                Payouts &amp; Settlements
+              </button>
+            </div>
+          )}
           {hasActiveEntitlement && (
-            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-green-100 text-green-800 font-label-sm font-medium">
-              <span className="w-2 h-2 rounded-full bg-green-500 inline-block" />
+            <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-full bg-emerald-500/15 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300 font-label-sm font-medium">
+              <span className="w-2 h-2 rounded-full bg-emerald-500 inline-block" />
               Subscription Active
             </span>
           )}
@@ -619,6 +830,49 @@ export function SellerBillingWorkspace({
         </div>
       </div>
 
+      {routeEnabled && section === 'PAYOUTS' && token && (
+        <SellerPayoutsPanel
+          apiUrl={apiUrl}
+          token={token}
+          activeStore={activeStore}
+          onAuthExpired={onAuthExpired}
+        />
+      )}
+
+      {(!routeEnabled || section === 'SUBSCRIPTION') && (
+        <>
+          {!overview.subscriptionEnforcementEnabled && !hasActiveEntitlement && (
+            <div className="rounded-xl border border-emerald-500/30 bg-emerald-500/10 p-4 text-xs text-emerald-800 dark:text-emerald-200">
+              <strong>Free Default Store Access Active:</strong> Your store continues operating without mandatory subscription fees while paid plan enforcement is disabled.
+            </div>
+          )}
+
+          {paymentResult && (
+            <div
+              data-testid="seller-subscription-result-banner"
+              role={paymentResult.type === 'error' ? 'alert' : 'status'}
+              className={`rounded-xl border p-4 text-xs ${
+                paymentResult.type === 'error'
+                  ? 'border-red-500/30 bg-red-500/10 text-red-700 dark:text-red-300'
+                  : paymentResult.type === 'success'
+                    ? 'border-emerald-500/30 bg-emerald-500/10 text-emerald-800 dark:text-emerald-200'
+                    : 'border-blue-500/30 bg-blue-500/10 text-blue-800 dark:text-blue-200'
+              }`}
+            >
+              <p className="font-semibold text-sm">{paymentResult.title}</p>
+              <p className="mt-1">{paymentResult.detail}</p>
+              {paymentResult.paymentId && (
+                <p className="mt-1 font-mono text-[11px]">Payment ID: {paymentResult.paymentId}</p>
+              )}
+            </div>
+          )}
+
+          {createError && (
+            <div className="rounded-xl border border-error/20 bg-error/10 p-4 text-xs text-error">
+              {createError}
+            </div>
+          )}
+
       {/* Current subscription */}
       {currentSubscription ? (
         <section>
@@ -626,6 +880,9 @@ export function SellerBillingWorkspace({
           <SubscriptionCard
             sub={currentSubscription}
             isCurrentActive={true}
+            canLaunchCheckout={Boolean(overview.razorpayKeyId)}
+            checkoutBusy={checkoutBusy}
+            onLaunchCheckout={(sub) => void launchSubscriptionCheckout(sub)}
             onCancel={(sub) => {
               setCancelTarget(sub);
               setCancelError(null);
@@ -634,22 +891,66 @@ export function SellerBillingWorkspace({
           />
         </section>
       ) : (
-        <section>
-          <div className="rounded-xl border border-dashed border-outline/40 p-8 text-center">
-            <p className="font-body-md text-on-surface-variant mb-4">
-              {activePlans.length === 0
-                ? 'No subscription plans are currently available. Contact the platform administrator.'
-                : 'Your store does not have an active subscription.'}
-            </p>
+        <section className="space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="font-title-md text-on-surface font-semibold">Available StreetVerse Plans</h2>
             {canStartNew && (
               <button
+                type="button"
                 onClick={() => { setView('choose_plan'); setCreateError(null); }}
-                className="px-6 py-3 rounded-xl bg-primary text-on-primary font-label-lg font-semibold hover:bg-primary/90 transition-colors"
+                className="text-xs font-semibold text-primary hover:underline"
               >
-                Start a Subscription
+                Compare &amp; Select Plan →
               </button>
             )}
           </div>
+
+          {activePlans.length === 0 ? (
+            <div className="rounded-xl border border-dashed border-outline/40 p-8 text-center">
+              <p className="font-body-md text-on-surface-variant">
+                No subscription plans are currently available. Ask an administrator to verify and activate a
+                Razorpay Test Mode plan in Admin → Subscription Plans.
+              </p>
+            </div>
+          ) : (
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              {activePlans.map((plan) => (
+                <div
+                  key={plan.id}
+                  data-testid={`seller-plan-card-${plan.planCode}`}
+                  className="rounded-xl border border-surface-container bg-surface-container-low p-5 flex flex-col justify-between gap-4"
+                >
+                  <div>
+                    <div className="flex items-start justify-between gap-3">
+                      <p className="font-title-sm text-on-surface font-semibold">{plan.displayName}</p>
+                      <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-primary/10 text-primary">
+                        {formatBillingPeriodLabel(plan.billingPeriod, plan.intervalCount)}
+                      </span>
+                    </div>
+                    <p className="font-title-lg text-on-surface font-bold mt-2">
+                      {formatInrFromMinor(plan.priceMinor)}{' '}
+                      <span className="font-body-sm font-normal text-on-surface-variant">
+                        / {formatBillingPeriodLabel(plan.billingPeriod, plan.intervalCount).toLowerCase()}
+                      </span>
+                    </p>
+                    {plan.description && (
+                      <p className="font-body-sm text-on-surface-variant mt-2">{plan.description}</p>
+                    )}
+                  </div>
+
+                  <button
+                    type="button"
+                    data-testid={`seller-subscribe-${plan.planCode}`}
+                    disabled={creating || Boolean(checkoutBusy)}
+                    onClick={() => void handleCreateSubscription(plan)}
+                    className="w-full py-2.5 px-4 rounded-xl bg-primary text-on-primary text-xs font-semibold hover:bg-primary/90 disabled:opacity-60 transition-colors"
+                  >
+                    {creating ? 'Preparing Checkout…' : 'Subscribe'}
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
         </section>
       )}
 
@@ -689,11 +990,13 @@ export function SellerBillingWorkspace({
 
       {/* Provider env note */}
       {overview.providerEnv === 'test' && (
-        <div className="rounded-xl border border-blue-200 bg-blue-50 p-4">
-          <p className="font-body-sm text-blue-700">
+        <div className="rounded-xl border border-blue-500/30 bg-blue-500/10 p-4">
+          <p className="font-body-sm text-blue-700 dark:text-blue-300">
             <strong>Test Mode:</strong> This store is operating under Razorpay test credentials. No real charges will occur.
           </p>
         </div>
+      )}
+        </>
       )}
     </div>
   );

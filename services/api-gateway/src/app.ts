@@ -12,10 +12,12 @@ import { createUserRouter } from './routes/user';
 import { createSearchRouter, AiSearchFetcher } from './routes/search';
 import { ConversationBroadcaster, createConversationsRouter } from './routes/conversations';
 import { createOnboardingRouter } from './routes/onboarding';
+import { createStorefrontRouter } from './routes/storefront';
 import { createComplianceRouter } from './routes/compliance';
 import { createStoreNotificationsRouter } from './routes/notifications';
 import { createAdminRouter } from './routes/admin';
 import { createAdminDeliveryRouter } from './routes/adminDeliveries';
+import { createAdminFulfilmentRouter } from './routes/adminFulfilment';
 import { createCatalogueRouter } from './routes/catalogue';
 import { createInventoryRouter } from './routes/inventory';
 import { createSellerOrderRouter } from './routes/sellerOrders';
@@ -23,11 +25,20 @@ import { createBuyerOrderRouter } from './routes/buyerOrders';
 import { createSellerBillingRouter } from './routes/sellerBilling';
 import { createRazorpayWebhookRouter } from './routes/subscriptionsWebhook';
 import { createRazorpayPaymentWebhookRouter } from './routes/paymentsWebhook';
+import { createRazorpayRouteWebhookRouter } from './routes/routeWebhook';
 import { createRazorpayClient, RazorpayClient } from './services/razorpayClient';
 import {
   createOrderPaymentWebhookWorker,
   OrderPaymentWebhookWorker
 } from './services/orderPayments';
+import {
+  createOrderPaymentExpiryWorker,
+  OrderPaymentExpiryWorker
+} from './services/paymentExpiryWorker';
+import {
+  createRouteWebhookWorker,
+  RouteWebhookWorker
+} from './services/marketplaceSettlement';
 import {
   createSubscriptionWebhookWorker,
   SubscriptionWebhookWorker
@@ -71,6 +82,10 @@ export interface GatewayAppDeps {
   subscriptionWorker?: SubscriptionWebhookWorker;
   startOrderPaymentWorker?: boolean;
   orderPaymentWorker?: OrderPaymentWebhookWorker;
+  startRouteWorker?: boolean;
+  routeWorker?: RouteWebhookWorker;
+  startOrderPaymentExpiryWorker?: boolean;
+  orderPaymentExpiryWorker?: OrderPaymentExpiryWorker;
 }
 
 export interface GatewayShutdownOptions {
@@ -127,6 +142,7 @@ export function createGatewayApp(config: GatewayConfig, deps: GatewayAppDeps = {
   // validates the original untouched HTTP request payload bytes.
   app.use('/api/v1/webhooks/razorpay/subscriptions', createRazorpayWebhookRouter(merchantPool, config));
   app.use('/api/v1/webhooks/razorpay/payments', createRazorpayPaymentWebhookRouter(merchantPool, config));
+  app.use('/api/v1/webhooks/razorpay/route', createRazorpayRouteWebhookRouter(merchantPool, config));
 
   app.use(express.json());
 
@@ -156,6 +172,12 @@ export function createGatewayApp(config: GatewayConfig, deps: GatewayAppDeps = {
     createOnboardingRouter(merchantPool, config, kycStorage)
   );
 
+  // Mount Phase 2.12: Owner-Only Storefront Availability Activation/Pause Routes
+  app.use(
+    '/api/v1/seller/stores/:storeId/storefront',
+    createStorefrontRouter(merchantPool, config)
+  );
+
   const notificationWorkerEnabled =
     deps.startNotificationWorker ?? Boolean(config.notificationWorkerEnabled);
   const notificationWorker: NotificationOutboxWorker =
@@ -182,6 +204,10 @@ export function createGatewayApp(config: GatewayConfig, deps: GatewayAppDeps = {
     '/api/v1/seller/stores/:storeId/notifications',
     createStoreNotificationsRouter(merchantPool, config)
   );
+
+  // Mount Phase 2.11: Admin Fulfilment Approval, Demo Delivery Pricing & Unpaid/Expired Ops.
+  // Registered before the general admin router so its scoped routes are matched first.
+  app.use('/api/v1/admin/fulfilment', createAdminFulfilmentRouter(merchantPool, config, razorpayClient));
 
   // Mount Phase 2.4C: Admin Delivery Operations (simulated only).
   // Registered before the general admin router so its scoped routes are matched first.
@@ -220,7 +246,31 @@ export function createGatewayApp(config: GatewayConfig, deps: GatewayAppDeps = {
       enabled: orderPaymentWorkerEnabled,
       pollIntervalMs: config.orderPaymentWorkerPollMs,
       batchSize: config.orderPaymentWorkerBatchSize,
-      leaseDurationMs: config.orderPaymentWorkerLeaseMs
+      leaseDurationMs: config.orderPaymentWorkerLeaseMs,
+      commissionConfig: config
+    });
+
+  const routeWorkerEnabled =
+    deps.startRouteWorker ?? Boolean(config.routeWorkerEnabled);
+  const routeWorker: RouteWebhookWorker =
+    deps.routeWorker ||
+    createRouteWebhookWorker(merchantPool, {
+      enabled: routeWorkerEnabled,
+      pollIntervalMs: config.routeWorkerPollMs,
+      batchSize: config.routeWorkerBatchSize,
+      leaseDurationMs: config.routeWorkerLeaseMs
+    });
+
+  const orderPaymentExpiryWorkerEnabled =
+    deps.startOrderPaymentExpiryWorker ?? Boolean(config.orderPaymentExpiryWorkerEnabled);
+  const orderPaymentExpiryWorker: OrderPaymentExpiryWorker =
+    deps.orderPaymentExpiryWorker ||
+    createOrderPaymentExpiryWorker(merchantPool, {
+      enabled: orderPaymentExpiryWorkerEnabled,
+      pollIntervalMs: config.orderPaymentExpiryWorkerPollMs,
+      batchSize: config.orderPaymentExpiryWorkerBatchSize,
+      leaseDurationMs: config.orderPaymentExpiryWorkerLeaseMs,
+      expiryConfig: config
     });
 
   app.use(
@@ -413,6 +463,8 @@ export function createGatewayApp(config: GatewayConfig, deps: GatewayAppDeps = {
     notificationWorker.start();
     subscriptionWorker.start();
     orderPaymentWorker.start();
+    routeWorker.start();
+    orderPaymentExpiryWorker.start();
   });
 
   let shutdownPromise: Promise<GatewayShutdownResult> | null = null;
@@ -476,7 +528,11 @@ export function createGatewayApp(config: GatewayConfig, deps: GatewayAppDeps = {
       const paymentStopRes = await orderPaymentWorker
         .stop(Math.min(timeoutMs, 4000))
         .catch(() => ({ timedOut: true }));
-      if (workerStopRes.timedOut || subStopRes.timedOut || paymentStopRes.timedOut) {
+      const expiryStopRes = await orderPaymentExpiryWorker
+        .stop(Math.min(timeoutMs, 4000))
+        .catch(() => ({ timedOut: true }));
+      await routeWorker.stop().catch(() => {});
+      if (workerStopRes.timedOut || subStopRes.timedOut || paymentStopRes.timedOut || expiryStopRes.timedOut) {
         timedOut = true;
       }
 
@@ -531,6 +587,8 @@ export function createGatewayApp(config: GatewayConfig, deps: GatewayAppDeps = {
     notificationWorker,
     subscriptionWorker,
     orderPaymentWorker,
+    orderPaymentExpiryWorker,
+    routeWorker,
     ensurePubSubReady: chatHub.ensurePubSubReady,
     shutdown
   };

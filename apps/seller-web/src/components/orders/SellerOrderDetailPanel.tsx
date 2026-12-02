@@ -2,7 +2,9 @@ import React from 'react';
 import {
   extractFulfilmentBuyerSummary,
   formatInrFromMinor,
+  formatSellerFulfilmentOptionLabel,
   formatShortOrderId,
+  getSellerFulfilmentStageMeta,
   getSellerOrderStatusMeta,
   getSellerPaymentStatusMeta,
   SellerDelivery,
@@ -22,8 +24,12 @@ export interface SellerOrderDetailPanelProps {
   deliveryLoading?: boolean;
   deliveryError?: string | null;
   deliverySimulationEnabled?: boolean;
+  packingSubmitting?: boolean;
   readySubmitting?: boolean;
+  collectionSubmitting?: boolean;
+  onStartPacking?: () => void;
   onMarkReadyForPickup?: () => void;
+  onConfirmCollection?: () => void;
   onRefreshDelivery?: () => void;
 }
 
@@ -39,14 +45,24 @@ export const SellerOrderDetailPanel: React.FC<SellerOrderDetailPanelProps> = ({
   deliveryLoading = false,
   deliveryError = null,
   deliverySimulationEnabled = true,
+  packingSubmitting = false,
   readySubmitting = false,
+  collectionSubmitting = false,
+  onStartPacking,
   onMarkReadyForPickup,
+  onConfirmCollection,
   onRefreshDelivery
 }) => {
   const statusMeta = getSellerOrderStatusMeta(order.status);
-  const paymentMeta = getSellerPaymentStatusMeta(order.paymentMethod, order.paymentStatus);
+  const stageMeta = getSellerFulfilmentStageMeta(order);
+  const paymentMeta = getSellerPaymentStatusMeta(
+    order.paymentMethod,
+    order.paymentStatus,
+    order.isDemoPaymentApproved
+  );
   const buyerInfo = extractFulfilmentBuyerSummary(order);
   const isActionable = order.status === 'PENDING';
+  const fulfilmentLabel = formatSellerFulfilmentOptionLabel(order.fulfilmentOption);
 
   const rsvSummary = order.reservationSummary;
   const reservationHeadline =
@@ -74,10 +90,13 @@ export const SellerOrderDetailPanel: React.FC<SellerOrderDetailPanelProps> = ({
                 <span>Back</span>
               </button>
             )}
-            <span className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold ${statusMeta.badgeClass}`}>
-              <span className={`w-1.5 h-1.5 rounded-full ${statusMeta.dotClass}`} />
-              <span>{statusMeta.label}</span>
+            <span className={`inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full text-[11px] font-bold ${stageMeta.badgeClass}`}>
+              <span className={`w-1.5 h-1.5 rounded-full ${stageMeta.dotClass}`} />
+              <span>{stageMeta.label}</span>
               <span className="font-mono opacity-80">({statusMeta.specCode})</span>
+            </span>
+            <span className="inline-flex items-center px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-primary/10 text-primary border border-primary/25">
+              {fulfilmentLabel}
             </span>
           </div>
 
@@ -131,16 +150,39 @@ export const SellerOrderDetailPanel: React.FC<SellerOrderDetailPanelProps> = ({
 
       {/* Status Timeline / Reason */}
       <div className="rounded-xl bg-surface-container-low border border-surface-container px-space-md py-space-sm text-xs flex flex-col gap-1.5">
-        <p className="font-semibold text-on-surface">{statusMeta.description}</p>
+        <p className="font-semibold text-on-surface">{stageMeta.description}</p>
         <div className="flex flex-wrap gap-x-4 gap-y-1 text-[11px] text-outline">
           <span>Created: {new Date(order.placedAt).toLocaleString()}</span>
           {order.acceptedAt && <span>Accepted: {new Date(order.acceptedAt).toLocaleString()}</span>}
+          {order.paymentDueAt &&
+            order.paymentStatus === 'PENDING' &&
+            order.status === 'ACCEPTED' &&
+            !order.isDemoPaymentApproved && (
+              <span className="text-amber-700 dark:text-amber-300 font-semibold">
+                Payment Due: {new Date(order.paymentDueAt).toLocaleString()}
+              </span>
+            )}
+          {order.fulfilmentApprovedAt && (
+            <span>Admin Approved: {new Date(order.fulfilmentApprovedAt).toLocaleString()}</span>
+          )}
+          {order.packingStartedAt && (
+            <span>Packing Started: {new Date(order.packingStartedAt).toLocaleString()}</span>
+          )}
+          {order.readyForCollectionAt && (
+            <span>Pickup Ready: {new Date(order.readyForCollectionAt).toLocaleString()}</span>
+          )}
+          {order.collectedAt && (
+            <span>Collected: {new Date(order.collectedAt).toLocaleString()}</span>
+          )}
+          {order.paymentExpiredAt && (
+            <span>Expired: {new Date(order.paymentExpiredAt).toLocaleString()}</span>
+          )}
           {order.rejectedAt && <span>Rejected: {new Date(order.rejectedAt).toLocaleString()}</span>}
           {order.cancelledAt && <span>Cancelled: {new Date(order.cancelledAt).toLocaleString()}</span>}
         </div>
-        {order.rejectionReason && (
+        {(order.fulfilmentRejectionReason || order.rejectionReason) && (
           <p className="mt-1 rounded-lg bg-error/10 border border-error/25 px-2.5 py-1.5 text-error font-semibold break-words">
-            Rejection Reason: {order.rejectionReason}
+            Rejection Reason: {order.fulfilmentRejectionReason || order.rejectionReason}
           </p>
         )}
       </div>
@@ -148,12 +190,24 @@ export const SellerOrderDetailPanel: React.FC<SellerOrderDetailPanelProps> = ({
       {(order.status === 'ACCEPTED' || delivery) && onMarkReadyForPickup && onRefreshDelivery && (
         <SellerDeliverySection
           orderStatus={order.status}
+          paymentStatus={order.paymentStatus}
+          isDemoPaymentApproved={order.isDemoPaymentApproved}
+          fulfilmentOption={order.fulfilmentOption}
+          fulfilmentApprovalStatus={order.fulfilmentApprovalStatus}
+          fulfilmentStage={order.fulfilmentStage}
+          packingStartedAt={order.packingStartedAt}
+          readyForCollectionAt={order.readyForCollectionAt}
+          collectedAt={order.collectedAt}
           delivery={delivery}
           loading={deliveryLoading}
           error={deliveryError}
           simulationEnabled={deliverySimulationEnabled}
+          packingSubmitting={packingSubmitting}
           readySubmitting={readySubmitting}
+          collectionSubmitting={collectionSubmitting}
+          onStartPacking={onStartPacking}
           onMarkReadyForPickup={onMarkReadyForPickup}
+          onConfirmCollection={onConfirmCollection}
           onRefresh={onRefreshDelivery}
         />
       )}
@@ -198,10 +252,25 @@ export const SellerOrderDetailPanel: React.FC<SellerOrderDetailPanelProps> = ({
           </div>
           <div className="flex items-center justify-between gap-2">
             <span className="text-on-surface-variant">Payment Status</span>
-            <span className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${paymentMeta.toneClass}`}>
+            <span
+              data-testid="seller-payment-status-badge"
+              className={`px-2 py-0.5 rounded-full text-[11px] font-bold ${paymentMeta.toneClass}`}
+            >
               {paymentMeta.statusLabel}
             </span>
           </div>
+          {order.isDemoPaymentApproved && order.demoPaymentApproval && (
+            <div
+              data-testid="seller-demo-payment-banner"
+              className="rounded-lg bg-indigo-500/10 border border-indigo-500/30 p-2 text-[11px] text-indigo-800 dark:text-indigo-200"
+            >
+              <strong>DEMO APPROVED (No Real Transaction)</strong> — Actual Payment Status:{' '}
+              <strong>{order.paymentStatus}</strong>. Note: &ldquo;{order.demoPaymentApproval.reason}&rdquo;.{' '}
+              {order.fulfilmentApprovalStatus === 'APPROVED'
+                ? 'Fulfilment approved by Admin.'
+                : 'Packing unlocks once Admin approves fulfilment.'}
+            </div>
+          )}
           <p className="text-[11px] text-outline leading-relaxed">{paymentMeta.helper}</p>
 
           <div className="mt-1 pt-2 border-t border-surface-container">

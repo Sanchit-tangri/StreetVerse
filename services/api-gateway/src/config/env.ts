@@ -41,6 +41,11 @@ export interface GatewayConfig {
   razorpayKeySecret?: string;
   razorpaySubscriptionWebhookSecret?: string;
   razorpayPaymentWebhookSecret?: string;
+  razorpayRouteWebhookSecret?: string;
+  razorpayRouteEnabled?: boolean;
+  razorpayRouteLinkedAccountApiEnabled?: boolean;
+  platformCommissionEnabled?: boolean;
+  platformCommissionBps?: number;
   razorpayRecurringMaxYears?: number;
   subscriptionEnforcementEnabled?: boolean;
   subscriptionWorkerEnabled?: boolean;
@@ -48,6 +53,10 @@ export interface GatewayConfig {
   orderPaymentWorkerPollMs?: number;
   orderPaymentWorkerBatchSize?: number;
   orderPaymentWorkerLeaseMs?: number;
+  routeWorkerEnabled?: boolean;
+  routeWorkerPollMs?: number;
+  routeWorkerBatchSize?: number;
+  routeWorkerLeaseMs?: number;
   subscriptionWorkerPollMs?: number;
   subscriptionWorkerBatchSize?: number;
   subscriptionWorkerLeaseMs?: number;
@@ -56,6 +65,18 @@ export interface GatewayConfig {
    * This flag never contacts an external courier provider.
    */
   deliverySimulationEnabled?: boolean;
+  demoManualPaymentApprovalEnabled?: boolean;
+  /**
+   * Phase 2.11 payment expiry, reminder, and soft unpaid policy configuration.
+   */
+  orderPaymentExpiryMinutes?: number;
+  orderPaymentReminderMinutes?: number;
+  orderPaymentExpiryWorkerEnabled?: boolean;
+  orderPaymentExpiryWorkerPollMs?: number;
+  orderPaymentExpiryWorkerBatchSize?: number;
+  orderPaymentExpiryWorkerLeaseMs?: number;
+  unpaidOrderSoftRestrictionEnabled?: boolean;
+  unpaidOrderSoftRestrictionThreshold?: number;
 }
 
 export interface LoadEnvOptions {
@@ -307,6 +328,34 @@ export function parseGatewayConfig(env: NodeJS.ProcessEnv): GatewayConfig {
   const razorpayKeySecret = (env.RAZORPAY_KEY_SECRET ?? '').trim();
   const razorpaySubscriptionWebhookSecret = (env.RAZORPAY_SUBSCRIPTION_WEBHOOK_SECRET ?? '').trim();
   const razorpayPaymentWebhookSecret = (env.RAZORPAY_PAYMENT_WEBHOOK_SECRET ?? '').trim();
+  const razorpayRouteWebhookSecret = (env.RAZORPAY_ROUTE_WEBHOOK_SECRET ?? '').trim();
+
+  const rawRouteEnabled = (env.RAZORPAY_ROUTE_ENABLED ?? '').trim().toLowerCase();
+  const razorpayRouteEnabled = rawRouteEnabled === 'true' || rawRouteEnabled === '1';
+
+  const rawRouteLinkedAcctApi = (env.RAZORPAY_ROUTE_LINKED_ACCOUNT_API_ENABLED ?? '').trim().toLowerCase();
+  const razorpayRouteLinkedAccountApiEnabled =
+    rawRouteLinkedAcctApi === 'true' || rawRouteLinkedAcctApi === '1';
+
+  const rawCommissionEnabled = (env.PLATFORM_COMMISSION_ENABLED ?? '').trim().toLowerCase();
+  const platformCommissionEnabled = rawCommissionEnabled === 'true' || rawCommissionEnabled === '1';
+
+  const rawCommissionBpsStr = (env.PLATFORM_COMMISSION_BPS ?? '').trim();
+  let platformCommissionBps = 0;
+  if (rawCommissionBpsStr !== '') {
+    const parsedBps = Number(rawCommissionBpsStr);
+    if (!Number.isInteger(parsedBps) || parsedBps < 0 || parsedBps > 10000) {
+      throw new Error(
+        `Configuration error: Invalid PLATFORM_COMMISSION_BPS "${rawCommissionBpsStr}". Must be an integer between 0 and 10000.`
+      );
+    }
+    if (!platformCommissionEnabled && parsedBps > 0) {
+      throw new Error(
+        'Configuration error: Non-zero PLATFORM_COMMISSION_BPS is forbidden when PLATFORM_COMMISSION_ENABLED is false.'
+      );
+    }
+    platformCommissionBps = parsedBps;
+  }
 
   if (razorpayKeyId) {
     if (razorpayMode === 'test' && razorpayKeyId.startsWith('rzp_live_')) {
@@ -344,6 +393,43 @@ export function parseGatewayConfig(env: NodeJS.ProcessEnv): GatewayConfig {
     ? rawOrderPayWorker !== 'false' && rawOrderPayWorker !== '0'
     : nodeEnv !== 'test';
 
+  const rawRouteWorker = (env.ROUTE_WORKER_ENABLED ?? '').trim().toLowerCase();
+  const routeWorkerEnabled = rawRouteWorker
+    ? rawRouteWorker !== 'false' && rawRouteWorker !== '0'
+    : nodeEnv !== 'test' && razorpayRouteEnabled;
+
+  const rawExpiryWorker = (env.ORDER_PAYMENT_EXPIRY_WORKER_ENABLED ?? '').trim().toLowerCase();
+  const orderPaymentExpiryWorkerEnabled = rawExpiryWorker
+    ? rawExpiryWorker !== 'false' && rawExpiryWorker !== '0'
+    : nodeEnv !== 'test';
+
+  const orderPaymentExpiryMinutes = parsePositiveIntOrDefault(
+    env.ORDER_PAYMENT_EXPIRY_MINUTES,
+    15,
+    'ORDER_PAYMENT_EXPIRY_MINUTES'
+  );
+  const orderPaymentReminderMinutes = parsePositiveIntOrDefault(
+    env.ORDER_PAYMENT_REMINDER_MINUTES,
+    5,
+    'ORDER_PAYMENT_REMINDER_MINUTES'
+  );
+  const rawUnpaidRestriction = (env.UNPAID_ORDER_SOFT_RESTRICTION_ENABLED ?? '').trim().toLowerCase();
+  const unpaidOrderSoftRestrictionEnabled =
+    rawUnpaidRestriction === 'true' || rawUnpaidRestriction === '1';
+  const rawDemoManualPayment = (env.DEMO_MANUAL_PAYMENT_APPROVAL_ENABLED ?? '').trim().toLowerCase();
+  const demoManualPaymentApprovalEnabled =
+    rawDemoManualPayment === 'true' || rawDemoManualPayment === '1';
+  if (nodeEnv === 'production' && demoManualPaymentApprovalEnabled) {
+    throw new Error(
+      'Configuration error: DEMO_MANUAL_PAYMENT_APPROVAL_ENABLED must never be enabled when NODE_ENV=production.'
+    );
+  }
+  const unpaidOrderSoftRestrictionThreshold = parsePositiveIntOrDefault(
+    env.UNPAID_ORDER_SOFT_RESTRICTION_THRESHOLD,
+    3,
+    'UNPAID_ORDER_SOFT_RESTRICTION_THRESHOLD'
+  );
+
   return {
     nodeEnv,
     port,
@@ -372,6 +458,11 @@ export function parseGatewayConfig(env: NodeJS.ProcessEnv): GatewayConfig {
     razorpayKeySecret: razorpayKeySecret || undefined,
     razorpaySubscriptionWebhookSecret: razorpaySubscriptionWebhookSecret || undefined,
     razorpayPaymentWebhookSecret: razorpayPaymentWebhookSecret || undefined,
+    razorpayRouteWebhookSecret: razorpayRouteWebhookSecret || undefined,
+    razorpayRouteEnabled,
+    razorpayRouteLinkedAccountApiEnabled,
+    platformCommissionEnabled,
+    platformCommissionBps,
     razorpayRecurringMaxYears,
     subscriptionEnforcementEnabled,
     subscriptionWorkerEnabled,
@@ -382,7 +473,32 @@ export function parseGatewayConfig(env: NodeJS.ProcessEnv): GatewayConfig {
     orderPaymentWorkerPollMs: parsePositiveIntOrDefault(env.ORDER_PAYMENT_WORKER_POLL_MS, 5000, 'ORDER_PAYMENT_WORKER_POLL_MS'),
     orderPaymentWorkerBatchSize: parsePositiveIntOrDefault(env.ORDER_PAYMENT_WORKER_BATCH_SIZE, 20, 'ORDER_PAYMENT_WORKER_BATCH_SIZE'),
     orderPaymentWorkerLeaseMs: parsePositiveIntOrDefault(env.ORDER_PAYMENT_WORKER_LEASE_MS, 30000, 'ORDER_PAYMENT_WORKER_LEASE_MS'),
-    deliverySimulationEnabled
+    routeWorkerEnabled,
+    routeWorkerPollMs: parsePositiveIntOrDefault(env.ROUTE_WORKER_POLL_MS, 5000, 'ROUTE_WORKER_POLL_MS'),
+    routeWorkerBatchSize: parsePositiveIntOrDefault(env.ROUTE_WORKER_BATCH_SIZE, 20, 'ROUTE_WORKER_BATCH_SIZE'),
+    routeWorkerLeaseMs: parsePositiveIntOrDefault(env.ROUTE_WORKER_LEASE_MS, 30000, 'ROUTE_WORKER_LEASE_MS'),
+    deliverySimulationEnabled,
+    demoManualPaymentApprovalEnabled,
+    orderPaymentExpiryMinutes,
+    orderPaymentReminderMinutes,
+    orderPaymentExpiryWorkerEnabled,
+    orderPaymentExpiryWorkerPollMs: parsePositiveIntOrDefault(
+      env.ORDER_PAYMENT_EXPIRY_WORKER_POLL_MS,
+      5000,
+      'ORDER_PAYMENT_EXPIRY_WORKER_POLL_MS'
+    ),
+    orderPaymentExpiryWorkerBatchSize: parsePositiveIntOrDefault(
+      env.ORDER_PAYMENT_EXPIRY_WORKER_BATCH_SIZE,
+      20,
+      'ORDER_PAYMENT_EXPIRY_WORKER_BATCH_SIZE'
+    ),
+    orderPaymentExpiryWorkerLeaseMs: parsePositiveIntOrDefault(
+      env.ORDER_PAYMENT_EXPIRY_WORKER_LEASE_MS,
+      30000,
+      'ORDER_PAYMENT_EXPIRY_WORKER_LEASE_MS'
+    ),
+    unpaidOrderSoftRestrictionEnabled,
+    unpaidOrderSoftRestrictionThreshold
   };
 }
 

@@ -47,6 +47,16 @@ import {
   verifyAndActivateAdminPlan
 } from '../services/subscriptions';
 import {
+  executeOrderSettlementTransfer,
+  getAdminFinanceOverview,
+  initiateOrderRefund,
+  linkSellerRouteAccountByAdmin,
+  reconcileSettlementTransfer,
+  SettlementDomainError,
+  syncSellerRouteAccountStatus,
+  syncTransferSettlementStatus
+} from '../services/marketplaceSettlement';
+import {
   InfrastructureUnavailableError,
   isRedisUnavailableError,
   sanitizeErrorForLog
@@ -693,6 +703,175 @@ export function createAdminRouter(
         return res.status(err.status).json({ error: err.message, code: err.code });
       }
       console.error(`[AdminArchivePlan Error]: ${sanitizeErrorForLog(err)}`);
+      return res.status(500).json({ error: 'Internal server error.', code: 'INTERNAL_ERROR' });
+    }
+  });
+
+  // =========================================================================
+  // Workstream C: Marketplace Finance, Route Settlements, Refunds & Reconciliation
+  // =========================================================================
+
+  // GET /api/v1/admin/finance/overview
+  router.get('/finance/overview', async (req: AuthenticatedRequest, res: Response) => {
+    const verified = requireAdminPermission(req, res, 'KYC_QUEUE_READ');
+    if (!verified) return;
+    try {
+      const data = await getAdminFinanceOverview(merchantPool, config, {
+        status: typeof req.query.status === 'string' ? req.query.status : undefined,
+        limit: req.query.limit !== undefined ? Number(req.query.limit) : undefined
+      });
+      return res.json({ success: true, ...data });
+    } catch (err) {
+      if (err instanceof SettlementDomainError) {
+        return res.status(err.status).json({ error: err.message, code: err.code });
+      }
+      console.error(`[AdminFinanceOverview Error]: ${sanitizeErrorForLog(err)}`);
+      return res.status(500).json({ error: 'Internal server error.', code: 'INTERNAL_ERROR' });
+    }
+  });
+
+  // POST /api/v1/admin/finance/stores/:storeId/payout-account/link
+  router.post('/finance/stores/:storeId/payout-account/link', async (req: AuthenticatedRequest, res: Response) => {
+    const verified = requireAdminPermission(req, res, 'SUBSCRIPTION_PLAN_MANAGE');
+    if (!verified) return;
+    try {
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const payoutAccount = await linkSellerRouteAccountByAdmin(merchantPool, config, billingClient, {
+        storeId: String(req.params?.storeId ?? '').trim(),
+        adminId: verified.actor.actorId,
+        razorpayAccountId: typeof body.razorpayAccountId === 'string' ? body.razorpayAccountId : '',
+        razorpayProductId: typeof body.razorpayProductId === 'string' ? body.razorpayProductId : undefined,
+        dashboardConfirmedActivated: body.dashboardConfirmedActivated === true,
+        bankAccountLast4Hint: typeof body.bankAccountLast4Hint === 'string' ? body.bankAccountLast4Hint : undefined,
+        bankIfscPrefixHint: typeof body.bankIfscPrefixHint === 'string' ? body.bankIfscPrefixHint : undefined,
+        beneficiaryName: typeof body.beneficiaryName === 'string' ? body.beneficiaryName : undefined
+      });
+      return res.status(200).json({ success: true, payoutAccount });
+    } catch (err) {
+      if (err instanceof SettlementDomainError) {
+        return res.status(err.status).json({ error: err.message, code: err.code });
+      }
+      console.error(`[AdminLinkPayout Error]: ${sanitizeErrorForLog(err)}`);
+      return res.status(500).json({ error: 'Internal server error.', code: 'INTERNAL_ERROR' });
+    }
+  });
+
+  // POST /api/v1/admin/finance/stores/:storeId/payout-account/sync
+  router.post('/finance/stores/:storeId/payout-account/sync', async (req: AuthenticatedRequest, res: Response) => {
+    const verified = requireAdminPermission(req, res, 'SUBSCRIPTION_PLAN_MANAGE');
+    if (!verified) return;
+    try {
+      const payoutAccount = await syncSellerRouteAccountStatus(merchantPool, config, billingClient, {
+        storeId: String(req.params?.storeId ?? '').trim()
+      });
+      return res.json({ success: true, payoutAccount });
+    } catch (err) {
+      if (err instanceof SettlementDomainError) {
+        return res.status(err.status).json({ error: err.message, code: err.code });
+      }
+      console.error(`[AdminSyncPayout Error]: ${sanitizeErrorForLog(err)}`);
+      return res.status(500).json({ error: 'Internal server error.', code: 'INTERNAL_ERROR' });
+    }
+  });
+
+  // POST /api/v1/admin/finance/obligations/:obligationId/transfer
+  router.post('/finance/obligations/:obligationId/transfer', async (req: AuthenticatedRequest, res: Response) => {
+    const verified = requireAdminPermission(req, res, 'SUBSCRIPTION_PLAN_MANAGE');
+    if (!verified) return;
+    try {
+      const body = (req.body ?? {}) as { idempotencyKey?: unknown };
+      const headerIdem = req.headers['idempotency-key'];
+      const idempotencyKey =
+        typeof body.idempotencyKey === 'string' && body.idempotencyKey.trim()
+          ? body.idempotencyKey.trim()
+          : typeof headerIdem === 'string' && headerIdem.trim()
+            ? headerIdem.trim()
+            : undefined;
+      const result = await executeOrderSettlementTransfer(merchantPool, config, billingClient, {
+        obligationId: String(req.params?.obligationId ?? '').trim(),
+        idempotencyKey,
+        actorType: 'ADMIN',
+        actorId: verified.actor.actorId
+      });
+      return res.status(result.idempotentReplay ? 200 : 201).json({ success: true, ...result });
+    } catch (err) {
+      if (err instanceof SettlementDomainError) {
+        return res.status(err.status).json({ error: err.message, code: err.code });
+      }
+      console.error(`[AdminSettlementTransfer Error]: ${sanitizeErrorForLog(err)}`);
+      return res.status(500).json({ error: 'Internal server error.', code: 'INTERNAL_ERROR' });
+    }
+  });
+
+  // POST /api/v1/admin/finance/obligations/:obligationId/reconcile
+  router.post('/finance/obligations/:obligationId/reconcile', async (req: AuthenticatedRequest, res: Response) => {
+    const verified = requireAdminPermission(req, res, 'SUBSCRIPTION_PLAN_MANAGE');
+    if (!verified) return;
+    try {
+      const result = await reconcileSettlementTransfer(merchantPool, config, billingClient, {
+        obligationId: String(req.params?.obligationId ?? '').trim()
+      });
+      return res.json({ success: true, ...result });
+    } catch (err) {
+      if (err instanceof SettlementDomainError) {
+        return res.status(err.status).json({ error: err.message, code: err.code });
+      }
+      console.error(`[AdminReconcileTransfer Error]: ${sanitizeErrorForLog(err)}`);
+      return res.status(500).json({ error: 'Internal server error.', code: 'INTERNAL_ERROR' });
+    }
+  });
+
+  // POST /api/v1/admin/finance/obligations/:obligationId/sync-transfer
+  router.post('/finance/obligations/:obligationId/sync-transfer', async (req: AuthenticatedRequest, res: Response) => {
+    const verified = requireAdminPermission(req, res, 'SUBSCRIPTION_PLAN_MANAGE');
+    if (!verified) return;
+    try {
+      const obligation = await syncTransferSettlementStatus(merchantPool, config, billingClient, {
+        obligationId: String(req.params?.obligationId ?? '').trim()
+      });
+      return res.json({ success: true, obligation });
+    } catch (err) {
+      if (err instanceof SettlementDomainError) {
+        return res.status(err.status).json({ error: err.message, code: err.code });
+      }
+      console.error(`[AdminSyncTransfer Error]: ${sanitizeErrorForLog(err)}`);
+      return res.status(500).json({ error: 'Internal server error.', code: 'INTERNAL_ERROR' });
+    }
+  });
+
+  // POST /api/v1/admin/finance/orders/:orderId/refund
+  router.post('/finance/orders/:orderId/refund', async (req: AuthenticatedRequest, res: Response) => {
+    const verified = requireAdminPermission(req, res, 'SUBSCRIPTION_PLAN_MANAGE');
+    if (!verified) return;
+    try {
+      const body = (req.body ?? {}) as {
+        amountMinor?: unknown;
+        reason?: unknown;
+        idempotencyKey?: unknown;
+        allowClawbackAdvance?: unknown;
+      };
+      const headerIdem = req.headers['idempotency-key'];
+      const idempotencyKey =
+        typeof body.idempotencyKey === 'string' && body.idempotencyKey.trim()
+          ? body.idempotencyKey.trim()
+          : typeof headerIdem === 'string' && headerIdem.trim()
+            ? headerIdem.trim()
+            : undefined;
+      const result = await initiateOrderRefund(merchantPool, config, billingClient, {
+        orderId: String(req.params?.orderId ?? '').trim(),
+        amountMinor: body.amountMinor !== undefined ? Number(body.amountMinor) : undefined,
+        reason: typeof body.reason === 'string' ? body.reason : '',
+        idempotencyKey,
+        actorType: 'ADMIN',
+        actorId: verified.actor.actorId,
+        allowClawbackAdvance: body.allowClawbackAdvance === true
+      });
+      return res.status(result.idempotentReplay ? 200 : 201).json({ success: true, ...result });
+    } catch (err) {
+      if (err instanceof SettlementDomainError) {
+        return res.status(err.status).json({ error: err.message, code: err.code });
+      }
+      console.error(`[AdminOrderRefund Error]: ${sanitizeErrorForLog(err)}`);
       return res.status(500).json({ error: 'Internal server error.', code: 'INTERNAL_ERROR' });
     }
   });

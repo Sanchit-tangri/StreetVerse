@@ -104,6 +104,8 @@ export interface StoreSubscriptionOverviewResponse {
   storeId: string;
   providerEnv: ProviderEnv;
   providerConfigured: boolean;
+  razorpayKeyId?: string | null;
+  razorpayRouteEnabled?: boolean;
   subscriptionEnforcementEnabled: boolean;
   hasActiveEntitlement: boolean;
   currentSubscription: SellerStoreSubscription | null;
@@ -116,6 +118,13 @@ export interface CreateSubscriptionResponse {
   success: true;
   subscription: SellerStoreSubscription;
   idempotentReplay?: boolean;
+}
+
+export interface VerifySubscriptionCheckoutResponse {
+  success: true;
+  subscription: SellerStoreSubscription;
+  alreadyActive: boolean;
+  checkoutVerified: true;
 }
 
 export interface CancelSubscriptionResponse {
@@ -286,6 +295,49 @@ export async function createStoreSubscriptionApi(params: {
 }
 
 /**
+ * Verify a completed Razorpay Subscription Checkout callback server-side.
+ * Never trusts client-side success without HMAC-SHA256 verification and provider fetch.
+ */
+export async function verifyStoreSubscriptionCheckoutApi(params: {
+  apiUrl?: string;
+  token: string | null | undefined;
+  activeStore: AuthorizedSellerStore | null | undefined;
+  subscriptionId: string;
+  razorpaySubscriptionId: string;
+  razorpayPaymentId: string;
+  razorpaySignature: string;
+  fetchImpl?: typeof fetch;
+}): Promise<SellerApiCallResult<VerifySubscriptionCheckoutResponse>> {
+  const denied = guardBillingOwner<VerifySubscriptionCheckoutResponse>(params.token, params.activeStore);
+  if (denied) return denied;
+
+  if (!params.subscriptionId || !params.razorpaySubscriptionId || !params.razorpayPaymentId || !params.razorpaySignature) {
+    return {
+      ok: false,
+      status: 400,
+      data: null,
+      error: 'Missing Razorpay subscription verification details.',
+      code: 'INVALID_INPUT',
+      authExpired: false,
+      forbidden: false
+    };
+  }
+
+  return requestSellerJson<VerifySubscriptionCheckoutResponse>({
+    apiUrl: params.apiUrl,
+    token: params.token!.trim(),
+    path: `/api/v1/seller/stores/${encodeURIComponent(params.activeStore!.id)}/billing/subscriptions/${encodeURIComponent(params.subscriptionId.trim())}/verify`,
+    method: 'POST',
+    body: {
+      razorpaySubscriptionId: params.razorpaySubscriptionId.trim(),
+      razorpayPaymentId: params.razorpayPaymentId.trim(),
+      razorpaySignature: params.razorpaySignature.trim()
+    },
+    fetchImpl: params.fetchImpl
+  });
+}
+
+/**
  * Cancel an existing store subscription.
  * cancelAtCycleEnd=true: cancels at end of current billing cycle (graceful).
  * cancelAtCycleEnd=false: cancels immediately.
@@ -348,6 +400,9 @@ export function getSellerBillingErrorMessage(
       return result.error || 'This billing request key was already used for a different plan.';
     case 'PROVIDER_NOT_CONFIGURED':
       return 'Subscription billing is not yet configured by the platform. Please contact support.';
+    case 'INVALID_CHECKOUT_SIGNATURE':
+    case 'SUBSCRIPTION_MISMATCH':
+      return result.error || 'Subscription payment signature could not be verified with Razorpay.';
     case 'BILLING_RATE_LIMITED':
       return result.error || 'Too many billing requests. Please wait a moment and try again.';
     case 'BILLING_OWNER_REQUIRED':
@@ -355,4 +410,212 @@ export function getSellerBillingErrorMessage(
     default:
       return result.error || fallback;
   }
+}
+
+// ===========================================================================
+// Workstream C: Seller Payout Account (Razorpay Route) & Settlement Ledger
+// ===========================================================================
+
+export type PayoutOnboardingMode = 'DASHBOARD_MANUAL' | 'ROUTE_V2_API';
+export type PayoutVerificationSource =
+  | 'NONE'
+  | 'RAZORPAY_API'
+  | 'RAZORPAY_WEBHOOK'
+  | 'ADMIN_DASHBOARD_CONFIRMATION';
+export type PayoutOnboardingStatus =
+  | 'NOT_STARTED'
+  | 'DRAFT'
+  | 'PENDING_DASHBOARD_CREATION'
+  | 'SUBMITTED'
+  | 'UNDER_REVIEW'
+  | 'NEEDS_CLARIFICATION'
+  | 'ACTIVATED'
+  | 'SUSPENDED'
+  | 'FAILED';
+
+export type PayoutActivationStatus =
+  | 'INACTIVE'
+  | 'PENDING_KYC'
+  | 'ACTIVATED'
+  | 'SUSPENDED'
+  | 'DISABLED';
+
+export interface SellerPayoutAccountRecord {
+  id: string;
+  merchantId: string;
+  provider: 'RAZORPAY';
+  providerEnv: ProviderEnv;
+  razorpayAccountId: string | null;
+  razorpayStakeholderId: string | null;
+  razorpayProductId: string | null;
+  referenceId: string;
+  legalBusinessName: string;
+  businessType: string;
+  contactName: string;
+  contactEmail: string;
+  contactPhone: string;
+  beneficiaryName: string | null;
+  bankIfscPrefix: string | null;
+  bankAccountLast4: string | null;
+  legalPanLast4?: string | null;
+  onboardingMode: PayoutOnboardingMode;
+  verificationSource: PayoutVerificationSource;
+  onboardingStatus: PayoutOnboardingStatus;
+  activationStatus: PayoutActivationStatus;
+  clarificationReason: string | null;
+  lastSyncedAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface SettlementObligationRecord {
+  id: string;
+  orderId: string;
+  merchantId: string;
+  razorpayPaymentId: string;
+  currency: 'INR';
+  grossAmountMinor: number;
+  commissionStatus: 'UNCONFIGURED' | 'DISABLED' | 'APPLIED';
+  commissionBps: number;
+  platformCommissionMinor: number;
+  sellerPayableMinor: number;
+  transferredAmountMinor: number;
+  refundedAmountMinor: number;
+  reversedAmountMinor: number;
+  providerTransferFeesMinor?: number;
+  providerTransferTaxMinor?: number;
+  recipientSettlementStatus: 'NOT_STARTED' | 'PENDING' | 'ON_HOLD' | 'SETTLED';
+  recipientSettlementId?: string | null;
+  settlementStatus: string;
+  holdReason: string | null;
+  lastError: string | null;
+  eligibleAt: string | null;
+  settledAt: string | null;
+  createdAt: string;
+}
+
+export interface SellerPayoutOverviewResponse {
+  success: true;
+  storeId: string;
+  providerEnv: ProviderEnv;
+  routeEnabled: boolean;
+  linkedAccountApiEnabled: boolean;
+  providerConfigured: boolean;
+  commissionPolicy: {
+    enabled: boolean;
+    bps: number;
+    status: 'UNCONFIGURED' | 'DISABLED' | 'APPLIED';
+  };
+  streetverseKyc: {
+    isVerified: boolean;
+    businessName: string;
+  };
+  payoutAccount: SellerPayoutAccountRecord | null;
+  summary: {
+    capturedOrdersCount: number;
+    grossCapturedMinor: number;
+    commissionMinor: number;
+    sellerPayableMinor: number;
+    pendingSettlementMinor: number;
+    transferredMinor: number;
+    refundedMinor: number;
+    reversedMinor: number;
+    reconciliationCount: number;
+    clawbackCount: number;
+  };
+  obligations: SettlementObligationRecord[];
+  refunds: Array<{
+    id: string;
+    orderId: string;
+    razorpayRefundId: string | null;
+    amountMinor: number;
+    reason: string;
+    refundStatus: string;
+    reversalStatus: string;
+    reversalAmountMinor: number;
+    createdAt: string;
+  }>;
+  ledgerEntries: Array<{
+    id: string;
+    entryType: string;
+    direction: 'CREDIT' | 'DEBIT' | 'INFO';
+    amountMinor: number;
+    referenceCode: string | null;
+    notes: string | null;
+    createdAt: string;
+  }>;
+}
+
+export async function fetchSellerPayoutOverview(params: {
+  apiUrl?: string;
+  token: string | null | undefined;
+  activeStore: AuthorizedSellerStore | null | undefined;
+  fetchImpl?: typeof fetch;
+}): Promise<SellerApiCallResult<SellerPayoutOverviewResponse>> {
+  const denied = guardBillingOwner<SellerPayoutOverviewResponse>(params.token, params.activeStore);
+  if (denied) return denied;
+
+  return requestSellerJson<SellerPayoutOverviewResponse>({
+    apiUrl: params.apiUrl,
+    token: params.token!.trim(),
+    path: `/api/v1/seller/stores/${encodeURIComponent(params.activeStore!.id)}/billing/payouts`,
+    fetchImpl: params.fetchImpl
+  });
+}
+
+export async function submitSellerRouteOnboardingApi(params: {
+  apiUrl?: string;
+  token: string | null | undefined;
+  activeStore: AuthorizedSellerStore | null | undefined;
+  payload: {
+    legalBusinessName: string;
+    businessType: string;
+    contactName: string;
+    contactEmail: string;
+    contactPhone: string;
+    beneficiaryName?: string;
+    accountNumber?: string;
+    ifscCode?: string;
+    bankAccountLast4Hint?: string;
+    bankIfscPrefixHint?: string;
+    pan?: string;
+  };
+  fetchImpl?: typeof fetch;
+}): Promise<SellerApiCallResult<{ success: true; payoutAccount: SellerPayoutAccountRecord }>> {
+  const denied = guardBillingOwner<{ success: true; payoutAccount: SellerPayoutAccountRecord }>(
+    params.token,
+    params.activeStore
+  );
+  if (denied) return denied;
+
+  return requestSellerJson({
+    apiUrl: params.apiUrl,
+    token: params.token!.trim(),
+    path: `/api/v1/seller/stores/${encodeURIComponent(params.activeStore!.id)}/billing/payouts/onboarding`,
+    method: 'POST',
+    body: params.payload,
+    fetchImpl: params.fetchImpl
+  });
+}
+
+export async function syncSellerRouteAccountApi(params: {
+  apiUrl?: string;
+  token: string | null | undefined;
+  activeStore: AuthorizedSellerStore | null | undefined;
+  fetchImpl?: typeof fetch;
+}): Promise<SellerApiCallResult<{ success: true; payoutAccount: SellerPayoutAccountRecord }>> {
+  const denied = guardBillingOwner<{ success: true; payoutAccount: SellerPayoutAccountRecord }>(
+    params.token,
+    params.activeStore
+  );
+  if (denied) return denied;
+
+  return requestSellerJson({
+    apiUrl: params.apiUrl,
+    token: params.token!.trim(),
+    path: `/api/v1/seller/stores/${encodeURIComponent(params.activeStore!.id)}/billing/payouts/sync`,
+    method: 'POST',
+    body: {},
+    fetchImpl: params.fetchImpl
+  });
 }

@@ -533,7 +533,7 @@ export async function requestAdminJson<T>(params: {
   apiUrl?: string;
   token: string | null | undefined;
   path: string;
-  method?: 'GET' | 'POST' | 'PATCH';
+  method?: 'GET' | 'POST' | 'PUT' | 'PATCH' | 'DELETE';
   body?: unknown;
   fetchImpl?: typeof fetch;
   timeoutMs?: number;

@@ -275,6 +275,32 @@ export const SellerHomeWorkspace: React.FC<SellerHomeWorkspaceProps> = ({
           </button>
         </section>
       )}
+
+      {isOwner && onboardingStatus === 'APPROVED' && !activeStore.isOpen && (
+        <section
+          data-testid="seller-home-open-storefront-cta"
+          className="rounded-xl bg-amber-500/10 border border-amber-500/30 p-5 flex flex-col sm:flex-row sm:items-center justify-between gap-4"
+        >
+          <div className="flex items-start gap-3">
+            <ShieldCheck className="w-5 h-5 text-amber-700 dark:text-amber-300 shrink-0 mt-0.5" aria-hidden="true" />
+            <div>
+              <h3 className="font-display text-base font-bold text-on-surface">
+                Storefront is KYC-approved, not yet active
+              </h3>
+              <p className="text-sm text-on-surface-variant mt-0.5">
+                Open your storefront in Store Profile when you are ready for shoppers to discover your store and place orders.
+              </p>
+            </div>
+          </div>
+          <button
+            type="button"
+            onClick={() => onNavigateTab('ONBOARDING')}
+            className="min-h-[42px] px-4 py-2 rounded-xl bg-secondary text-on-secondary text-sm font-semibold shrink-0"
+          >
+            Manage Storefront Availability
+          </button>
+        </section>
+      )}
     </div>
   );
 };

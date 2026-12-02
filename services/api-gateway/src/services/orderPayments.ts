@@ -4,6 +4,12 @@ import { GatewayConfig } from '../config/env';
 import { parseCartUuid } from './cart';
 import { getOrderDetail, Order } from './orders';
 import { sanitizeErrorForLog } from '../utils/infraErrors';
+import { appendOrderFulfilmentAudit } from './fulfilment';
+import {
+  getOrderRefundSummaries,
+  MarketplaceRefundSummaryRecord,
+  recordOrderCapturedSettlementObligation
+} from './marketplaceSettlement';
 import {
   RazorpayClient,
   RazorpayOrderEntity,
@@ -110,8 +116,14 @@ export interface OrderPaymentStatusView {
   storeId: string;
   storeName: string;
   orderStatus: string;
+  fulfilmentOption: string;
+  fulfilmentApprovalStatus: string;
+  fulfilmentStage: string;
   paymentMethod: string;
   paymentStatus: string;
+  paymentDueAt: string | null;
+  paymentExpiredAt: string | null;
+  lateCaptureReconciliationRequired: boolean;
   subtotalMinor: number;
   deliveryFeeStatus: string;
   deliveryFeeMinor: number | null;
@@ -125,6 +137,18 @@ export interface OrderPaymentStatusView {
   currency: 'INR';
   latestAttempt: OrderPaymentAttemptView | null;
   resumeCheckout: OrderPaymentCheckoutConfig | null;
+  isDemoPaymentApproved?: boolean;
+  demoPaymentApproval?: {
+    approvalMode: 'DEMO_MANUAL';
+    isDemo: true;
+    status: 'APPROVED';
+    reason: string;
+    approvedAt: string;
+  } | null;
+  refundSummary?: {
+    totalRefundedMinor: number;
+    refunds: MarketplaceRefundSummaryRecord[];
+  };
 }
 
 export interface OrderPaymentEligibilityInput {
@@ -135,6 +159,10 @@ export interface OrderPaymentEligibilityInput {
   deliveryFeeMinor: number | null;
   subtotalMinor: number;
   totalMinor: number;
+  paymentDueAt?: string | Date | null;
+  paymentExpiredAt?: string | Date | null;
+  demoPaymentApproved?: boolean;
+  nowMs?: number;
 }
 
 export type OrderPaymentEligibilityResult =
@@ -221,7 +249,7 @@ export function evaluateOrderPaymentEligibility(
     };
   }
 
-  if (input.orderStatus === 'REJECTED' || input.orderStatus === 'CANCELLED') {
+  if (input.orderStatus === 'REJECTED' || input.orderStatus === 'CANCELLED' || input.orderStatus === 'EXPIRED') {
     return {
       eligible: false,
       code: 'ORDER_NOT_PAYABLE',
@@ -239,6 +267,15 @@ export function evaluateOrderPaymentEligibility(
     };
   }
 
+  if (input.paymentExpiredAt) {
+    return {
+      eligible: false,
+      code: 'ORDER_NOT_PAYABLE',
+      message: 'This order can no longer be paid because its payment deadline expired.',
+      status: 409
+    };
+  }
+
   if (input.paymentStatus === 'COMPLETED') {
     return {
       eligible: false,
@@ -246,6 +283,32 @@ export function evaluateOrderPaymentEligibility(
       message: 'This order has already been paid.',
       status: 409
     };
+  }
+
+  if (input.demoPaymentApproved) {
+    return {
+      eligible: false,
+      code: 'DEMO_PAYMENT_ALREADY_APPROVED',
+      message:
+        'Demo payment has already been approved by Admin for demonstration. Real online payment is neither required nor allowed.',
+      status: 409
+    };
+  }
+
+  if (input.paymentDueAt) {
+    const dueMs =
+      input.paymentDueAt instanceof Date
+        ? input.paymentDueAt.getTime()
+        : new Date(String(input.paymentDueAt)).getTime();
+    const nowMs = input.nowMs ?? Date.now();
+    if (Number.isFinite(dueMs) && nowMs >= dueMs) {
+      return {
+        eligible: false,
+        code: 'ORDER_PAYMENT_WINDOW_EXPIRED',
+        message: 'The payment deadline for this accepted order has expired.',
+        status: 409
+      };
+    }
   }
 
   if (
@@ -452,6 +515,8 @@ async function lockOrderForPayment(
   const res = await client.query(
     `SELECT o.id, o.buyer_id, o.store_id, o.status, o.payment_method, o.payment_status,
             o.subtotal_minor, o.delivery_fee_status, o.delivery_fee_minor, o.total_minor,
+            o.payment_due_at, o.payment_expired_at, o.fulfilment_option,
+            o.fulfilment_approval_status, o.fulfilment_stage,
             m.business_name AS store_name
      FROM buyer_orders o
      JOIN merchants m ON m.id = o.store_id
@@ -475,7 +540,9 @@ function eligibilityFromOrderRow(row: any): OrderPaymentEligibilityResult {
       ? null
       : Number(row.delivery_fee_minor),
     subtotalMinor: Number(row.subtotal_minor),
-    totalMinor: Number(row.total_minor)
+    totalMinor: Number(row.total_minor),
+    paymentDueAt: row.payment_due_at ?? null,
+    paymentExpiredAt: row.payment_expired_at ?? null
   });
 }
 
@@ -627,6 +694,19 @@ export async function createOrderPaymentAttempt(
   for (let pass = 0; pass < 3; pass++) {
     const decision = await withPgTransaction(pool, async (client): Promise<CreateDecision> => {
       const orderRow = await lockOrderForPayment(client, { buyerId, orderId });
+      const demoRes = await client.query(
+        `SELECT id FROM demo_order_payment_approvals
+         WHERE order_id = $1 AND approval_mode = 'DEMO_MANUAL' AND is_demo = true AND status = 'APPROVED'
+         LIMIT 1`,
+        [orderId]
+      );
+      if (demoRes.rows.length > 0) {
+        throw new OrderPaymentDomainError(
+          'DEMO_PAYMENT_ALREADY_APPROVED',
+          409,
+          'Demo payment has already been approved by Admin for demonstration. Real online payment cannot be initiated.'
+        );
+      }
       const amountMinor = assertEligibleOrThrow(orderRow);
 
       if (params.idempotencyKey) {
@@ -1005,7 +1085,8 @@ export interface VerifyOrderPaymentResult {
 
 export async function verifyOrderPayment(
   pool: StrictPgPool,
-  config: Pick<GatewayConfig, 'razorpayMode' | 'razorpayKeyId' | 'razorpayKeySecret'>,
+  config: Pick<GatewayConfig, 'razorpayMode' | 'razorpayKeyId' | 'razorpayKeySecret'> &
+    Partial<Pick<GatewayConfig, 'platformCommissionEnabled' | 'platformCommissionBps'>>,
   razorpayClient: RazorpayClient,
   params: {
     buyerId: string;
@@ -1049,6 +1130,20 @@ export async function verifyOrderPayment(
 
   if (attempt.order_payment_status === 'COMPLETED') {
     throw new OrderPaymentDomainError('ORDER_ALREADY_PAID', 409, 'This order has already been paid.');
+  }
+
+  const demoApprovalPrecheck = await pool.query(
+    `SELECT id FROM demo_order_payment_approvals
+     WHERE order_id = $1 AND approval_mode = 'DEMO_MANUAL' AND is_demo = true AND status = 'APPROVED'
+     LIMIT 1`,
+    [orderId]
+  );
+  if (demoApprovalPrecheck.rows.length > 0) {
+    throw new OrderPaymentDomainError(
+      'DEMO_PAYMENT_ALREADY_APPROVED',
+      409,
+      'Demo payment has already been approved by Admin for demonstration. Real payment verification is blocked.'
+    );
   }
 
   let keySecret = '';
@@ -1167,12 +1262,26 @@ export async function verifyOrderPayment(
       }
 
       const orderRow = await client.query(
-        `SELECT id, buyer_id, store_id, status, payment_method, payment_status, total_minor
+        `SELECT id, buyer_id, store_id, status, payment_method, payment_status, total_minor,
+                payment_due_at, payment_expired_at, fulfilment_option, fulfilment_approval_status, fulfilment_stage
          FROM buyer_orders
          WHERE id = $1 AND buyer_id = $2
          FOR UPDATE`,
         [orderId, buyerId]
       );
+      const lockedDemoRes = await client.query(
+        `SELECT id FROM demo_order_payment_approvals
+         WHERE order_id = $1 AND approval_mode = 'DEMO_MANUAL' AND is_demo = true AND status = 'APPROVED'
+         LIMIT 1`,
+        [orderId]
+      );
+      if (lockedDemoRes.rows.length > 0) {
+        throw new OrderPaymentDomainError(
+          'DEMO_PAYMENT_ALREADY_APPROVED',
+          409,
+          'Demo payment has already been approved by Admin for demonstration. Real payment verification is blocked.'
+        );
+      }
       if (orderRow.rows.length === 0) {
         throw new OrderPaymentDomainError('ORDER_NOT_FOUND', 404, 'Order not found.');
       }
@@ -1186,13 +1295,68 @@ export async function verifyOrderPayment(
           [orderId]
         );
         if (captured.rows[0] && String(captured.rows[0].razorpay_payment_id) === params.razorpayPaymentId) {
-          return { alreadyCompleted: true as const, attemptId: String(attempt.id) };
+          return { lateExpiredCapture: false as const, alreadyCompleted: true as const, attemptId: String(attempt.id) };
         }
         throw new OrderPaymentDomainError(
           'PAYMENT_ALREADY_CAPTURED',
           409,
           'A different payment has already been captured for this order. Please contact support.'
         );
+      }
+
+      if (order.status === 'EXPIRED' || order.payment_expired_at !== null) {
+        await client.query(
+          `UPDATE order_payment_attempts
+           SET status = 'RECONCILIATION_REQUIRED',
+               razorpay_payment_id = $1,
+               provider_status = $2,
+               provider_payload_summary = $3::jsonb,
+               failure_code = 'LATE_CAPTURE_ON_EXPIRED_ORDER',
+               failure_description = 'Provider payment captured after order payment deadline expired.',
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = $4 AND status <> 'CAPTURED'`,
+          [
+            params.razorpayPaymentId,
+            pickString(providerPayment.status, 40) ?? 'captured',
+            JSON.stringify(
+              scrubRazorpayPayload({
+                id: providerPayment.id,
+                order_id: providerPayment.order_id,
+                status: providerPayment.status,
+                amount: providerPayment.amount,
+                currency: providerPayment.currency,
+                method: providerPayment.method
+              })
+            ),
+            String(lockedAttempt.id)
+          ]
+        );
+        await client.query(
+          `UPDATE buyer_orders
+           SET late_capture_reconciliation_required = true,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = $1`,
+          [orderId]
+        );
+        await client.query(
+          `UPDATE buyer_unpaid_expiry_events
+           SET late_capture_reconciliation_required = true
+           WHERE order_id = $1`,
+          [orderId]
+        );
+        await appendOrderFulfilmentAudit(client, {
+          orderId,
+          action: 'LATE_CAPTURE_ON_EXPIRED_ORDER',
+          previousStage: String(order.fulfilment_stage || 'EXPIRED'),
+          newStage: String(order.fulfilment_stage || 'EXPIRED'),
+          previousApprovalStatus: String(order.fulfilment_approval_status || 'NOT_APPLICABLE'),
+          newApprovalStatus: String(order.fulfilment_approval_status || 'NOT_APPLICABLE'),
+          actorType: 'SYSTEM',
+          actorId: null,
+          reason: 'Provider capture verified after payment expiry; flagged for Admin reconciliation/refund.',
+          metadata: { razorpayPaymentId: params.razorpayPaymentId, attemptId: String(lockedAttempt.id) }
+        });
+        return { lateExpiredCapture: true as const, alreadyCompleted: false as const, attemptId: String(lockedAttempt.id) };
       }
 
       if (order.status !== 'ACCEPTED') {
@@ -1243,10 +1407,43 @@ export async function verifyOrderPayment(
         `UPDATE buyer_orders
          SET payment_status = 'COMPLETED',
              payment_captured_at = COALESCE(payment_captured_at, CURRENT_TIMESTAMP),
+             fulfilment_approval_status = CASE
+               WHEN fulfilment_approval_status = 'NOT_APPLICABLE' THEN 'PENDING_APPROVAL'
+               ELSE fulfilment_approval_status
+             END,
+             fulfilment_stage = CASE
+               WHEN fulfilment_stage IN ('PLACED', 'AWAITING_PAYMENT') THEN 'PAID_AWAITING_APPROVAL'
+               ELSE fulfilment_stage
+             END,
              updated_at = CURRENT_TIMESTAMP
          WHERE id = $1`,
         [orderId]
       );
+
+      await appendOrderFulfilmentAudit(client, {
+        orderId,
+        action: 'ORDER_PAYMENT_CAPTURED',
+        previousStage: String(order.fulfilment_stage || 'AWAITING_PAYMENT'),
+        newStage: 'PAID_AWAITING_APPROVAL',
+        previousApprovalStatus: String(order.fulfilment_approval_status || 'NOT_APPLICABLE'),
+        newApprovalStatus: 'PENDING_APPROVAL',
+        actorType: 'BUYER',
+        actorId: buyerId,
+        metadata: {
+          razorpayPaymentId: params.razorpayPaymentId,
+          attemptId: String(lockedAttempt.id),
+          amountMinor: Number(lockedAttempt.amount_minor)
+        }
+      });
+
+      await recordOrderCapturedSettlementObligation(client, config, {
+        orderId,
+        merchantId: String(order.store_id),
+        paymentAttemptId: String(lockedAttempt.id),
+        razorpayPaymentId: params.razorpayPaymentId,
+        providerEnv: lockedAttempt.provider_env as ProviderEnv,
+        grossAmountMinor: Number(lockedAttempt.amount_minor)
+      });
 
       await queueOrderPaymentBuyerEvent(client, {
         merchantId: String(order.store_id),
@@ -1273,8 +1470,16 @@ export async function verifyOrderPayment(
         }
       });
 
-      return { alreadyCompleted: false as const, attemptId: String(lockedAttempt.id) };
+      return { lateExpiredCapture: false as const, alreadyCompleted: false as const, attemptId: String(lockedAttempt.id) };
     });
+
+    if (outcome.lateExpiredCapture) {
+      throw new OrderPaymentDomainError(
+        'LATE_CAPTURE_ON_EXPIRED_ORDER',
+        409,
+        'This order payment deadline expired before verification completed. The captured provider charge has been flagged for Admin refund/reconciliation.'
+      );
+    }
 
     const order = await getOrderDetail(pool, { buyerId, orderId });
     const refreshed = await pool.query(`SELECT * FROM order_payment_attempts WHERE id = $1`, [outcome.attemptId]);
@@ -1324,7 +1529,10 @@ export async function getOrderPaymentStatus(
 
   const orderRes = await pool.query(
     `SELECT o.id, o.store_id, o.status, o.payment_method, o.payment_status, o.subtotal_minor,
-            o.delivery_fee_status, o.delivery_fee_minor, o.total_minor, m.business_name AS store_name
+            o.delivery_fee_status, o.delivery_fee_minor, o.total_minor,
+            o.fulfilment_option, o.fulfilment_approval_status, o.fulfilment_stage,
+            o.payment_due_at, o.payment_expired_at, o.late_capture_reconciliation_required,
+            m.business_name AS store_name
      FROM buyer_orders o
      JOIN merchants m ON m.id = o.store_id
      WHERE o.id = $1 AND o.buyer_id = $2`,
@@ -1346,10 +1554,36 @@ export async function getOrderPaymentStatus(
   }
 
   const latestAttemptRow = await loadLatestAttempt(pool, orderId);
-  const eligibility = eligibilityFromOrderRow(order);
+  const demoApprovalRes = await pool.query(
+    `SELECT approval_mode, is_demo, status, reason, approved_at
+     FROM demo_order_payment_approvals
+     WHERE order_id = $1 AND approval_mode = 'DEMO_MANUAL' AND is_demo = true AND status = 'APPROVED'
+     LIMIT 1`,
+    [orderId]
+  );
+  const demoRow = demoApprovalRes.rows[0] ?? null;
+  const demoPaymentApproved = Boolean(demoRow);
+  const eligibility = evaluateOrderPaymentEligibility({
+    orderStatus: String(order.status),
+    paymentMethod: String(order.payment_method),
+    paymentStatus: String(order.payment_status),
+    deliveryFeeStatus: String(order.delivery_fee_status),
+    deliveryFeeMinor:
+      order.delivery_fee_minor === null || order.delivery_fee_minor === undefined
+        ? null
+        : Number(order.delivery_fee_minor),
+    subtotalMinor: Number(order.subtotal_minor),
+    totalMinor: Number(order.total_minor),
+    paymentDueAt: order.payment_due_at ?? null,
+    paymentExpiredAt: order.payment_expired_at ?? null,
+    demoPaymentApproved
+  });
+  const providerEnv: ProviderEnv = config.razorpayMode === 'live' ? 'live' : 'test';
+  const refundSummary = await getOrderRefundSummaries(pool, orderId, providerEnv);
 
   let resumeCheckout: OrderPaymentCheckoutConfig | null = null;
   if (
+    !demoPaymentApproved &&
     latestAttemptRow &&
     latestAttemptRow.razorpay_order_id &&
     providerConfigured &&
@@ -1368,8 +1602,14 @@ export async function getOrderPaymentStatus(
     storeId: String(order.store_id),
     storeName: String(order.store_name),
     orderStatus: String(order.status),
+    fulfilmentOption: String(order.fulfilment_option || 'PRIORITY_DELIVERY'),
+    fulfilmentApprovalStatus: String(order.fulfilment_approval_status || 'NOT_APPLICABLE'),
+    fulfilmentStage: String(order.fulfilment_stage || 'PLACED'),
     paymentMethod: String(order.payment_method),
     paymentStatus: String(order.payment_status),
+    paymentDueAt: order.payment_due_at ? new Date(order.payment_due_at).toISOString() : null,
+    paymentExpiredAt: order.payment_expired_at ? new Date(order.payment_expired_at).toISOString() : null,
+    lateCaptureReconciliationRequired: Boolean(order.late_capture_reconciliation_required),
     subtotalMinor: Number(order.subtotal_minor),
     deliveryFeeStatus: String(order.delivery_fee_status),
     deliveryFeeMinor:
@@ -1385,7 +1625,18 @@ export async function getOrderPaymentStatus(
     razorpayKeyId,
     currency: 'INR',
     latestAttempt: latestAttemptRow ? mapAttemptRow(latestAttemptRow) : null,
-    resumeCheckout
+    resumeCheckout,
+    isDemoPaymentApproved: demoPaymentApproved,
+    demoPaymentApproval: demoRow
+      ? {
+          approvalMode: 'DEMO_MANUAL',
+          isDemo: true,
+          status: 'APPROVED',
+          reason: String(demoRow.reason),
+          approvedAt: new Date(demoRow.approved_at).toISOString()
+        }
+      : null,
+    refundSummary
   };
 }
 
@@ -1529,6 +1780,7 @@ export async function processOrderPaymentWebhookBatch(
     workerId?: string;
     batchSize?: number;
     leaseDurationMs?: number;
+    commissionConfig?: Partial<Pick<GatewayConfig, 'platformCommissionEnabled' | 'platformCommissionBps'>>;
     injectFailureOnce?: (webhookRowId: string) => Promise<void>;
   } = {}
 ): Promise<PaymentWebhookBatchStats> {
@@ -1798,6 +2050,77 @@ export async function processOrderPaymentWebhookBatch(
           };
         }
 
+        const lockedOrderRes = await client.query(
+          `SELECT id, status, payment_expired_at, fulfilment_approval_status, fulfilment_stage
+           FROM buyer_orders
+           WHERE id = $1
+           FOR UPDATE`,
+          [String(attempt.order_id)]
+        );
+        const lockedOrder = lockedOrderRes.rows[0];
+        if (!lockedOrder || lockedOrder.status === 'EXPIRED' || lockedOrder.payment_expired_at !== null || lockedOrder.status !== 'ACCEPTED') {
+          await client.query(
+            `UPDATE order_payment_attempts
+             SET status = 'RECONCILIATION_REQUIRED',
+                 razorpay_payment_id = $1,
+                 provider_status = $2,
+                 provider_payload_summary = $3::jsonb,
+                 failure_code = 'LATE_CAPTURE_ON_EXPIRED_ORDER',
+                 failure_description = 'Webhook payment.captured received for expired or non-accepted order.',
+                 last_provider_event_at = $4,
+                 updated_at = CURRENT_TIMESTAMP
+             WHERE id = $5 AND status <> 'CAPTURED'`,
+            [
+              paymentId,
+              pickString(paymentEntity?.status, 40) ?? 'captured',
+              JSON.stringify(
+                scrubRazorpayPayload({
+                  id: paymentId,
+                  order_id: rzpOrderId,
+                  status: pickString(paymentEntity?.status, 40),
+                  amount: providerAmount,
+                  currency: providerCurrency,
+                  method: pickString(paymentEntity?.method, 40)
+                })
+              ),
+              nextEventAt,
+              String(attempt.id)
+            ]
+          );
+          if (lockedOrder) {
+            await client.query(
+              `UPDATE buyer_orders
+               SET late_capture_reconciliation_required = true,
+                   updated_at = CURRENT_TIMESTAMP
+               WHERE id = $1`,
+              [String(attempt.order_id)]
+            );
+            await client.query(
+              `UPDATE buyer_unpaid_expiry_events
+               SET late_capture_reconciliation_required = true
+               WHERE order_id = $1`,
+              [String(attempt.order_id)]
+            );
+            await appendOrderFulfilmentAudit(client, {
+              orderId: String(attempt.order_id),
+              action: 'LATE_CAPTURE_ON_EXPIRED_ORDER',
+              previousStage: String(lockedOrder.fulfilment_stage || 'EXPIRED'),
+              newStage: String(lockedOrder.fulfilment_stage || 'EXPIRED'),
+              previousApprovalStatus: String(lockedOrder.fulfilment_approval_status || 'NOT_APPLICABLE'),
+              newApprovalStatus: String(lockedOrder.fulfilment_approval_status || 'NOT_APPLICABLE'),
+              actorType: 'SYSTEM',
+              actorId: null,
+              reason: 'Webhook capture received on expired or non-accepted order; flagged for reconciliation.',
+              metadata: { razorpayPaymentId: paymentId, attemptId: String(attempt.id) }
+            });
+          }
+          return {
+            kind: 'terminal' as const,
+            error: 'LATE_CAPTURE_ON_EXPIRED_ORDER',
+            reconciliation: true
+          };
+        }
+
         await client.query(
           `UPDATE order_payment_attempts
            SET status = 'CAPTURED',
@@ -1832,10 +2155,39 @@ export async function processOrderPaymentWebhookBatch(
           `UPDATE buyer_orders
            SET payment_status = 'COMPLETED',
                payment_captured_at = COALESCE(payment_captured_at, CURRENT_TIMESTAMP),
+               fulfilment_approval_status = CASE
+                 WHEN fulfilment_approval_status = 'NOT_APPLICABLE' THEN 'PENDING_APPROVAL'
+                 ELSE fulfilment_approval_status
+               END,
+               fulfilment_stage = CASE
+                 WHEN fulfilment_stage IN ('PLACED', 'AWAITING_PAYMENT') THEN 'PAID_AWAITING_APPROVAL'
+                 ELSE fulfilment_stage
+               END,
                updated_at = CURRENT_TIMESTAMP
            WHERE id = $1`,
           [String(attempt.order_id)]
         );
+
+        await appendOrderFulfilmentAudit(client, {
+          orderId: String(attempt.order_id),
+          action: 'ORDER_PAYMENT_CAPTURED_WEBHOOK',
+          previousStage: String(lockedOrder.fulfilment_stage || 'AWAITING_PAYMENT'),
+          newStage: 'PAID_AWAITING_APPROVAL',
+          previousApprovalStatus: String(lockedOrder.fulfilment_approval_status || 'NOT_APPLICABLE'),
+          newApprovalStatus: 'PENDING_APPROVAL',
+          actorType: 'SYSTEM',
+          actorId: null,
+          metadata: { razorpayPaymentId: paymentId, attemptId: String(attempt.id) }
+        });
+
+        await recordOrderCapturedSettlementObligation(client, options.commissionConfig ?? {}, {
+          orderId: String(attempt.order_id),
+          merchantId: String(attempt.merchant_id),
+          paymentAttemptId: String(attempt.id),
+          razorpayPaymentId: paymentId,
+          providerEnv,
+          grossAmountMinor: Number(attempt.amount_minor)
+        });
 
         await queueOrderPaymentBuyerEvent(client, {
           merchantId: String(attempt.merchant_id),
@@ -1914,6 +2266,7 @@ export function createOrderPaymentWebhookWorker(
     pollIntervalMs?: number;
     batchSize?: number;
     leaseDurationMs?: number;
+    commissionConfig?: Partial<Pick<GatewayConfig, 'platformCommissionEnabled' | 'platformCommissionBps'>>;
   } = {}
 ): OrderPaymentWebhookWorker {
   const enabled = Boolean(options.enabled);
@@ -1926,7 +2279,8 @@ export function createOrderPaymentWebhookWorker(
     if (activePromise) return activePromise;
     activePromise = processOrderPaymentWebhookBatch(pool, {
       batchSize: options.batchSize,
-      leaseDurationMs: options.leaseDurationMs
+      leaseDurationMs: options.leaseDurationMs,
+      commissionConfig: options.commissionConfig
     }).finally(() => {
       activePromise = null;
     });

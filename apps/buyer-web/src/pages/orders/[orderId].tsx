@@ -11,6 +11,8 @@ import {
   emitBuyerRequireAuth,
   fetchBuyerOrderDetail,
   fetchBuyerOrderPaymentStatus,
+  formatBuyerFulfilmentStageMeta,
+  formatFulfilmentOptionLabel,
   formatMinorInr,
   formatOrderDateTime,
   formatOrderStatusMeta,
@@ -27,6 +29,7 @@ import {
 import { readSelectedBuyerLocation } from '../../utils/buyerLocation';
 import { AuthenticatedBuyerUser } from '../../utils/buyerSession';
 import BuyerDeliveryCard from '../../components/grocery/BuyerDeliveryCard';
+import { BuyerPaymentShowcase } from '../../components/grocery/BuyerPaymentShowcase';
 import { ProductImageWithFallback } from '../../components/grocery/ProductImageWithFallback';
 import { BuyerDelivery, fetchBuyerOrderDelivery } from '../../utils/buyerDelivery';
 
@@ -58,6 +61,7 @@ export default function BuyerOrderDetailPage() {
   const [paymentLoading, setPaymentLoading] = useState<boolean>(false);
   const [paying, setPaying] = useState<boolean>(false);
   const [verifying, setVerifying] = useState<boolean>(false);
+  const [checkoutDismissed, setCheckoutDismissed] = useState<boolean>(false);
   const [paymentNotice, setPaymentNotice] = useState<{ type: 'success' | 'error' | 'info'; text: string } | null>(
     null
   );
@@ -69,11 +73,13 @@ export default function BuyerOrderDetailPage() {
     }
   }, []);
 
-  // Never carry delivery state across different order deep links.
+  // Never carry delivery/checkout state across different order deep links.
   useEffect(() => {
     setDelivery(null);
     setDeliverySimulationEnabled(true);
     setDeliveryError(null);
+    setCheckoutDismissed(false);
+    setPaymentNotice(null);
   }, [orderId]);
 
   const loadOrder = useCallback(
@@ -138,18 +144,20 @@ export default function BuyerOrderDetailPage() {
     [buyerToken, orderId]
   );
 
-  // Load the persisted delivery simulation for accepted orders (refresh/deep-link safe).
+  // Load the persisted delivery simulation for accepted Delivery orders (refresh/deep-link safe).
   useEffect(() => {
     if (!buyerToken || !orderId || !order) return;
+    if (order.fulfilmentOption === 'STORE_PICKUP') return;
     if (order.status !== 'ACCEPTED' && !delivery) return;
     void loadDelivery(buyerToken);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [buyerToken, orderId, order?.status, delivery?.id]);
+  }, [buyerToken, orderId, order?.status, order?.fulfilmentOption, delivery?.id]);
 
   // Poll authoritative delivery state until it reaches a terminal status.
   // This keeps Buyer/Seller/Admin views consistent without fabricating live tracking.
   useEffect(() => {
     if (!buyerToken || !orderId || !deliverySimulationEnabled) return;
+    if (order?.fulfilmentOption === 'STORE_PICKUP') return;
     if (order?.status !== 'ACCEPTED' && !delivery) return;
     if (delivery && (delivery.status === 'DELIVERED' || delivery.status === 'CANCELLED')) return;
 
@@ -157,7 +165,7 @@ export default function BuyerOrderDetailPage() {
       void loadDelivery(buyerToken);
     }, 10000);
     return () => clearInterval(timer);
-  }, [buyerToken, orderId, deliverySimulationEnabled, order?.status, delivery?.status, delivery?.id, loadDelivery]);
+  }, [buyerToken, orderId, deliverySimulationEnabled, order?.status, order?.fulfilmentOption, delivery?.status, delivery?.id, loadDelivery]);
 
   const loadPaymentInfo = useCallback(
     async (tok?: string | null) => {
@@ -231,7 +239,7 @@ export default function BuyerOrderDetailPage() {
       if (!token) {
         setOrder(null);
         setDelivery(null);
-    setDeliverySimulationEnabled(true);
+        setDeliverySimulationEnabled(true);
         setDeliveryError(null);
         setLoading(false);
       }
@@ -332,6 +340,7 @@ export default function BuyerOrderDetailPage() {
   const handlePayNow = async (resumeOrderId?: string | null) => {
     if (!buyerToken || !order) return;
     if (paying || verifying) return;
+    setCheckoutDismissed(false);
     setPaymentNotice(null);
     setPaying(true);
 
@@ -405,6 +414,7 @@ export default function BuyerOrderDetailPage() {
         },
         onDismiss: () => {
           setPaying(false);
+          setCheckoutDismissed(true);
           setPaymentNotice({
             type: 'info',
             text: 'Payment window closed before completion. You can retry payment any time.'
@@ -451,7 +461,7 @@ export default function BuyerOrderDetailPage() {
           </Link>
         </div>
 
-        {justPlaced && order && (
+        {justPlaced && order && order.status === 'PENDING' && (
           <div
             role="status"
             data-testid="order-placed-banner"
@@ -506,7 +516,14 @@ export default function BuyerOrderDetailPage() {
         ) : (
           (() => {
             const orderMeta = formatOrderStatusMeta(order.status);
-            const paymentMeta = formatPaymentStatusMeta(order.paymentStatus, order.paymentMethod);
+            const stageMeta = formatBuyerFulfilmentStageMeta(order);
+            const paymentMeta = formatPaymentStatusMeta(
+              order.paymentStatus,
+              order.paymentMethod,
+              Boolean(order.isDemoPaymentApproved || paymentInfo?.isDemoPaymentApproved)
+            );
+            const fulfilmentLabel = formatFulfilmentOptionLabel(order.fulfilmentOption);
+            const isPickup = order.fulfilmentOption === 'STORE_PICKUP';
             const addrLine =
               (typeof order.addressSnapshot.line1 === 'string' && order.addressSnapshot.line1) ||
               (typeof order.addressSnapshot.address === 'string' && order.addressSnapshot.address) ||
@@ -520,11 +537,10 @@ export default function BuyerOrderDetailPage() {
                 {actionNotice && (
                   <div
                     role={actionNotice.type === 'error' ? 'alert' : 'status'}
-                    className={`rounded-xl px-space-md py-space-sm text-xs ${
-                      actionNotice.type === 'error'
-                        ? 'bg-red-500/10 border border-red-500/30 text-red-700 dark:text-red-300'
-                        : 'bg-emerald-500/10 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
-                    }`}
+                    className={`rounded-xl px-space-md py-space-sm text-xs ${actionNotice.type === 'error'
+                      ? 'bg-red-500/10 border border-red-500/30 text-red-700 dark:text-red-300'
+                      : 'bg-emerald-500/10 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
+                      }`}
                   >
                     {actionNotice.text}
                   </div>
@@ -535,11 +551,22 @@ export default function BuyerOrderDetailPage() {
                   <div className="flex flex-wrap items-start justify-between gap-4">
                     <div>
                       <div className="flex flex-wrap items-center gap-2">
-                        <span className={`px-2.5 py-0.5 rounded-full text-xs font-bold ${orderMeta.badgeClass}`}>
-                          {orderMeta.label}
+                        <span data-testid="buyer-order-stage-badge" className={`px-2.5 py-0.5 rounded-full text-xs font-bold ${stageMeta.badgeClass}`}>
+                          {stageMeta.label}
                         </span>
-                        <span className={`px-2.5 py-0.5 rounded-full text-xs font-bold ${paymentMeta.badgeClass}`}>
+                        <span data-testid="buyer-order-payment-badge" className={`px-2.5 py-0.5 rounded-full text-xs font-bold ${paymentMeta.badgeClass}`}>
                           {paymentMeta.label}
+                        </span>
+                        {(order.isDemoPaymentApproved || paymentInfo?.isDemoPaymentApproved) && (
+                          <span
+                            data-testid="buyer-demo-payment-badge"
+                            className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-indigo-500/15 text-indigo-800 dark:text-indigo-200 border border-indigo-500/30"
+                          >
+                            DEMO APPROVED
+                          </span>
+                        )}
+                        <span data-testid="buyer-order-fulfilment-badge" className="px-2.5 py-0.5 rounded-full text-xs font-bold bg-primary/10 text-primary border border-primary/25">
+                          {fulfilmentLabel}
                         </span>
                       </div>
                       <h1 className="font-headline-lg text-headline-lg font-bold text-on-surface mt-2">
@@ -605,46 +632,149 @@ export default function BuyerOrderDetailPage() {
                     </form>
                   )}
 
-                  {/* Order Timeline + Rejection Reason */}
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs">
+                  {/* Prominent Fulfilment Review / Preparation Status Callout */}
+                  {(order.fulfilmentStage === 'PAID_AWAITING_APPROVAL' ||
+                    order.fulfilmentStage === 'APPROVED_FOR_PACKING' ||
+                    order.fulfilmentStage === 'PACKING') && (
+                    <div
+                      role="status"
+                      data-testid="buyer-fulfilment-stage-banner"
+                      className={`rounded-xl border px-3.5 py-2.5 text-xs font-semibold ${
+                        order.fulfilmentStage === 'PAID_AWAITING_APPROVAL'
+                          ? 'bg-amber-500/10 border-amber-500/30 text-amber-900 dark:text-amber-200'
+                          : 'bg-emerald-500/10 border-emerald-500/30 text-emerald-900 dark:text-emerald-200'
+                      }`}
+                    >
+                      {stageMeta.label}
+                    </div>
+                  )}
+
+                  {/* Order Timeline + Admin Approval + Rejection/Expiry Notice */}
+                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
                     <div className="rounded-xl bg-surface-container-low border border-surface-container p-space-sm">
-                      <p className="font-bold text-on-surface">Order Status Timeline</p>
+                      <p className="font-bold text-on-surface">Lifecycle &amp; Gate Status</p>
                       <ul className="mt-1.5 space-y-1 text-on-surface-variant">
-                        <li>Placed: {formatOrderDateTime(order.placedAt)}</li>
+                        <li>Order Placed: {formatOrderDateTime(order.placedAt)}</li>
                         {order.acceptedAt && <li>Accepted by store: {formatOrderDateTime(order.acceptedAt)}</li>}
-                        {order.rejectedAt && <li>Rejected by store: {formatOrderDateTime(order.rejectedAt)}</li>}
+                        {order.fulfilmentApprovedAt && <li>Admin Approved: {formatOrderDateTime(order.fulfilmentApprovedAt)}</li>}
+                        {order.packingStartedAt && <li>Packing Started: {formatOrderDateTime(order.packingStartedAt)}</li>}
+                        {order.readyForCollectionAt && <li>Ready for Pickup at Store: {formatOrderDateTime(order.readyForCollectionAt)}</li>}
+                        {order.collectedAt && <li>Collected at Store: {formatOrderDateTime(order.collectedAt)}</li>}
+                        {order.paymentExpiredAt && <li>Payment Expired: {formatOrderDateTime(order.paymentExpiredAt)}</li>}
+                        {order.rejectedAt && <li>Rejected: {formatOrderDateTime(order.rejectedAt)}</li>}
                         {order.cancelledAt && <li>Cancelled by buyer: {formatOrderDateTime(order.cancelledAt)}</li>}
                       </ul>
-                      <p className="mt-1.5 text-[11px]">{orderMeta.description}</p>
-                      {order.rejectionReason && (
+                      <p className="mt-1.5 text-[11px]">{stageMeta.description}</p>
+                      {(order.rejectionReason || order.fulfilmentRejectionReason) && (
                         <p className="mt-1 text-red-700 dark:text-red-300 font-semibold">
-                          Rejection reason: {order.rejectionReason}
+                          Rejection reason: {order.fulfilmentRejectionReason || order.rejectionReason}
+                        </p>
+                      )}
+                      {order.lateCaptureReconciliationRequired && (
+                        <p className="mt-1 text-amber-800 dark:text-amber-300 font-semibold">
+                          Late payment capture received after order expiry — flagged for Admin refund/reconciliation.
                         </p>
                       )}
                     </div>
 
                     <div className="rounded-xl bg-surface-container-low border border-surface-container p-space-sm flex flex-col gap-1.5">
-                      <p className="font-bold text-on-surface">Payment &amp; Delivery Address</p>
+                      <p className="font-bold text-on-surface">
+                        Payment, Admin Review &amp; {isPickup ? 'Store Pickup' : 'Delivery Address'}
+                      </p>
                       <p className="text-on-surface-variant">
                         Method: <strong className="text-on-surface">{order.paymentMethod}</strong> · Status:{' '}
                         <strong className="text-on-surface">{order.paymentStatus}</strong>
                       </p>
+                      <p className="text-on-surface-variant">
+                        Admin Approval:{' '}
+                        <strong className="text-on-surface">
+                          {order.fulfilmentApprovalStatus === 'APPROVED'
+                            ? 'Approved for Fulfilment'
+                            : order.fulfilmentApprovalStatus === 'PENDING_APPROVAL'
+                              ? 'Pending Verification'
+                              : order.fulfilmentApprovalStatus === 'REJECTED'
+                                ? 'Rejected'
+                                : 'Awaiting Payment'}
+                        </strong>
+                      </p>
+                      {order.status === 'ACCEPTED' &&
+                        order.paymentStatus === 'PENDING' &&
+                        !order.isDemoPaymentApproved &&
+                        !paymentInfo?.isDemoPaymentApproved &&
+                        order.paymentDueAt && (
+                        <p
+                          data-testid="buyer-payment-due-banner"
+                          className="rounded-lg bg-amber-500/15 border border-amber-500/30 px-2.5 py-1.5 text-amber-900 dark:text-amber-200 font-semibold"
+                        >
+                          Complete payment by {formatOrderDateTime(order.paymentDueAt)} or this order will automatically expire.
+                        </p>
+                      )}
                       <p className="text-[11px] text-on-surface-variant leading-relaxed">
                         {paymentMeta.honestNotice}
                       </p>
                       <p className="text-on-surface-variant pt-1 border-t border-surface-container">
-                        Deliver to: <strong className="text-on-surface">{addrLine}</strong>
-                        {addrPin ? ` (${addrPin})` : ''}
+                        {isPickup ? (
+                          <>
+                            Pickup Location:{' '}
+                            <strong className="text-on-surface">
+                              {order.storeAddress || order.storeName}
+                              {order.storePincode ? ` (${order.storePincode})` : ''}
+                            </strong>
+                          </>
+                        ) : (
+                          <>
+                            Deliver to: <strong className="text-on-surface">{addrLine}</strong>
+                            {addrPin ? ` (${addrPin})` : ''}
+                          </>
+                        )}
                       </p>
                     </div>
                   </div>
                 </section>
 
-                {/* Phase 2.4C: Simulated Third-party Delivery */}
-                {(order.status === 'ACCEPTED' || delivery) && (
+                {/* Phase 2.11: STORE_PICKUP Dedicated Counter Card vs Priority/Eco Simulated Delivery Card */}
+                {isPickup ? (
+                  <section
+                    data-testid="buyer-pickup-card"
+                    className="rounded-2xl bg-surface-container-lowest border border-surface-container p-space-lg flex flex-col gap-space-sm"
+                  >
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="flex items-center gap-2">
+                        <span className="w-9 h-9 rounded-xl bg-primary/10 text-primary flex items-center justify-center shrink-0">
+                          <span className="material-symbols-outlined text-xl">storefront</span>
+                        </span>
+                        <div>
+                          <h2 className="font-headline-sm text-headline-sm font-bold text-on-surface">
+                            Store Pickup Collection
+                          </h2>
+                          <p className="text-[11px] text-on-surface-variant">
+                            Collect directly at the store counter — no third-party courier dispatch.
+                          </p>
+                        </div>
+                      </div>
+                      <span className="px-2.5 py-1 rounded-full bg-primary/10 text-primary text-[11px] font-bold">
+                        IN-STORE COUNTER
+                      </span>
+                    </div>
+                    <div className="rounded-xl bg-surface-container-low border border-surface-container p-space-md text-xs space-y-1.5">
+                      <p className="font-bold text-on-surface">{order.storeName}</p>
+                      {order.storeAddress && (
+                        <p className="text-on-surface-variant">
+                          {order.storeAddress}
+                          {order.storePincode ? `, ${order.storePincode}` : ''}
+                        </p>
+                      )}
+                      <p className="text-on-surface font-semibold pt-1">
+                        Pickup Progress: {stageMeta.label}
+                      </p>
+                      <p className="text-[11px] text-on-surface-variant">{stageMeta.description}</p>
+                    </div>
+                  </section>
+                ) : (order.status === 'ACCEPTED' || delivery) && (
                   <BuyerDeliveryCard
                     orderStatus={order.status}
                     orderAcceptedAt={order.acceptedAt ?? null}
+                    fulfilmentOption={order.fulfilmentOption}
                     delivery={delivery}
                     simulationEnabled={deliverySimulationEnabled}
                     loading={deliveryLoading}
@@ -653,113 +783,55 @@ export default function BuyerOrderDetailPage() {
                   />
                 )}
 
-                {/* Phase 2.4B: UPI Payment Collection */}
-                {order.paymentMethod === 'UPI' && order.paymentStatus !== 'COMPLETED' && (
+                {/* Phase 2.10: Refund History (when recorded for this order) */}
+                {paymentInfo?.refundSummary && paymentInfo.refundSummary.refunds.length > 0 && (
                   <section
-                    data-testid="order-payment-section"
-                    className="rounded-2xl bg-surface-container-lowest border border-surface-container p-space-lg flex flex-col gap-space-md"
+                    data-testid="order-refund-section"
+                    className="rounded-2xl bg-surface-container-lowest border border-surface-container p-space-lg flex flex-col gap-space-sm"
                   >
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <h2 className="font-headline-sm text-headline-sm font-bold text-on-surface">
-                        Pay with UPI
+                        Refund Status
                       </h2>
-                      {paymentInfo?.latestAttempt && (
-                        <span className="text-xs font-semibold text-on-surface-variant">
-                          {formatPaymentAttemptStatusLabel(paymentInfo.latestAttempt.status)}
-                        </span>
-                      )}
+                      <span className="text-xs font-bold text-emerald-700 dark:text-emerald-300">
+                        Total Refunded: {formatMinorInr(paymentInfo.refundSummary.totalRefundedMinor)}
+                      </span>
                     </div>
-
-                    {paymentNotice && (
-                      <div
-                        role={paymentNotice.type === 'error' ? 'alert' : 'status'}
-                        className={`rounded-xl px-space-md py-space-sm text-xs ${
-                          paymentNotice.type === 'error'
-                            ? 'bg-red-500/10 border border-red-500/30 text-red-700 dark:text-red-300'
-                            : paymentNotice.type === 'success'
-                              ? 'bg-emerald-500/10 border border-emerald-500/30 text-emerald-700 dark:text-emerald-300'
-                              : 'bg-blue-500/10 border border-blue-500/30 text-blue-700 dark:text-blue-300'
-                        }`}
-                      >
-                        {paymentNotice.text}
-                      </div>
-                    )}
-
-                    {paymentLoading && !paymentInfo ? (
-                      <div className="h-16 rounded-xl bg-surface-container animate-pulse" />
-                    ) : order.status !== 'ACCEPTED' ? (
-                      <p className="text-xs text-on-surface-variant leading-relaxed">
-                        Online payment becomes available after the store accepts your order. Your payment
-                        status stays <strong>PENDING</strong> until then.
-                      </p>
-                    ) : paymentInfo && !paymentInfo.canPay ? (
-                      <div className="flex flex-col gap-2">
-                        <p className="text-xs text-on-surface-variant leading-relaxed">
-                          {paymentInfo.blockedMessage ||
-                            'Online payment is not available for this order right now.'}
-                        </p>
-                        {paymentInfo.blockedCode === 'PAYMENT_TOTAL_UNFINALIZED' && (
-                          <p className="text-[11px] text-outline leading-relaxed">
-                            Your payable total is not finalized yet because the delivery fee has not been
-                            configured for this order. Payment is intentionally disabled until the total is
-                            finalized — we never charge an estimated amount.
-                          </p>
-                        )}
-                        {paymentInfo.blockedCode === 'PAYMENT_METHOD_UNSUPPORTED' && (
-                          <p className="text-[11px] text-outline leading-relaxed">
-                            This is a Cash on Delivery order. Cash is collected at delivery; no online
-                            payment is required.
-                          </p>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => void loadPaymentInfo(buyerToken)}
-                          className="self-start px-3 py-1.5 rounded-xl bg-surface-container text-xs font-semibold text-on-surface hover:bg-surface-container-high"
-                        >
-                          Refresh Payment Status
-                        </button>
-                      </div>
-                    ) : (
-                      <div className="flex flex-col gap-3">
-                        <div className="flex items-center justify-between rounded-xl bg-surface-container-low border border-surface-container px-space-md py-space-sm">
-                          <span className="text-xs text-on-surface-variant">Amount payable</span>
-                          <span className="text-lg font-bold text-on-surface">
-                            {formatMinorInr(paymentInfo?.payableAmountMinor ?? order.totalMinor)}
-                          </span>
+                    <div className="divide-y divide-surface-container text-xs">
+                      {paymentInfo.refundSummary.refunds.map((ref) => (
+                        <div key={ref.id} className="py-2 flex flex-wrap items-center justify-between gap-2">
+                          <div>
+                            <p className="font-semibold text-on-surface">{ref.reason}</p>
+                            <p className="text-[11px] text-on-surface-variant">
+                              {ref.razorpayRefundId ? `Ref: ${ref.razorpayRefundId} · ` : ''}
+                              {formatOrderDateTime(ref.processedAt || ref.createdAt)}
+                            </p>
+                          </div>
+                          <div className="text-right">
+                            <p className="font-bold text-on-surface">{formatMinorInr(ref.amountMinor)}</p>
+                            <span className="inline-block px-2 py-0.5 rounded-full text-[10px] font-bold bg-surface-container text-on-surface-variant">
+                              {ref.refundStatus}
+                            </span>
+                          </div>
                         </div>
-                        <p className="text-[11px] text-outline leading-relaxed">
-                          You will be redirected to Razorpay&apos;s secure UPI checkout. Your UPI PIN and VPA
-                          are entered only inside Razorpay and are never stored by StreetVerse.
-                        </p>
-                        <div className="flex flex-wrap items-center gap-2">
-                          <button
-                            type="button"
-                            data-testid="order-pay-now"
-                            onClick={() => void handlePayNow()}
-                            disabled={paying || verifying || paymentLoading}
-                            className="px-5 py-2.5 rounded-xl bg-primary text-on-primary text-xs font-bold disabled:opacity-50 inline-flex items-center gap-1.5"
-                          >
-                            <span className="material-symbols-outlined text-base">payments</span>
-                            {verifying
-                              ? 'Verifying payment...'
-                              : paying
-                                ? 'Opening checkout...'
-                                : paymentInfo?.latestAttempt?.status === 'AUTHORIZED'
-                                  ? 'Complete Payment'
-                                  : 'Pay Now'}
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => void loadPaymentInfo(buyerToken)}
-                            disabled={paying || verifying}
-                            className="px-3 py-2 rounded-xl bg-surface-container text-xs font-semibold text-on-surface disabled:opacity-50"
-                          >
-                            Refresh Status
-                          </button>
-                        </div>
-                      </div>
-                    )}
+                      ))}
+                    </div>
                   </section>
+                )}
+
+                {/* Phase 2.4B + Capstone Payment Demo: UPI & Multi-Method Presentation + Razorpay Checkout */}
+                {order.paymentMethod === 'UPI' && (
+                  <BuyerPaymentShowcase
+                    order={order}
+                    paymentInfo={paymentInfo}
+                    paymentLoading={paymentLoading}
+                    paying={paying}
+                    verifying={verifying}
+                    checkoutDismissed={checkoutDismissed}
+                    paymentNotice={paymentNotice}
+                    onPayNow={() => void handlePayNow()}
+                    onRefreshStatus={() => void loadPaymentInfo(buyerToken)}
+                  />
                 )}
 
                 {/* Immutable Price Snapshot Line Items */}

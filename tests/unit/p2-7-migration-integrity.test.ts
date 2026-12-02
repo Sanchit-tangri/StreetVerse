@@ -29,7 +29,7 @@ function run(): void {
   // 1. Authoritative lists uniqueness and expected counts
   {
     assert.equal(new Set(OWNER_NOTIFICATION_EVENT_TYPES).size, OWNER_NOTIFICATION_EVENT_TYPES.length);
-    assert.equal(OWNER_NOTIFICATION_EVENT_TYPES.length, 32);
+    assert.equal(OWNER_NOTIFICATION_EVENT_TYPES.length, 40);
     for (const delEv of [
       'DELIVERY_READY_FOR_PICKUP',
       'DELIVERY_PARTNER_ASSIGNED',
@@ -66,7 +66,7 @@ function run(): void {
         submissionVersion: 1,
         warningId: null,
         ownerSellerAccountId: '00000000-0000-4000-8000-000000000003',
-        recipientRole: eventType.startsWith('ORDER_') || eventType.startsWith('DELIVERY_') ? 'BUYER' : 'OWNER',
+        recipientRole: eventType.startsWith('ORDER_') || eventType.startsWith('DELIVERY_') || eventType.startsWith('PICKUP_') ? 'BUYER' : 'OWNER',
         eventType,
         payload: {
           businessName: 'Demo Kirana',
@@ -123,7 +123,9 @@ function run(): void {
       '011_cart_and_orders.sql',
       '012_merchant_subscriptions.sql',
       '013_order_payments.sql',
-      '014_delivery_simulations.sql'
+      '014_delivery_simulations.sql',
+      '016_phase211_fulfilment_control.sql',
+      '017_phase212_demo_payment_approval.sql'
     ]) {
       const sql = fs.readFileSync(
         path.join(repoRoot, 'packages/database-schemas/merchant-db/migrations', file),

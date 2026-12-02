@@ -34,6 +34,11 @@ import {
   DeliveryDomainError,
   getBuyerOrderDelivery
 } from '../services/deliveries';
+import {
+  FulfilmentDomainError,
+  getBuyerUnpaidStatus,
+  getFulfilmentOptionsWithPricing
+} from '../services/fulfilment';
 import { RazorpayClient, createRazorpayClient } from '../services/razorpayClient';
 import { ManagedRedisClient } from '../db/redis';
 import {
@@ -65,6 +70,13 @@ function handleOrderError(res: Response, err: unknown) {
     });
   }
   if (err instanceof DeliveryDomainError) {
+    return res.status(err.status).json({
+      error: err.message,
+      code: err.code,
+      ...(err.details ? { details: err.details } : {})
+    });
+  }
+  if (err instanceof FulfilmentDomainError) {
     return res.status(err.status).json({
       error: err.message,
       code: err.code,
@@ -159,9 +171,12 @@ export function createBuyerOrderRouter(
 
   async function handleCheckoutPreview(req: AuthenticatedRequest, res: Response, storeId?: string) {
     try {
+      const fulfilmentOption =
+        req.query?.fulfilmentOption ?? (req.body as { fulfilmentOption?: unknown } | undefined)?.fulfilmentOption;
       const preview = await checkoutPreview(pool, {
         buyerId: req.auth!.sub,
-        storeId
+        storeId,
+        fulfilmentOption
       });
       if (preview.hasChanges) {
         return res.status(409).json({
@@ -226,7 +241,8 @@ export function createBuyerOrderRouter(
       });
       const result = await placeOrder(pool, {
         buyerId: req.auth!.sub,
-        input
+        input,
+        expiryPolicyConfig: config
       });
       return res.status(result.idempotentReplay ? 200 : 201).json({
         success: true,
@@ -254,6 +270,22 @@ export function createBuyerOrderRouter(
   });
   router.get('/cart/checkout-preview', (req: AuthenticatedRequest, res: Response) => handleCheckoutPreview(req, res));
   router.post('/cart/checkout-preview', (req: AuthenticatedRequest, res: Response) => handleCheckoutPreview(req, res));
+  router.get('/fulfilment/options', async (_req: AuthenticatedRequest, res: Response) => {
+    try {
+      const options = await getFulfilmentOptionsWithPricing(pool);
+      return res.json({ success: true, options });
+    } catch (err) {
+      return handleOrderError(res, err);
+    }
+  });
+  router.get('/unpaid-policy', async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const policy = await getBuyerUnpaidStatus(pool, config, req.auth!.sub);
+      return res.json({ success: true, policy });
+    } catch (err) {
+      return handleOrderError(res, err);
+    }
+  });
   router.post('/checkout/orders', (req: AuthenticatedRequest, res: Response) => handlePlaceOrder(req, res));
 
   // -------------------------------------------------------------------------

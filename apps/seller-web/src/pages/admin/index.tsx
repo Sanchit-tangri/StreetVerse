@@ -5,10 +5,14 @@ import { useRouter } from 'next/router';
 import {
   BellRing,
   CheckSquare,
+  Clock,
   CreditCard,
   Gavel,
+  IndianRupee,
+  Landmark,
   Package,
   RefreshCw,
+  ShieldCheck,
   Truck
 } from 'lucide-react';
 import { useAdminSession } from '../../hooks/useAdminSession';
@@ -17,7 +21,9 @@ import { AdminPortalHeader } from '../../components/admin/AdminPortalHeader';
 import { AdminOutboxTab } from '../../components/admin/AdminOutboxTab';
 import { AdminCatalogueTab } from '../../components/admin/AdminCatalogueTab';
 import { AdminSubscriptionPlansTab } from '../../components/admin/AdminSubscriptionPlansTab';
+import { AdminFinanceTab } from '../../components/admin/AdminFinanceTab';
 import { AdminDeliveriesTab } from '../../components/admin/AdminDeliveriesTab';
+import { AdminFulfilmentTab } from '../../components/admin/AdminFulfilmentTab';
 import {
   AdminQueueItem,
   AdminStoreWarning,
@@ -25,6 +31,7 @@ import {
   fetchAdminWarningsList,
   hasAdminPermission
 } from '../../utils/adminSession';
+import { fetchAdminFulfilmentQueue } from '../../utils/adminFulfilment';
 import {
   formatCategoryLabel,
   getOnboardingStatusMeta,
@@ -32,7 +39,17 @@ import {
   WARNING_SEVERITY_OPTIONS
 } from '../../utils/onboardingConstants';
 
-type AdminHubTab = 'QUEUE' | 'COMPLIANCE' | 'OUTBOX' | 'CATALOGUE' | 'SUBSCRIPTIONS' | 'DELIVERIES';
+type AdminHubTab =
+  | 'QUEUE'
+  | 'COMPLIANCE'
+  | 'OUTBOX'
+  | 'CATALOGUE'
+  | 'SUBSCRIPTIONS'
+  | 'FINANCE'
+  | 'DELIVERIES'
+  | 'FULFILMENT_APPROVAL'
+  | 'DELIVERY_PRICING'
+  | 'UNPAID_EXPIRED';
 
 const QUEUE_STATUS_TABS: ReadonlyArray<{ value: string; label: string }> = [
   { value: '', label: 'Active Queue' },
@@ -50,6 +67,8 @@ export default function AdminOperationsDashboard() {
   const router = useRouter();
   const session = useAdminSession();
   const [activeTab, setActiveTab] = useState<AdminHubTab>('QUEUE');
+  const [pendingFulfilmentCount, setPendingFulfilmentCount] = useState<number>(0);
+  const initialReviewOrderId = typeof router.query.orderId === 'string' ? router.query.orderId.trim() : '';
 
   useEffect(() => {
     if (!router.isReady) return;
@@ -60,7 +79,11 @@ export default function AdminOperationsDashboard() {
       rawTab === 'OUTBOX' ||
       rawTab === 'CATALOGUE' ||
       rawTab === 'SUBSCRIPTIONS' ||
-      rawTab === 'DELIVERIES'
+      rawTab === 'FINANCE' ||
+      rawTab === 'DELIVERIES' ||
+      rawTab === 'FULFILMENT_APPROVAL' ||
+      rawTab === 'DELIVERY_PRICING' ||
+      rawTab === 'UNPAID_EXPIRED'
     ) {
       setActiveTab(rawTab);
     }
@@ -162,6 +185,26 @@ export default function AdminOperationsDashboard() {
     }
   }, [session.status, activeTab, loadWarnings]);
 
+  useEffect(() => {
+    if (session.status !== 'authenticated' || !session.token || !session.admin) return;
+    if (!hasAdminPermission(session.admin, 'DELIVERY_SIMULATION_MANAGE')) return;
+    let cancelled = false;
+    void fetchAdminFulfilmentQueue({
+      apiUrl: session.apiUrl,
+      token: session.token,
+      section: 'PENDING_APPROVAL',
+      limit: 1,
+      offset: 0
+    }).then((res) => {
+      if (!cancelled && res.ok && res.data?.summary) {
+        setPendingFulfilmentCount(res.data.summary.pendingApprovalCount);
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [session.status, session.apiUrl, session.token, session.admin]);
+
   if (!session.authChecked) {
     return (
       <div className="min-h-screen bg-surface flex items-center justify-center text-sm text-on-surface">
@@ -245,6 +288,14 @@ export default function AdminOperationsDashboard() {
         heading: 'Platform Operations',
         items: [
           {
+            id: 'FULFILMENT_APPROVAL',
+            label: 'Payment & Fulfilment Approval',
+            visible: canManageDeliveries,
+            testId: 'admin-fulfilment-approval-tab',
+            Icon: ShieldCheck,
+            badge: pendingFulfilmentCount > 0 ? pendingFulfilmentCount : undefined
+          },
+          {
             id: 'CATALOGUE',
             label: 'Global Catalogue',
             visible: canReadQueue,
@@ -257,11 +308,32 @@ export default function AdminOperationsDashboard() {
             Icon: CreditCard
           },
           {
+            id: 'FINANCE',
+            label: 'Finance & Settlements',
+            visible: canReadQueue,
+            testId: 'admin-finance-tab',
+            Icon: Landmark
+          },
+          {
             id: 'DELIVERIES',
             label: 'Delivery Operations',
             visible: canManageDeliveries,
             testId: 'admin-deliveries-tab',
             Icon: Truck
+          },
+          {
+            id: 'DELIVERY_PRICING',
+            label: 'Delivery Pricing (Demo)',
+            visible: canManageDeliveries,
+            testId: 'admin-delivery-pricing-tab',
+            Icon: IndianRupee
+          },
+          {
+            id: 'UNPAID_EXPIRED',
+            label: 'Unpaid & Expired Orders',
+            visible: canManageDeliveries,
+            testId: 'admin-unpaid-expired-tab',
+            Icon: Clock
           },
           {
             id: 'OUTBOX',
@@ -288,13 +360,13 @@ export default function AdminOperationsDashboard() {
       <main className="w-full flex-1 py-6">
         <div className="w-full max-w-7xl mx-auto px-4 sm:px-6 flex flex-col lg:flex-row gap-6 items-start">
           {/* Desktop Left Operations Rail & Mobile Scrollable Nav */}
-          <aside className="w-full lg:w-64 shrink-0 lg:sticky lg:top-22 flex flex-col gap-4">
+          <aside className="w-full lg:w-72 shrink-0 lg:sticky lg:top-22 flex flex-col gap-4">
             <nav
               aria-label="Admin sections"
-              className="flex lg:flex-col gap-1.5 bg-surface-container-lowest p-2 rounded-xl border border-outline-variant overflow-x-auto"
+              className="flex lg:flex-col gap-1.5 bg-surface-container-lowest p-2 rounded-xl border border-outline-variant overflow-x-auto lg:overflow-x-visible"
             >
               {navGroups.map((group) => (
-                <div key={group.heading} className="flex lg:flex-col gap-1 lg:mb-2 shrink-0">
+                <div key={group.heading} className="flex lg:flex-col gap-1 lg:mb-2 shrink-0 lg:w-full">
                   <span className="hidden lg:block px-3 py-1.5 text-xs font-semibold text-on-surface-variant">
                     {group.heading}
                   </span>
@@ -309,12 +381,12 @@ export default function AdminOperationsDashboard() {
                           data-testid={testId}
                           aria-current={active ? 'page' : undefined}
                           onClick={() => setActiveTab(id)}
-                          className={`shrink-0 whitespace-nowrap min-h-[42px] px-3 py-2 rounded-lg text-sm transition-colors flex items-center justify-between gap-2 ${active
+                          className={`shrink-0 whitespace-nowrap lg:shrink lg:w-full lg:whitespace-normal text-left leading-snug min-h-[42px] px-3 py-2 rounded-lg text-sm transition-colors flex items-center justify-between gap-2 ${active
                             ? 'bg-primary text-on-primary font-semibold'
                             : 'text-on-surface-variant hover:bg-surface-container-low hover:text-on-surface font-medium'
                             }`}
                         >
-                          <span className="inline-flex items-center gap-2.5">
+                          <span className="inline-flex items-center gap-2.5 min-w-0">
                             <Icon className="w-4 h-4 shrink-0" aria-hidden={true} />
                             <span>{label}</span>
                           </span>
@@ -748,11 +820,51 @@ export default function AdminOperationsDashboard() {
               />
             )}
 
+            {activeTab === 'FINANCE' && canReadQueue && (
+              <AdminFinanceTab
+                apiUrl={session.apiUrl}
+                token={session.token}
+                admin={session.admin}
+                onAuthExpired={session.logout}
+                onOpenFulfilmentApproval={canManageDeliveries ? () => setActiveTab('FULFILMENT_APPROVAL') : undefined}
+              />
+            )}
+
             {activeTab === 'DELIVERIES' && canManageDeliveries && session.admin && session.token && (
               <AdminDeliveriesTab
                 apiUrl={session.apiUrl}
                 token={session.token}
                 admin={session.admin}
+                onAuthExpired={session.logout}
+                onOpenFulfilmentApproval={() => setActiveTab('FULFILMENT_APPROVAL')}
+              />
+            )}
+
+            {activeTab === 'FULFILMENT_APPROVAL' && canManageDeliveries && session.admin && session.token && (
+              <AdminFulfilmentTab
+                mode="APPROVAL"
+                apiUrl={session.apiUrl}
+                token={session.token}
+                initialOrderId={initialReviewOrderId || undefined}
+                onAuthExpired={session.logout}
+                onPendingCountChange={setPendingFulfilmentCount}
+              />
+            )}
+
+            {activeTab === 'DELIVERY_PRICING' && canManageDeliveries && session.admin && session.token && (
+              <AdminFulfilmentTab
+                mode="PRICING"
+                apiUrl={session.apiUrl}
+                token={session.token}
+                onAuthExpired={session.logout}
+              />
+            )}
+
+            {activeTab === 'UNPAID_EXPIRED' && canManageDeliveries && session.admin && session.token && (
+              <AdminFulfilmentTab
+                mode="UNPAID"
+                apiUrl={session.apiUrl}
+                token={session.token}
                 onAuthExpired={session.logout}
               />
             )}

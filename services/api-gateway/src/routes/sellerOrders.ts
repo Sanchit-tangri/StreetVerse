@@ -16,6 +16,11 @@ import {
   getSellerOrderDelivery,
   markOrderReadyForPickup
 } from '../services/deliveries';
+import {
+  confirmStorePickupCollection,
+  FulfilmentDomainError,
+  startOrderPacking
+} from '../services/fulfilment';
 
 function handleSellerOrderError(res: Response, err: unknown) {
   if (err instanceof OrderDomainError) {
@@ -26,6 +31,13 @@ function handleSellerOrderError(res: Response, err: unknown) {
     });
   }
   if (err instanceof DeliveryDomainError) {
+    return res.status(err.status).json({
+      error: err.message,
+      code: err.code,
+      ...(err.details ? { details: err.details } : {})
+    });
+  }
+  if (err instanceof FulfilmentDomainError) {
     return res.status(err.status).json({
       error: err.message,
       code: err.code,
@@ -112,13 +124,51 @@ export function createSellerOrderRouter(pool: StrictPgPool, config: GatewayConfi
     }
   );
 
+  // POST /api/v1/seller/stores/:storeId/orders/:orderId/start-packing
+  router.post(
+    '/:orderId/start-packing',
+    requireOrderManage,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const result = await startOrderPacking(pool, {
+          storeId: req.storeAccess!.storeId,
+          orderId: String(req.params.orderId || '').trim(),
+          actorSellerAccountId: req.auth!.sub
+        }, config);
+        return res.json({ success: true, ...result });
+      } catch (err) {
+        return handleSellerOrderError(res, err);
+      }
+    }
+  );
+
+  // POST /api/v1/seller/stores/:storeId/orders/:orderId/confirm-collection
+  router.post(
+    '/:orderId/confirm-collection',
+    requireOrderManage,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const result = await confirmStorePickupCollection(pool, {
+          storeId: req.storeAccess!.storeId,
+          orderId: String(req.params.orderId || '').trim(),
+          actorSellerAccountId: req.auth!.sub,
+          note: (req.body as { note?: unknown })?.note
+        }, config);
+        return res.json({ success: true, ...result });
+      } catch (err) {
+        return handleSellerOrderError(res, err);
+      }
+    }
+  );
+
   // POST /api/v1/seller/stores/:storeId/orders/:orderId/accept
   router.post('/:orderId/accept', requireOrderManage, async (req: AuthenticatedRequest, res: Response) => {
     try {
       const result = await acceptOrder(pool, {
         storeId: req.storeAccess!.storeId,
         orderId: String(req.params.orderId || '').trim(),
-        actorSellerAccountId: req.auth!.sub
+        actorSellerAccountId: req.auth!.sub,
+        paymentExpiryMinutes: config.orderPaymentExpiryMinutes
       });
       return res.json({ success: true, ...result });
     } catch (err) {

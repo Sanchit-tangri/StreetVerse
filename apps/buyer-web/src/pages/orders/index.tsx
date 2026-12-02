@@ -6,6 +6,8 @@ import {
   BuyerOrder,
   emitBuyerRequireAuth,
   fetchBuyerOrders,
+  formatBuyerFulfilmentStageMeta,
+  formatFulfilmentOptionLabel,
   formatMinorInr,
   formatOrderDateTime,
   formatOrderStatusMeta,
@@ -22,7 +24,8 @@ const ORDER_FILTER_TABS: ReadonlyArray<{ value: OrderStatus | 'ALL'; label: stri
   { value: 'PENDING', label: 'Pending Confirmation' },
   { value: 'ACCEPTED', label: 'Accepted' },
   { value: 'REJECTED', label: 'Rejected' },
-  { value: 'CANCELLED', label: 'Cancelled' }
+  { value: 'CANCELLED', label: 'Cancelled' },
+  { value: 'EXPIRED', label: 'Expired' }
 ];
 
 export default function BuyerOrdersPage() {
@@ -213,8 +216,13 @@ export default function BuyerOrdersPage() {
         ) : (
           <div className="flex flex-col gap-space-md">
             {orders.map((ord) => {
-              const orderMeta = formatOrderStatusMeta(ord.status);
-              const paymentMeta = formatPaymentStatusMeta(ord.paymentStatus, ord.paymentMethod);
+              const stageMeta = formatBuyerFulfilmentStageMeta(ord);
+              const paymentMeta = formatPaymentStatusMeta(
+                ord.paymentStatus,
+                ord.paymentMethod,
+                ord.isDemoPaymentApproved
+              );
+              const fulfilmentLabel = formatFulfilmentOptionLabel(ord.fulfilmentOption);
               return (
                 <article
                   key={ord.id}
@@ -222,11 +230,14 @@ export default function BuyerOrdersPage() {
                 >
                   <div className="flex flex-col gap-1.5 min-w-0">
                     <div className="flex flex-wrap items-center gap-2">
-                      <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${orderMeta.badgeClass}`}>
-                        {orderMeta.label}
+                      <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${stageMeta.badgeClass}`}>
+                        {stageMeta.label}
                       </span>
                       <span className={`px-2.5 py-0.5 rounded-full text-[11px] font-bold ${paymentMeta.badgeClass}`}>
                         {paymentMeta.label}
+                      </span>
+                      <span className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-primary/10 text-primary">
+                        {fulfilmentLabel}
                       </span>
                     </div>
                     <h2 className="font-headline-sm text-headline-sm font-bold text-on-surface truncate">
@@ -249,7 +260,10 @@ export default function BuyerOrdersPage() {
                         {formatMinorInr(ord.totalMinor)}
                       </p>
                       <p className="text-[10px] text-outline">
-                        {ord.paymentMethod} · Delivery fee unconfigured
+                        {ord.paymentMethod} ·{' '}
+                        {ord.deliveryFeeStatus === 'CONFIGURED' && ord.deliveryFeeMinor !== null
+                          ? `Fee ${formatMinorInr(ord.deliveryFeeMinor)}`
+                          : 'Delivery fee unconfigured'}
                       </p>
                     </div>
                     <Link

@@ -306,6 +306,98 @@ export function renderOwnerNotificationContent(event: ClaimedOutboxEvent): Rende
       break;
     }
 
+    case 'ORDER_PAYMENT_REMINDER': {
+      const orderId = typeof payload.orderId === 'string' ? payload.orderId : '';
+      const dueIso = typeof payload.paymentDueAt === 'string' ? payload.paymentDueAt : '';
+      title = `Complete Payment Before Deadline — ${storeName}`;
+      message = `Reminder: your accepted order${orderId ? ` (${orderId.slice(0, 8)})` : ''} at "${storeName}" is still awaiting online payment${dueIso ? ` (deadline: ${dueIso})` : ''}. Complete payment to reserve your order before automatic expiry.`;
+      break;
+    }
+
+    case 'ORDER_PAYMENT_EXPIRED': {
+      const orderId = typeof payload.orderId === 'string' ? payload.orderId : '';
+      if (event.recipientRole === 'OWNER') {
+        title = `Accepted Order Expired (Unpaid) — ${storeName}`;
+        message = `Order${orderId ? ` (${orderId.slice(0, 8)})` : ''} at "${storeName}" expired because online payment was not completed within the deadline. Reserved stock has been released back online.`;
+      } else {
+        title = `Order Cancelled: Payment Deadline Expired — ${storeName}`;
+        message = `Your order${orderId ? ` (${orderId.slice(0, 8)})` : ''} at "${storeName}" expired because payment was not completed in time. Reserved stock has been released.`;
+      }
+      break;
+    }
+
+    case 'DEMO_PAYMENT_APPROVED': {
+      const orderId = typeof payload.orderId === 'string' ? payload.orderId : '';
+      const optionLabel = scrubSensitiveNotificationText(payload.fulfilmentOptionLabel || payload.fulfilmentOption, 40) || 'order';
+      if (event.recipientRole === 'OWNER') {
+        title = `Demo Payment Approved (Awaiting Admin Fulfilment Approval) — ${storeName}`;
+        message = `Admin recorded a demonstration-only manual payment approval for order${orderId ? ` (${orderId.slice(0, 8)})` : ''} (${optionLabel}) at "${storeName}". No real money was received; packing unlocks after Admin approves fulfilment.`;
+      } else {
+        title = `Demo Payment Approved — ${storeName}`;
+        message = `Admin recorded a demonstration-only payment approval for your order${orderId ? ` (${orderId.slice(0, 8)})` : ''} (${optionLabel}) at "${storeName}". This is a non-monetary demo approval now awaiting final Admin fulfilment approval.`;
+      }
+      break;
+    }
+
+    case 'ORDER_FULFILMENT_APPROVED': {
+      const orderId = typeof payload.orderId === 'string' ? payload.orderId : '';
+      const optionLabel = scrubSensitiveNotificationText(payload.fulfilmentOptionLabel || payload.fulfilmentOption, 40) || 'Fulfilment';
+      if (event.recipientRole === 'OWNER') {
+        title = `Order Approved for Fulfilment — ${storeName}`;
+        message = `Admin verified payment and approved order${orderId ? ` (${orderId.slice(0, 8)})` : ''} (${optionLabel}) for packing at "${storeName}". You can now start packing this order.`;
+      } else {
+        title = `Fulfilment Approved — ${storeName}`;
+        message = `Your paid order${orderId ? ` (${orderId.slice(0, 8)})` : ''} (${optionLabel}) at "${storeName}" passed verification and is cleared for store packing.`;
+      }
+      break;
+    }
+
+    case 'ORDER_FULFILMENT_REJECTED': {
+      const orderId = typeof payload.orderId === 'string' ? payload.orderId : '';
+      const isDemoOrder = payload.isDemoOrder === true;
+      if (event.recipientRole === 'OWNER') {
+        title = `Fulfilment Rejected by Admin — ${storeName}`;
+        message = isDemoOrder
+          ? `Demo-approved order${orderId ? ` (${orderId.slice(0, 8)})` : ''} for "${storeName}" was rejected during fulfilment review.${reason ? ` Reason: ${reason}` : ''} Reserved stock has been released back online (no real payment refund required).`
+          : `Paid order${orderId ? ` (${orderId.slice(0, 8)})` : ''} for "${storeName}" was rejected during fulfilment review.${reason ? ` Reason: ${reason}` : ''} Refund review/initiation has been triggered and stock reservations released.`;
+      } else {
+        title = isDemoOrder
+          ? `Demo Order Fulfilment Rejected — ${storeName}`
+          : `Order Fulfilment Rejected & Refund Initiated — ${storeName}`;
+        message = isDemoOrder
+          ? `Your demonstration-approved order${orderId ? ` (${orderId.slice(0, 8)})` : ''} at "${storeName}" was rejected before fulfilment.${reason ? ` Reason: ${reason}` : ''} No real money was charged, and reserved stock has been released.`
+          : `Your order${orderId ? ` (${orderId.slice(0, 8)})` : ''} at "${storeName}" could not proceed after review.${reason ? ` Reason: ${reason}` : ''} A refund workflow has been initiated for your captured payment.`;
+      }
+      break;
+    }
+
+    case 'ORDER_PACKING_STARTED': {
+      const orderId = typeof payload.orderId === 'string' ? payload.orderId : '';
+      const optionLabel = scrubSensitiveNotificationText(payload.fulfilmentOptionLabel || payload.fulfilmentOption, 40) || 'your order';
+      title = `Store Started Packing — ${storeName}`;
+      message = `"${storeName}" has started packing order${orderId ? ` (${orderId.slice(0, 8)})` : ''} for ${optionLabel}.`;
+      break;
+    }
+
+    case 'PICKUP_READY_FOR_COLLECTION': {
+      const orderId = typeof payload.orderId === 'string' ? payload.orderId : '';
+      title = `Ready for Store Pickup — ${storeName}`;
+      message = `Your store pickup order${orderId ? ` (${orderId.slice(0, 8)})` : ''} is packed and ready for collection at "${storeName}".`;
+      break;
+    }
+
+    case 'PICKUP_COLLECTED': {
+      const orderId = typeof payload.orderId === 'string' ? payload.orderId : '';
+      if (event.recipientRole === 'OWNER') {
+        title = `Store Pickup Collected — ${storeName}`;
+        message = `Customer collection for order${orderId ? ` (${orderId.slice(0, 8)})` : ''} at "${storeName}" has been confirmed as collected.`;
+      } else {
+        title = `Order Collected from Store — ${storeName}`;
+        message = `Thank you! Your store pickup order${orderId ? ` (${orderId.slice(0, 8)})` : ''} from "${storeName}" has been marked as collected.`;
+      }
+      break;
+    }
+
     case 'DELIVERY_READY_FOR_PICKUP':
     case 'DELIVERY_PARTNER_ASSIGNED':
     case 'DELIVERY_PICKED_UP':
