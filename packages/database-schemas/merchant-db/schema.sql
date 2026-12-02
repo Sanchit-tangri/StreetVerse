@@ -5,7 +5,7 @@
 --          slots, vendor UPI VPAs, and sales data.
 -- SECURITY: Zero customer PII stored here.
 --
--- Fresh-install schema: synchronised with migrations up to 014.
+-- Fresh-install schema: synchronised with migrations up to 014, 015 (Marketplace Route & Ledger), 016 (Phase 2.11 Fulfilment Control), and 017 (Phase 2.12 Demo Payment Approval).
 -- ========================================================
 
 CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
@@ -696,6 +696,14 @@ CREATE TABLE IF NOT EXISTS owner_notification_events (
                                              'ORDER_CANCELLED',
                                              'ORDER_PAYMENT_CAPTURED',
                                              'ORDER_PAYMENT_FAILED',
+                                             'ORDER_PAYMENT_REMINDER',
+                                             'ORDER_PAYMENT_EXPIRED',
+                                             'DEMO_PAYMENT_APPROVED',
+                                             'ORDER_FULFILMENT_APPROVED',
+                                             'ORDER_FULFILMENT_REJECTED',
+                                             'ORDER_PACKING_STARTED',
+                                             'PICKUP_READY_FOR_COLLECTION',
+                                             'PICKUP_COLLECTED',
                                              'DELIVERY_READY_FOR_PICKUP',
                                              'DELIVERY_PARTNER_ASSIGNED',
                                              'DELIVERY_PICKED_UP',
@@ -1168,13 +1176,40 @@ CREATE TABLE IF NOT EXISTS buyer_orders (
     payment_method                 VARCHAR(8)   NOT NULL CHECK (payment_method IN ('UPI', 'COD')),
     payment_status                 VARCHAR(16)  NOT NULL DEFAULT 'PENDING'
                                    CHECK (payment_status IN ('PENDING', 'COMPLETED', 'FAILED')),
-    status                         VARCHAR(16)  NOT NULL DEFAULT 'PENDING'
-                                   CHECK (status IN ('PENDING', 'ACCEPTED', 'REJECTED', 'CANCELLED')),
+    status                         VARCHAR(16)  NOT NULL DEFAULT 'PENDING',
+    CONSTRAINT chk_buyer_orders_status CHECK (status IN ('PENDING', 'ACCEPTED', 'REJECTED', 'CANCELLED', 'EXPIRED')),
     subtotal_minor                 INT          NOT NULL DEFAULT 0 CHECK (subtotal_minor >= 0),
     delivery_fee_status            VARCHAR(24)  NOT NULL DEFAULT 'UNCONFIGURED'
                                    CHECK (delivery_fee_status IN ('UNCONFIGURED', 'CONFIGURED')),
     delivery_fee_minor             INT          NULL CHECK (delivery_fee_minor IS NULL OR delivery_fee_minor >= 0),
     total_minor                    INT          NOT NULL CHECK (total_minor >= 0),
+    fulfilment_option              VARCHAR(24)  NOT NULL DEFAULT 'PRIORITY_DELIVERY',
+    CONSTRAINT chk_buyer_orders_fulfilment_option CHECK (
+        fulfilment_option IN ('PRIORITY_DELIVERY', 'ECO_DELIVERY', 'STORE_PICKUP')
+    ),
+    fulfilment_approval_status     VARCHAR(24)  NOT NULL DEFAULT 'NOT_APPLICABLE',
+    CONSTRAINT chk_buyer_orders_fulfilment_approval_status CHECK (
+        fulfilment_approval_status IN ('NOT_APPLICABLE', 'PENDING_APPROVAL', 'APPROVED', 'REJECTED')
+    ),
+    fulfilment_stage               VARCHAR(32)  NOT NULL DEFAULT 'PLACED',
+    CONSTRAINT chk_buyer_orders_fulfilment_stage CHECK (
+        fulfilment_stage IN (
+            'PLACED',
+            'AWAITING_PAYMENT',
+            'PAID_AWAITING_APPROVAL',
+            'DEMO_PAID_AWAITING_APPROVAL',
+            'APPROVED_FOR_PACKING',
+            'PACKING',
+            'READY_FOR_PICKUP',
+            'OUT_FOR_DELIVERY',
+            'DELIVERED',
+            'READY_FOR_COLLECTION',
+            'COLLECTED',
+            'REJECTED',
+            'CANCELLED',
+            'EXPIRED'
+        )
+    ),
     rejection_reason               TEXT         NULL,
     accepted_by_seller_account_id  UUID         NULL REFERENCES seller_accounts(id) ON DELETE RESTRICT,
     accepted_at                    TIMESTAMPTZ  NULL,
@@ -1182,6 +1217,22 @@ CREATE TABLE IF NOT EXISTS buyer_orders (
     rejected_at                    TIMESTAMPTZ  NULL,
     cancelled_at                   TIMESTAMPTZ  NULL,
     payment_captured_at            TIMESTAMPTZ  NULL,
+    payment_due_at                 TIMESTAMPTZ  NULL,
+    payment_reminder_sent_at       TIMESTAMPTZ  NULL,
+    payment_expired_at             TIMESTAMPTZ  NULL,
+    expiry_locked_by               VARCHAR(120) NULL,
+    expiry_lease_expires_at        TIMESTAMPTZ  NULL,
+    packing_started_at             TIMESTAMPTZ  NULL,
+    packing_started_by             UUID         NULL REFERENCES seller_accounts(id) ON DELETE RESTRICT,
+    ready_for_collection_at        TIMESTAMPTZ  NULL,
+    collected_at                   TIMESTAMPTZ  NULL,
+    collected_confirmed_by         UUID         NULL REFERENCES seller_accounts(id) ON DELETE RESTRICT,
+    fulfilment_approved_at         TIMESTAMPTZ  NULL,
+    fulfilment_approved_by         UUID         NULL REFERENCES admin_accounts(id) ON DELETE RESTRICT,
+    fulfilment_rejected_at         TIMESTAMPTZ  NULL,
+    fulfilment_rejected_by         UUID         NULL REFERENCES admin_accounts(id) ON DELETE RESTRICT,
+    fulfilment_rejection_reason    TEXT         NULL,
+    late_capture_reconciliation_required BOOLEAN NOT NULL DEFAULT false,
     idempotency_key                VARCHAR(128) NULL CHECK (idempotency_key IS NULL OR char_length(btrim(idempotency_key)) >= 1),
     placed_at                      TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
     updated_at                     TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -1204,6 +1255,16 @@ CREATE INDEX IF NOT EXISTS idx_buyer_orders_buyer_status
 
 CREATE INDEX IF NOT EXISTS idx_buyer_orders_store_status
     ON buyer_orders (store_id, status, placed_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_buyer_orders_payment_expiry
+    ON buyer_orders (status, payment_method, payment_status, payment_due_at)
+    WHERE status = 'ACCEPTED' AND payment_method = 'UPI' AND payment_status = 'PENDING' AND payment_due_at IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_buyer_orders_fulfilment_approval
+    ON buyer_orders (fulfilment_approval_status, payment_status, placed_at ASC);
+
+CREATE INDEX IF NOT EXISTS idx_buyer_orders_fulfilment_option_stage
+    ON buyer_orders (fulfilment_option, fulfilment_stage, updated_at DESC);
 
 -- 30. Order Items
 CREATE TABLE IF NOT EXISTS buyer_order_items (
@@ -1809,3 +1870,510 @@ DROP TRIGGER IF EXISTS trg_delivery_simulation_event_immutable ON delivery_simul
 CREATE TRIGGER trg_delivery_simulation_event_immutable
     BEFORE UPDATE OR DELETE ON delivery_simulation_events
     FOR EACH ROW EXECUTE FUNCTION guard_delivery_simulation_event_mutation();
+
+-- =========================================================
+-- 46. Marketplace Route & Financial Ledger (015)
+-- =========================================================
+CREATE TABLE IF NOT EXISTS seller_payout_accounts (
+    id                            UUID         PRIMARY KEY DEFAULT uuid_generate_v4(),
+    merchant_id                   UUID         NOT NULL REFERENCES merchants(id) ON DELETE RESTRICT,
+    provider                      VARCHAR(24)  NOT NULL DEFAULT 'RAZORPAY'
+                                  CHECK (provider IN ('RAZORPAY')),
+    provider_env                  VARCHAR(8)   NOT NULL CHECK (provider_env IN ('test', 'live')),
+    razorpay_account_id           VARCHAR(80)  NULL,
+    razorpay_stakeholder_id       VARCHAR(80)  NULL,
+    razorpay_product_id           VARCHAR(80)  NULL,
+    reference_id                  VARCHAR(120) NOT NULL CHECK (char_length(btrim(reference_id)) >= 4),
+    legal_business_name           VARCHAR(200) NOT NULL,
+    business_type                 VARCHAR(64)  NOT NULL,
+    contact_name                  VARCHAR(150) NOT NULL,
+    contact_email                 VARCHAR(255) NOT NULL,
+    contact_phone                 VARCHAR(24)  NOT NULL,
+    beneficiary_name              VARCHAR(150) NULL,
+    bank_ifsc_prefix              VARCHAR(16)  NULL,
+    bank_account_last4            VARCHAR(8)   NULL,
+    legal_pan_last4               VARCHAR(8)   NULL,
+    onboarding_mode               VARCHAR(32)  NOT NULL DEFAULT 'DASHBOARD_MANUAL'
+                                  CHECK (onboarding_mode IN ('DASHBOARD_MANUAL', 'ROUTE_V2_API')),
+    verification_source           VARCHAR(40)  NOT NULL DEFAULT 'NONE'
+                                  CHECK (verification_source IN (
+                                      'NONE',
+                                      'RAZORPAY_API',
+                                      'RAZORPAY_WEBHOOK',
+                                      'ADMIN_DASHBOARD_CONFIRMATION'
+                                  )),
+    onboarding_status             VARCHAR(32)  NOT NULL DEFAULT 'NOT_STARTED'
+                                  CHECK (onboarding_status IN (
+                                      'NOT_STARTED',
+                                      'DRAFT',
+                                      'PENDING_DASHBOARD_CREATION',
+                                      'SUBMITTED',
+                                      'UNDER_REVIEW',
+                                      'NEEDS_CLARIFICATION',
+                                      'ACTIVATED',
+                                      'SUSPENDED',
+                                      'FAILED'
+                                  )),
+    activation_status             VARCHAR(32)  NOT NULL DEFAULT 'INACTIVE'
+                                  CHECK (activation_status IN (
+                                      'INACTIVE',
+                                      'PENDING_KYC',
+                                      'ACTIVATED',
+                                      'SUSPENDED',
+                                      'DISABLED'
+                                  )),
+    clarification_reason          TEXT         NULL,
+    provider_payload_summary      JSONB        NOT NULL DEFAULT '{}'::jsonb,
+    last_synced_at                TIMESTAMPTZ  NULL,
+    created_by_seller_account_id  UUID         NOT NULL REFERENCES seller_accounts(id) ON DELETE RESTRICT,
+    created_at                    TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at                    TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_seller_payout_account_merchant_env UNIQUE (merchant_id, provider, provider_env),
+    CONSTRAINT uq_seller_payout_reference UNIQUE (provider_env, reference_id)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_seller_payout_rzp_account_id
+    ON seller_payout_accounts (provider_env, razorpay_account_id)
+    WHERE razorpay_account_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_seller_payout_accounts_activation
+    ON seller_payout_accounts (provider_env, activation_status, onboarding_status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS marketplace_settlement_obligations (
+    id                        UUID         PRIMARY KEY DEFAULT uuid_generate_v4(),
+    order_id                  UUID         NOT NULL REFERENCES buyer_orders(id) ON DELETE RESTRICT,
+    merchant_id               UUID         NOT NULL REFERENCES merchants(id) ON DELETE RESTRICT,
+    payment_attempt_id        UUID         NULL REFERENCES order_payment_attempts(id) ON DELETE RESTRICT,
+    provider                  VARCHAR(24)  NOT NULL DEFAULT 'RAZORPAY'
+                              CHECK (provider IN ('RAZORPAY')),
+    provider_env              VARCHAR(8)   NOT NULL CHECK (provider_env IN ('test', 'live')),
+    razorpay_payment_id       VARCHAR(80)  NOT NULL CHECK (char_length(btrim(razorpay_payment_id)) >= 4),
+    currency                  CHAR(3)      NOT NULL DEFAULT 'INR' CHECK (currency = 'INR'),
+    gross_amount_minor        INT          NOT NULL CHECK (gross_amount_minor > 0),
+    commission_status         VARCHAR(24)  NOT NULL DEFAULT 'UNCONFIGURED'
+                              CHECK (commission_status IN ('UNCONFIGURED', 'DISABLED', 'APPLIED')),
+    commission_bps            INT          NOT NULL DEFAULT 0 CHECK (commission_bps >= 0 AND commission_bps <= 10000),
+    platform_commission_minor INT          NOT NULL DEFAULT 0 CHECK (platform_commission_minor >= 0),
+    seller_payable_minor      INT          NOT NULL CHECK (seller_payable_minor >= 0),
+    transferred_amount_minor  INT          NOT NULL DEFAULT 0 CHECK (transferred_amount_minor >= 0),
+    refunded_amount_minor     INT          NOT NULL DEFAULT 0 CHECK (refunded_amount_minor >= 0),
+    reversed_amount_minor     INT          NOT NULL DEFAULT 0 CHECK (reversed_amount_minor >= 0),
+    provider_transfer_fees_minor INT       NOT NULL DEFAULT 0 CHECK (provider_transfer_fees_minor >= 0),
+    provider_transfer_tax_minor  INT       NOT NULL DEFAULT 0 CHECK (provider_transfer_tax_minor >= 0),
+    recipient_settlement_status  VARCHAR(24) NOT NULL DEFAULT 'NOT_STARTED'
+                                 CHECK (recipient_settlement_status IN (
+                                     'NOT_STARTED',
+                                     'PENDING',
+                                     'ON_HOLD',
+                                     'SETTLED'
+                                 )),
+    recipient_settlement_id   VARCHAR(80)  NULL,
+    settlement_status         VARCHAR(32)  NOT NULL DEFAULT 'PENDING_ELIGIBILITY'
+                              CHECK (settlement_status IN (
+                                  'PENDING_ELIGIBILITY',
+                                  'ELIGIBLE',
+                                  'ON_HOLD',
+                                  'TRANSFER_PENDING',
+                                  'TRANSFERRED',
+                                  'PARTIALLY_REFUNDED',
+                                  'REFUNDED_BEFORE_TRANSFER',
+                                  'REFUNDED_AND_REVERSED',
+                                  'RECONCILIATION_REQUIRED',
+                                  'CLAWBACK_REQUIRED',
+                                  'CANCELLED'
+                              )),
+    hold_reason               TEXT         NULL,
+    last_error                TEXT         NULL,
+    eligible_at               TIMESTAMPTZ  NULL,
+    settled_at                TIMESTAMPTZ  NULL,
+    created_at                TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at                TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT fk_marketplace_settlement_order_store FOREIGN KEY (order_id, merchant_id)
+        REFERENCES buyer_orders(id, store_id) ON DELETE RESTRICT,
+    CONSTRAINT uq_marketplace_settlement_order UNIQUE (order_id),
+    CONSTRAINT chk_marketplace_settlement_math CHECK (
+        gross_amount_minor = platform_commission_minor + seller_payable_minor
+        AND (
+            (commission_status IN ('UNCONFIGURED', 'DISABLED')
+             AND platform_commission_minor = 0
+             AND commission_bps = 0)
+            OR commission_status = 'APPLIED'
+        )
+    ),
+    CONSTRAINT chk_marketplace_refund_bounds CHECK (
+        refunded_amount_minor <= gross_amount_minor
+        AND transferred_amount_minor <= seller_payable_minor
+        AND reversed_amount_minor <= transferred_amount_minor
+    )
+);
+
+CREATE INDEX IF NOT EXISTS idx_marketplace_settlement_merchant_status
+    ON marketplace_settlement_obligations (merchant_id, settlement_status, created_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_marketplace_settlement_env_status
+    ON marketplace_settlement_obligations (provider_env, settlement_status, updated_at DESC);
+
+CREATE TABLE IF NOT EXISTS marketplace_transfer_attempts (
+    id                         UUID         PRIMARY KEY DEFAULT uuid_generate_v4(),
+    obligation_id              UUID         NOT NULL REFERENCES marketplace_settlement_obligations(id) ON DELETE RESTRICT,
+    order_id                   UUID         NOT NULL REFERENCES buyer_orders(id) ON DELETE RESTRICT,
+    merchant_id                UUID         NOT NULL REFERENCES merchants(id) ON DELETE RESTRICT,
+    payout_account_id          UUID         NOT NULL REFERENCES seller_payout_accounts(id) ON DELETE RESTRICT,
+    provider_env               VARCHAR(8)   NOT NULL CHECK (provider_env IN ('test', 'live')),
+    idempotency_key            VARCHAR(128) NOT NULL CHECK (char_length(btrim(idempotency_key)) >= 8),
+    razorpay_payment_id        VARCHAR(80)  NOT NULL,
+    razorpay_account_id        VARCHAR(80)  NOT NULL,
+    razorpay_transfer_id       VARCHAR(80)  NULL,
+    amount_minor               INT          NOT NULL CHECK (amount_minor > 0),
+    currency                   CHAR(3)      NOT NULL DEFAULT 'INR' CHECK (currency = 'INR'),
+    status                     VARCHAR(32)  NOT NULL DEFAULT 'PENDING'
+                               CHECK (status IN (
+                                   'CREATED',
+                                   'PENDING',
+                                   'PROCESSED',
+                                   'FAILED',
+                                   'REVERSED',
+                                   'PARTIALLY_REVERSED',
+                                   'RECONCILIATION_REQUIRED'
+                               )),
+    settlement_status_provider VARCHAR(40)  NULL,
+    recipient_settlement_id    VARCHAR(80)  NULL,
+    provider_fees_minor        INT          NOT NULL DEFAULT 0 CHECK (provider_fees_minor >= 0),
+    provider_tax_minor         INT          NOT NULL DEFAULT 0 CHECK (provider_tax_minor >= 0),
+    on_hold                    BOOLEAN      NOT NULL DEFAULT false,
+    on_hold_until              BIGINT       NULL,
+    failure_code               VARCHAR(80)  NULL,
+    failure_reason             TEXT         NULL,
+    provider_payload_summary   JSONB        NOT NULL DEFAULT '{}'::jsonb,
+    initiated_by_actor_type    VARCHAR(16)  NOT NULL DEFAULT 'ADMIN'
+                               CHECK (initiated_by_actor_type IN ('ADMIN', 'SELLER', 'SYSTEM')),
+    initiated_by_actor_id      UUID         NULL,
+    processed_at               TIMESTAMPTZ  NULL,
+    created_at                 TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at                 TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_marketplace_transfer_idempotency UNIQUE (obligation_id, idempotency_key)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_marketplace_transfer_one_active
+    ON marketplace_transfer_attempts (obligation_id)
+    WHERE status IN ('CREATED', 'PENDING', 'PROCESSED', 'PARTIALLY_REVERSED', 'RECONCILIATION_REQUIRED');
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_marketplace_transfer_provider_id
+    ON marketplace_transfer_attempts (provider_env, razorpay_transfer_id)
+    WHERE razorpay_transfer_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_marketplace_transfer_merchant_created
+    ON marketplace_transfer_attempts (merchant_id, created_at DESC, id DESC);
+
+CREATE TABLE IF NOT EXISTS marketplace_refunds (
+    id                      UUID         PRIMARY KEY DEFAULT uuid_generate_v4(),
+    order_id                UUID         NOT NULL REFERENCES buyer_orders(id) ON DELETE RESTRICT,
+    obligation_id           UUID         NOT NULL REFERENCES marketplace_settlement_obligations(id) ON DELETE RESTRICT,
+    merchant_id             UUID         NOT NULL REFERENCES merchants(id) ON DELETE RESTRICT,
+    provider_env            VARCHAR(8)   NOT NULL CHECK (provider_env IN ('test', 'live')),
+    idempotency_key         VARCHAR(128) NOT NULL CHECK (char_length(btrim(idempotency_key)) >= 8),
+    razorpay_payment_id     VARCHAR(80)  NOT NULL,
+    razorpay_refund_id      VARCHAR(80)  NULL,
+    amount_minor            INT          NOT NULL CHECK (amount_minor > 0),
+    currency                CHAR(3)      NOT NULL DEFAULT 'INR' CHECK (currency = 'INR'),
+    reason                  TEXT         NOT NULL CHECK (char_length(btrim(reason)) >= 3),
+    refund_status           VARCHAR(32)  NOT NULL DEFAULT 'PENDING'
+                            CHECK (refund_status IN (
+                                'PENDING',
+                                'PROCESSED',
+                                'FAILED',
+                                'RECONCILIATION_REQUIRED'
+                            )),
+    reversal_required       BOOLEAN      NOT NULL DEFAULT false,
+    reversal_status         VARCHAR(32)  NOT NULL DEFAULT 'NOT_REQUIRED'
+                            CHECK (reversal_status IN (
+                                'NOT_REQUIRED',
+                                'PENDING',
+                                'PROCESSED',
+                                'FAILED',
+                                'RECONCILIATION_REQUIRED',
+                                'CLAWBACK_REQUIRED'
+                            )),
+    razorpay_reversal_id    VARCHAR(80)  NULL,
+    reversal_amount_minor   INT          NOT NULL DEFAULT 0 CHECK (reversal_amount_minor >= 0),
+    failure_code            VARCHAR(80)  NULL,
+    failure_reason          TEXT         NULL,
+    initiated_by_actor_type VARCHAR(16)  NOT NULL CHECK (initiated_by_actor_type IN ('ADMIN', 'SELLER', 'SYSTEM')),
+    initiated_by_actor_id   UUID         NULL,
+    provider_payload_summary JSONB       NOT NULL DEFAULT '{}'::jsonb,
+    processed_at            TIMESTAMPTZ  NULL,
+    created_at              TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at              TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_marketplace_refund_idempotency UNIQUE (order_id, idempotency_key)
+);
+
+CREATE UNIQUE INDEX IF NOT EXISTS uq_marketplace_refund_provider_id
+    ON marketplace_refunds (provider_env, razorpay_refund_id)
+    WHERE razorpay_refund_id IS NOT NULL;
+
+CREATE INDEX IF NOT EXISTS idx_marketplace_refunds_order_created
+    ON marketplace_refunds (order_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS financial_ledger_entries (
+    id                  UUID         PRIMARY KEY DEFAULT uuid_generate_v4(),
+    provider_env        VARCHAR(8)   NOT NULL CHECK (provider_env IN ('test', 'live')),
+    merchant_id         UUID         NOT NULL REFERENCES merchants(id) ON DELETE RESTRICT,
+    order_id            UUID         NULL REFERENCES buyer_orders(id) ON DELETE RESTRICT,
+    obligation_id       UUID         NULL REFERENCES marketplace_settlement_obligations(id) ON DELETE RESTRICT,
+    transfer_attempt_id UUID         NULL REFERENCES marketplace_transfer_attempts(id) ON DELETE RESTRICT,
+    refund_id           UUID         NULL REFERENCES marketplace_refunds(id) ON DELETE RESTRICT,
+    entry_type          VARCHAR(40)  NOT NULL CHECK (entry_type IN (
+                            'PAYMENT_CAPTURED',
+                            'SELLER_PAYABLE_RECORDED',
+                            'TRANSFER_INITIATED',
+                            'TRANSFER_PROCESSED',
+                            'TRANSFER_BANK_SETTLED',
+                            'TRANSFER_FAILED',
+                            'TRANSFER_REVERSAL_INITIATED',
+                            'TRANSFER_REVERSED',
+                            'TRANSFER_REVERSAL_FAILED',
+                            'REFUND_INITIATED',
+                            'REFUND_PROCESSED',
+                            'REFUND_FAILED',
+                            'RECONCILIATION_FLAGGED',
+                            'CLAWBACK_REQUIRED'
+                        )),
+    direction           VARCHAR(8)   NOT NULL CHECK (direction IN ('CREDIT', 'DEBIT', 'INFO')),
+    amount_minor        INT          NOT NULL CHECK (amount_minor >= 0),
+    currency            CHAR(3)      NOT NULL DEFAULT 'INR' CHECK (currency = 'INR'),
+    reference_code      VARCHAR(120) NULL,
+    notes               TEXT         NULL,
+    metadata            JSONB        NOT NULL DEFAULT '{}'::jsonb,
+    created_at          TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE INDEX IF NOT EXISTS idx_financial_ledger_merchant_created
+    ON financial_ledger_entries (merchant_id, created_at DESC, id DESC);
+
+CREATE INDEX IF NOT EXISTS idx_financial_ledger_obligation
+    ON financial_ledger_entries (obligation_id, created_at ASC)
+    WHERE obligation_id IS NOT NULL;
+
+CREATE OR REPLACE FUNCTION guard_financial_ledger_immutable()
+RETURNS TRIGGER AS $$
+BEGIN
+    IF TG_OP = 'DELETE' THEN
+        RAISE EXCEPTION 'Financial ledger entries are append-only and cannot be deleted.'
+            USING ERRCODE = '23514';
+    END IF;
+
+    RAISE EXCEPTION 'Financial ledger entries are append-only and cannot be modified.'
+        USING ERRCODE = '23514';
+
+    RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_financial_ledger_immutable ON financial_ledger_entries;
+CREATE TRIGGER trg_financial_ledger_immutable
+    BEFORE UPDATE OR DELETE ON financial_ledger_entries
+    FOR EACH ROW EXECUTE FUNCTION guard_financial_ledger_immutable();
+
+CREATE TABLE IF NOT EXISTS route_webhook_events (
+    id                  UUID         PRIMARY KEY DEFAULT uuid_generate_v4(),
+    provider_env        VARCHAR(8)   NOT NULL CHECK (provider_env IN ('test', 'live')),
+    razorpay_event_id   VARCHAR(120) NOT NULL CHECK (char_length(btrim(razorpay_event_id)) >= 1),
+    event_name          VARCHAR(80)  NOT NULL,
+    entity_id           VARCHAR(80)  NULL,
+    entity_account_id   VARCHAR(80)  NULL,
+    event_created_at    BIGINT       NULL,
+    verified_payload    JSONB        NOT NULL,
+    signature_verified  BOOLEAN      NOT NULL DEFAULT true CHECK (signature_verified = true),
+    processing_status   VARCHAR(24)  NOT NULL DEFAULT 'PENDING'
+                        CHECK (processing_status IN (
+                            'PENDING',
+                            'PROCESSING',
+                            'RETRYING',
+                            'PROCESSED',
+                            'IGNORED_UNKNOWN',
+                            'TERMINAL_FAILED'
+                        )),
+    processing_attempts INT          NOT NULL DEFAULT 0 CHECK (processing_attempts >= 0),
+    max_attempts        INT          NOT NULL DEFAULT 5 CHECK (max_attempts >= 1),
+    locked_by           VARCHAR(100) NULL,
+    lease_expires_at    TIMESTAMPTZ  NULL,
+    next_attempt_at     TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    last_error          TEXT         NULL,
+    received_at         TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    processed_at        TIMESTAMPTZ  NULL,
+    updated_at          TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_route_webhook_env_event_id UNIQUE (provider_env, razorpay_event_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_route_webhook_worker_queue
+    ON route_webhook_events (processing_status, next_attempt_at ASC, received_at ASC, id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_route_webhook_entity
+    ON route_webhook_events (provider_env, entity_id)
+    WHERE entity_id IS NOT NULL;
+
+-- 47. Phase 2.11 Fulfilment Control, Demo Delivery Pricing & Expiry Tracking (016)
+CREATE TABLE IF NOT EXISTS demo_fulfilment_pricing (
+    fulfilment_option   VARCHAR(24) PRIMARY KEY,
+    fee_status          VARCHAR(24) NOT NULL DEFAULT 'UNCONFIGURED',
+    fee_minor           INT         NULL,
+    updated_by_admin_id UUID        NULL REFERENCES admin_accounts(id) ON DELETE RESTRICT,
+    note                TEXT        NULL,
+    created_at          TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at          TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT chk_demo_fulfilment_pricing_option
+        CHECK (fulfilment_option IN ('PRIORITY_DELIVERY', 'ECO_DELIVERY', 'STORE_PICKUP')),
+    CONSTRAINT chk_demo_fulfilment_pricing_fee_status
+        CHECK (fee_status IN ('UNCONFIGURED', 'CONFIGURED')),
+    CONSTRAINT chk_demo_fulfilment_pricing_fee_minor
+        CHECK (fee_minor IS NULL OR fee_minor >= 0),
+    CONSTRAINT chk_demo_fulfilment_pricing_consistency CHECK (
+        (fee_status = 'UNCONFIGURED' AND fee_minor IS NULL)
+        OR (fee_status = 'CONFIGURED' AND fee_minor IS NOT NULL)
+    )
+);
+
+INSERT INTO demo_fulfilment_pricing (fulfilment_option, fee_status, fee_minor, note)
+VALUES
+    ('PRIORITY_DELIVERY', 'UNCONFIGURED', NULL, 'Awaiting explicit demo configuration by Admin.'),
+    ('ECO_DELIVERY', 'UNCONFIGURED', NULL, 'Awaiting explicit demo configuration by Admin.'),
+    ('STORE_PICKUP', 'UNCONFIGURED', NULL, 'Awaiting explicit demo configuration by Admin.')
+ON CONFLICT (fulfilment_option) DO NOTHING;
+
+CREATE TABLE IF NOT EXISTS demo_fulfilment_pricing_audit (
+    id                  UUID        PRIMARY KEY DEFAULT uuid_generate_v4(),
+    fulfilment_option   VARCHAR(24) NOT NULL REFERENCES demo_fulfilment_pricing(fulfilment_option) ON DELETE RESTRICT,
+    previous_fee_status VARCHAR(24) NOT NULL,
+    previous_fee_minor  INT         NULL,
+    new_fee_status      VARCHAR(24) NOT NULL,
+    new_fee_minor       INT         NULL,
+    changed_by_admin_id UUID        NOT NULL REFERENCES admin_accounts(id) ON DELETE RESTRICT,
+    reason              TEXT        NULL,
+    changed_at          TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT chk_demo_pricing_audit_new_status
+        CHECK (new_fee_status IN ('UNCONFIGURED', 'CONFIGURED')),
+    CONSTRAINT chk_demo_pricing_audit_new_fee_minor
+        CHECK (new_fee_minor IS NULL OR new_fee_minor >= 0)
+);
+
+CREATE INDEX IF NOT EXISTS idx_demo_fulfilment_pricing_audit_option
+    ON demo_fulfilment_pricing_audit (fulfilment_option, changed_at DESC, id DESC);
+
+CREATE OR REPLACE FUNCTION guard_demo_fulfilment_pricing_audit_immutable()
+RETURNS TRIGGER AS $$
+BEGIN
+    RAISE EXCEPTION 'Demo fulfilment pricing audit log is append-only and immutable.'
+        USING ERRCODE = '23514';
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_demo_fulfilment_pricing_audit_immutable ON demo_fulfilment_pricing_audit;
+CREATE TRIGGER trg_demo_fulfilment_pricing_audit_immutable
+    BEFORE UPDATE OR DELETE ON demo_fulfilment_pricing_audit
+    FOR EACH ROW EXECUTE FUNCTION guard_demo_fulfilment_pricing_audit_immutable();
+
+CREATE TABLE IF NOT EXISTS order_fulfilment_audit (
+    id                       UUID        PRIMARY KEY DEFAULT uuid_generate_v4(),
+    order_id                 UUID        NOT NULL REFERENCES buyer_orders(id) ON DELETE RESTRICT,
+    action                   VARCHAR(40) NOT NULL,
+    previous_stage           VARCHAR(32) NULL,
+    new_stage                VARCHAR(32) NOT NULL,
+    previous_approval_status VARCHAR(24) NULL,
+    new_approval_status      VARCHAR(24) NULL,
+    actor_type               VARCHAR(16) NOT NULL,
+    actor_id                 UUID        NULL,
+    reason                   TEXT        NULL,
+    metadata                 JSONB       NOT NULL DEFAULT '{}'::jsonb,
+    created_at               TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT chk_order_fulfilment_audit_actor_type
+        CHECK (actor_type IN ('ADMIN', 'SELLER', 'BUYER', 'SYSTEM'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_order_fulfilment_audit_order
+    ON order_fulfilment_audit (order_id, created_at ASC, id ASC);
+
+CREATE OR REPLACE FUNCTION guard_order_fulfilment_audit_immutable()
+RETURNS TRIGGER AS $$
+BEGIN
+    RAISE EXCEPTION 'Order fulfilment audit records are append-only and immutable.'
+        USING ERRCODE = '23514';
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_order_fulfilment_audit_immutable ON order_fulfilment_audit;
+CREATE TRIGGER trg_order_fulfilment_audit_immutable
+    BEFORE UPDATE OR DELETE ON order_fulfilment_audit
+    FOR EACH ROW EXECUTE FUNCTION guard_order_fulfilment_audit_immutable();
+
+CREATE TABLE IF NOT EXISTS buyer_unpaid_expiry_events (
+    id                                   UUID         PRIMARY KEY DEFAULT uuid_generate_v4(),
+    order_id                             UUID         NOT NULL REFERENCES buyer_orders(id) ON DELETE RESTRICT,
+    buyer_id                             UUID         NOT NULL,
+    store_id                             UUID         NOT NULL REFERENCES merchants(id) ON DELETE RESTRICT,
+    payment_due_at                       TIMESTAMPTZ  NOT NULL,
+    expired_at                           TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    reservation_released                 BOOLEAN      NOT NULL DEFAULT true,
+    late_capture_reconciliation_required BOOLEAN      NOT NULL DEFAULT false,
+    worker_id                            VARCHAR(120) NULL,
+    metadata                             JSONB        NOT NULL DEFAULT '{}'::jsonb,
+    CONSTRAINT uq_buyer_unpaid_expiry_order UNIQUE (order_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_buyer_unpaid_expiry_buyer
+    ON buyer_unpaid_expiry_events (buyer_id, expired_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_buyer_unpaid_expiry_expired
+    ON buyer_unpaid_expiry_events (expired_at DESC);
+
+CREATE TABLE IF NOT EXISTS buyer_unpaid_order_policies (
+    buyer_id                        UUID        PRIMARY KEY,
+    expired_unpaid_count            INT         NOT NULL DEFAULT 0,
+    last_expired_at                 TIMESTAMPTZ NULL,
+    soft_restricted                 BOOLEAN     NOT NULL DEFAULT false,
+    restriction_reason              TEXT        NULL,
+    restriction_updated_by_admin_id UUID        NULL REFERENCES admin_accounts(id) ON DELETE RESTRICT,
+    restriction_updated_at          TIMESTAMPTZ NULL,
+    updated_at                      TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT chk_buyer_unpaid_policy_count_nonneg CHECK (expired_unpaid_count >= 0)
+);
+
+-- ========================================================
+-- Phase 2.12: Admin-Controlled Demo Payment Approvals (Migration 017)
+-- ========================================================
+
+CREATE TABLE IF NOT EXISTS demo_order_payment_approvals (
+    id                      UUID        PRIMARY KEY DEFAULT uuid_generate_v4(),
+    order_id                UUID        NOT NULL REFERENCES buyer_orders(id) ON DELETE RESTRICT,
+    approval_mode           VARCHAR(32) NOT NULL,
+    is_demo                 BOOLEAN     NOT NULL DEFAULT true,
+    status                  VARCHAR(24) NOT NULL DEFAULT 'APPROVED',
+    previous_payment_status VARCHAR(24) NOT NULL,
+    approved_by_admin_id    UUID        NOT NULL REFERENCES admin_accounts(id) ON DELETE RESTRICT,
+    reason                  TEXT        NOT NULL,
+    approved_at             TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    metadata                JSONB       NOT NULL DEFAULT '{}'::jsonb,
+    created_at              TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT uq_demo_order_payment_approvals_order UNIQUE (order_id),
+    CONSTRAINT chk_demo_payment_approval_mode CHECK (approval_mode IN ('DEMO_MANUAL')),
+    CONSTRAINT chk_demo_payment_approval_is_demo CHECK (is_demo = true),
+    CONSTRAINT chk_demo_payment_approval_status CHECK (status IN ('APPROVED')),
+    CONSTRAINT chk_demo_payment_approval_reason CHECK (
+        char_length(btrim(reason)) >= 3 AND char_length(btrim(reason)) <= 500
+    )
+);
+
+CREATE INDEX IF NOT EXISTS idx_demo_order_payment_approvals_admin
+    ON demo_order_payment_approvals (approved_by_admin_id, approved_at DESC);
+
+CREATE OR REPLACE FUNCTION guard_demo_order_payment_approvals_immutable()
+RETURNS TRIGGER AS $$
+BEGIN
+    RAISE EXCEPTION 'Demo order payment approval records are append-only and immutable.'
+        USING ERRCODE = '23514';
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_demo_order_payment_approvals_immutable ON demo_order_payment_approvals;
+CREATE TRIGGER trg_demo_order_payment_approvals_immutable
+    BEFORE UPDATE OR DELETE ON demo_order_payment_approvals
+    FOR EACH ROW EXECUTE FUNCTION guard_demo_order_payment_approvals_immutable();

@@ -1,5 +1,12 @@
 import { StrictPgClient, StrictPgPool, withPgTransaction } from '../db/postgres';
 import { UUID_REGEX } from './inventory';
+import {
+  DemoFulfilmentPricingOption,
+  FulfilmentOption,
+  getFulfilmentOptionsWithPricing,
+  parseFulfilmentOption,
+  resolveFulfilmentFeeForOrder
+} from './fulfilment';
 
 // ===========================================================================
 // Phase 2.3A/B: Cart Domain Error
@@ -125,8 +132,10 @@ export interface CheckoutPreviewResult {
   storeName: string;
   lines: CheckoutLineItem[];
   subtotalMinor: number;
-  deliveryFeeStatus: 'UNCONFIGURED';
-  deliveryFeeMinor: null;
+  selectedFulfilmentOption: FulfilmentOption;
+  fulfilmentOptions: DemoFulfilmentPricingOption[];
+  deliveryFeeStatus: 'UNCONFIGURED' | 'CONFIGURED';
+  deliveryFeeMinor: number | null;
   totalMinor: number;
   hasChanges: boolean;
   changesSummary: string[];
@@ -700,10 +709,14 @@ export async function clearCart(
 
 export async function checkoutPreview(
   pool: StrictPgPool,
-  params: { buyerId: string; storeId?: string }
+  params: { buyerId: string; storeId?: string; fulfilmentOption?: unknown }
 ): Promise<CheckoutPreviewResult> {
   const buyerId = parseCartUuid(params.buyerId, 'buyerId');
   const requestedStoreId = params.storeId !== undefined ? parseCartUuid(params.storeId, 'storeId') : null;
+  const selectedFulfilmentOption = parseFulfilmentOption(params.fulfilmentOption, {
+    allowUndefined: true,
+    defaultOption: 'PRIORITY_DELIVERY'
+  });
 
   const cartRes = await pool.query(
     `SELECT c.id, c.store_id, m.business_name AS store_name, m.is_open AS store_is_open,
@@ -847,6 +860,14 @@ export async function checkoutPreview(
   }
 
   const subtotalMinor = lines.reduce((sum, l) => sum + l.currentPriceMinor * l.requestedQty, 0);
+  const [fulfilmentOptions, selectedFee] = await Promise.all([
+    getFulfilmentOptionsWithPricing(pool),
+    resolveFulfilmentFeeForOrder(pool, selectedFulfilmentOption)
+  ]);
+  const totalMinor =
+    selectedFee.feeStatus === 'CONFIGURED' && selectedFee.feeMinor !== null
+      ? subtotalMinor + selectedFee.feeMinor
+      : subtotalMinor;
 
   return {
     cartId: String(cart.id),
@@ -854,9 +875,11 @@ export async function checkoutPreview(
     storeName: String(cart.store_name),
     lines,
     subtotalMinor,
-    deliveryFeeStatus: 'UNCONFIGURED',
-    deliveryFeeMinor: null,
-    totalMinor: subtotalMinor,
+    selectedFulfilmentOption,
+    fulfilmentOptions,
+    deliveryFeeStatus: selectedFee.feeStatus,
+    deliveryFeeMinor: selectedFee.feeMinor,
+    totalMinor,
     hasChanges: changesSummary.length > 0,
     changesSummary
   };

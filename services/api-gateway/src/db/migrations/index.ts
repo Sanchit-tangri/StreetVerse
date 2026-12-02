@@ -30,6 +30,18 @@ import {
   DeliverySimulationsMigrationResult
 } from './deliverySimulationMigration';
 import {
+  applyRouteLedgerMigration,
+  RouteLedgerMigrationResult
+} from './routeLedgerMigration';
+import {
+  applyPhase211FulfilmentMigration,
+  Phase211FulfilmentMigrationResult
+} from './phase211FulfilmentMigration';
+import {
+  applyPhase212DemoPaymentMigration,
+  Phase212DemoPaymentMigrationResult
+} from './phase212DemoPaymentMigration';
+import {
   ensureAuthoritativeNotificationConstraints,
   NotificationConstraintSyncResult
 } from './notificationConstraints';
@@ -46,6 +58,9 @@ export interface MerchantMigrationRunOptions {
   subscriptionsSql?: string;
   orderPaymentsSql?: string;
   deliverySimulationsSql?: string;
+  routeLedgerSql?: string;
+  phase211FulfilmentSql?: string;
+  phase212DemoPaymentSql?: string;
 }
 
 export interface MerchantMigrationRunResult {
@@ -63,6 +78,9 @@ export interface MerchantMigrationRunResult {
   subscriptions012: SubscriptionsMigrationResult;
   orderPayments013: OrderPaymentsMigrationResult;
   deliverySimulations014: DeliverySimulationsMigrationResult;
+  routeLedger015: RouteLedgerMigrationResult;
+  phase211Fulfilment016: Phase211FulfilmentMigrationResult;
+  phase212DemoPayment017: Phase212DemoPaymentMigrationResult;
   notificationConstraints: NotificationConstraintSyncResult;
 }
 
@@ -134,6 +152,15 @@ export async function runMerchantMigrations(
     const deliverySimulations014 = await applyDeliverySimulationsMigration(merchantPool, {
       migrationSql: options.deliverySimulationsSql
     });
+    const routeLedger015 = await applyRouteLedgerMigration(merchantPool, {
+      migrationSql: options.routeLedgerSql
+    });
+    const phase211Fulfilment016 = await applyPhase211FulfilmentMigration(merchantPool, {
+      migrationSql: options.phase211FulfilmentSql
+    });
+    const phase212DemoPayment017 = await applyPhase212DemoPaymentMigration(merchantPool, {
+      migrationSql: options.phase212DemoPaymentSql
+    });
     const notificationConstraints = await ensureAuthoritativeNotificationConstraints(merchantPool);
 
     return {
@@ -151,6 +178,9 @@ export async function runMerchantMigrations(
       subscriptions012,
       orderPayments013,
       deliverySimulations014,
+      routeLedger015,
+      phase211Fulfilment016,
+      phase212DemoPayment017,
       notificationConstraints
     };
   } finally {

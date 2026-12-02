@@ -1,6 +1,11 @@
 import { StrictPgClient, StrictPgPool, withPgTransaction } from '../db/postgres';
 import { GatewayConfig } from '../config/env';
 import { UUID_REGEX } from './inventory';
+import {
+  appendOrderFulfilmentAudit,
+  FulfilmentOption,
+  isOrderClearedByDemoPayment
+} from './fulfilment';
 
 // ===========================================================================
 // Phase 2.4C: Simulated Third-Party Delivery
@@ -88,6 +93,7 @@ export interface DeliverySimulationView {
   exceptionReason: string | null;
   exceptionPreviousStatus: DeliveryStatus | null;
   orderStatus?: string;
+  fulfilmentOption?: FulfilmentOption;
   storeName?: string;
   buyerDisplayName?: string;
   orderTotalMinor?: number;
@@ -223,6 +229,9 @@ function mapDeliveryRow(row: any, includeOrderContext: boolean): DeliverySimulat
     ...(includeOrderContext
       ? {
           orderStatus: row.order_status ? String(row.order_status) : undefined,
+          fulfilmentOption: row.fulfilment_option
+            ? (String(row.fulfilment_option) as FulfilmentOption)
+            : (String(row.service_type) as FulfilmentOption),
           storeName: row.store_name ? String(row.store_name) : undefined,
           buyerDisplayName: buyerName || 'Buyer',
           orderTotalMinor: row.total_minor !== undefined ? Number(row.total_minor) : undefined,
@@ -392,7 +401,7 @@ async function loadDeliveryRow(
   lock: boolean
 ): Promise<any | null> {
   const res = await client.query(
-    `SELECT d.*, o.status AS order_status, o.total_minor, o.placed_at, o.accepted_at,
+    `SELECT d.*, o.status AS order_status, o.fulfilment_option, o.total_minor, o.placed_at, o.accepted_at,
             o.buyer_snapshot, m.business_name AS store_name
      FROM delivery_simulations d
      JOIN buyer_orders o ON o.id = d.order_id
@@ -410,7 +419,7 @@ async function loadOrderDelivery(
   lock: boolean
 ): Promise<any | null> {
   const res = await client.query(
-    `SELECT d.*, o.status AS order_status, o.total_minor, o.placed_at, o.accepted_at,
+    `SELECT d.*, o.status AS order_status, o.fulfilment_option, o.total_minor, o.placed_at, o.accepted_at,
             o.buyer_snapshot, m.business_name AS store_name
      FROM delivery_simulations d
      JOIN buyer_orders o ON o.id = d.order_id
@@ -428,7 +437,7 @@ async function requireBuyerOrderExist(
   lock = false
 ): Promise<any> {
   const res = await client.query(
-    `SELECT id, buyer_id, store_id, status, placed_at, accepted_at
+    `SELECT id, buyer_id, store_id, status, fulfilment_option, placed_at, accepted_at
      FROM buyer_orders
      WHERE id = $1 AND buyer_id = $2
      ${lock ? 'FOR UPDATE' : ''}`,
@@ -446,10 +455,14 @@ async function requireSellerOrderExist(
   lock = false
 ): Promise<any> {
   const res = await client.query(
-    `SELECT id, buyer_id, store_id, status, placed_at, accepted_at
-     FROM buyer_orders
-     WHERE id = $1 AND store_id = $2
-     ${lock ? 'FOR UPDATE' : ''}`,
+    `SELECT o.id, o.buyer_id, o.store_id, o.status, o.payment_status,
+            o.fulfilment_option, o.fulfilment_approval_status, o.fulfilment_stage,
+            o.ready_for_collection_at, o.placed_at, o.accepted_at,
+            m.business_name AS store_name
+     FROM buyer_orders o
+     JOIN merchants m ON m.id = o.store_id
+     WHERE o.id = $1 AND o.store_id = $2
+     ${lock ? 'FOR UPDATE OF o' : ''}`,
     [params.orderId, params.storeId]
   );
   if (res.rows.length === 0) {
@@ -459,15 +472,23 @@ async function requireSellerOrderExist(
 }
 
 // ===========================================================================
-// Seller: mark an accepted order ready for pickup (creates the simulation)
+// Seller: mark an accepted, paid & approved order ready for pickup or collection
 // ===========================================================================
 
 export async function markOrderReadyForPickup(
   pool: StrictPgPool,
-  config: Pick<GatewayConfig, 'deliverySimulationEnabled'>,
+  config: Pick<
+    GatewayConfig,
+    'deliverySimulationEnabled' | 'nodeEnv' | 'demoManualPaymentApprovalEnabled'
+  >,
   params: { storeId: string; orderId: string; actorSellerAccountId: string }
-): Promise<{ delivery: DeliverySimulationView; created: boolean; simulationEnabled: true }> {
-  assertSimulationEnabled(config);
+): Promise<{
+  delivery: DeliverySimulationView | null;
+  orderStage: 'READY_FOR_PICKUP' | 'READY_FOR_COLLECTION' | 'COLLECTED';
+  readyForCollectionAt?: string | null;
+  created: boolean;
+  simulationEnabled: boolean;
+}> {
   const storeId = parseUuid(params.storeId, 'STORE_ID_INVALID', 'storeId');
   const orderId = parseUuid(params.orderId, 'ORDER_NOT_FOUND', 'orderId');
   const actorSellerAccountId = parseUuid(
@@ -483,9 +504,97 @@ export async function markOrderReadyForPickup(
       throw new DeliveryDomainError(
         'ORDER_NOT_ACCEPTED',
         409,
-        `Delivery preparation is only available for accepted orders. Current order status: ${order.status}.`
+        `Delivery or pickup preparation is only available for accepted orders. Current order status: ${order.status}.`
       );
     }
+
+    const demoCleared =
+      order.payment_status !== 'COMPLETED'
+        ? await isOrderClearedByDemoPayment(client, orderId, config)
+        : false;
+    if (order.payment_status !== 'COMPLETED' && !demoCleared) {
+      throw new DeliveryDomainError(
+        'PAYMENT_REQUIRED_BEFORE_READY',
+        409,
+        'Buyer payment (or server-enabled Admin Demo Payment Approval) must be recorded before marking the order ready.'
+      );
+    }
+
+    if (order.fulfilment_approval_status !== 'APPROVED') {
+      throw new DeliveryDomainError(
+        'ADMIN_APPROVAL_REQUIRED_BEFORE_READY',
+        409,
+        'Admin fulfilment approval is required before marking the order ready.'
+      );
+    }
+
+    const fulfilmentOption = (order.fulfilment_option || 'PRIORITY_DELIVERY') as FulfilmentOption;
+
+    // STORE_PICKUP: strictly counter collection, NEVER creates delivery_simulations
+    if (fulfilmentOption === 'STORE_PICKUP') {
+      if (order.fulfilment_stage === 'READY_FOR_COLLECTION' || order.fulfilment_stage === 'COLLECTED') {
+        return {
+          delivery: null,
+          orderStage: order.fulfilment_stage,
+          readyForCollectionAt: toIso(order.ready_for_collection_at),
+          created: false,
+          simulationEnabled: isDeliverySimulationEnabled(config)
+        };
+      }
+
+      if (order.fulfilment_stage !== 'PACKING') {
+        throw new DeliveryDomainError(
+          'PACKING_REQUIRED_BEFORE_READY',
+          409,
+          `Order packing must start before marking Ready for Customer Collection. Current stage: ${order.fulfilment_stage}.`
+        );
+      }
+
+      const updRes = await client.query(
+        `UPDATE buyer_orders
+         SET fulfilment_stage = 'READY_FOR_COLLECTION',
+             ready_for_collection_at = CURRENT_TIMESTAMP,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = $1
+         RETURNING ready_for_collection_at`,
+        [orderId]
+      );
+
+      await appendOrderFulfilmentAudit(client, {
+        orderId,
+        action: 'STORE_PICKUP_READY_FOR_COLLECTION',
+        previousStage: 'PACKING',
+        newStage: 'READY_FOR_COLLECTION',
+        previousApprovalStatus: 'APPROVED',
+        newApprovalStatus: 'APPROVED',
+        actorType: 'SELLER',
+        actorId: actorSellerAccountId
+      });
+
+      await client.query(
+        `INSERT INTO owner_notification_events
+           (merchant_id, event_type, payload, recipient_role, owner_seller_account_id)
+         VALUES ($1, 'PICKUP_READY_FOR_COLLECTION', $2::jsonb, 'BUYER', NULL)`,
+        [
+          storeId,
+          JSON.stringify({
+            orderId,
+            businessName: order.store_name
+          })
+        ]
+      );
+
+      return {
+        delivery: null,
+        orderStage: 'READY_FOR_COLLECTION' as const,
+        readyForCollectionAt: toIso(updRes.rows[0]?.ready_for_collection_at),
+        created: true,
+        simulationEnabled: isDeliverySimulationEnabled(config)
+      };
+    }
+
+    // PRIORITY_DELIVERY / ECO_DELIVERY: requires delivery simulation enabled & packing started
+    assertSimulationEnabled(config);
 
     const existing = await loadOrderDelivery(client, orderId, true);
     if (existing) {
@@ -498,9 +607,18 @@ export async function markOrderReadyForPickup(
       }
       return {
         delivery: await buildDeliveryWithEvents(client, existing, false),
+        orderStage: 'READY_FOR_PICKUP' as const,
         created: false,
         simulationEnabled: true as const
       };
+    }
+
+    if (order.fulfilment_stage !== 'PACKING') {
+      throw new DeliveryDomainError(
+        'PACKING_REQUIRED_BEFORE_READY',
+        409,
+        `Start packing the order before marking it ready for pickup. Current stage: ${order.fulfilment_stage}.`
+      );
     }
 
     const seqRes = await client.query(
@@ -514,9 +632,29 @@ export async function markOrderReadyForPickup(
           assignment_type, status, is_simulation)
        VALUES ($1, $2, $3, $4, $5, $6, 'SIMULATED', 'PARTNER_ASSIGNED', true)
        RETURNING *`,
-      [orderId, storeId, order.buyer_id, DELIVERY_PARTNER_NAME, partnerReference, DELIVERY_SERVICE_TYPE]
+      [orderId, storeId, order.buyer_id, DELIVERY_PARTNER_NAME, partnerReference, fulfilmentOption]
     );
     const delivery = insertRes.rows[0];
+
+    await client.query(
+      `UPDATE buyer_orders
+       SET fulfilment_stage = 'READY_FOR_PICKUP',
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $1`,
+      [orderId]
+    );
+
+    await appendOrderFulfilmentAudit(client, {
+      orderId,
+      action: 'SELLER_READY_FOR_PICKUP',
+      previousStage: 'PACKING',
+      newStage: 'READY_FOR_PICKUP',
+      previousApprovalStatus: 'APPROVED',
+      newApprovalStatus: 'APPROVED',
+      actorType: 'SELLER',
+      actorId: actorSellerAccountId,
+      metadata: { partnerReference, serviceType: fulfilmentOption }
+    });
 
     await insertDeliveryEvent(client, {
       deliveryId: String(delivery.id),
@@ -525,7 +663,7 @@ export async function markOrderReadyForPickup(
       actorType: 'SELLER',
       actorReference: actorSellerAccountId,
       reason: null,
-      metadata: { source: 'SELLER_READY_FOR_PICKUP', simulation: true }
+      metadata: { source: 'SELLER_READY_FOR_PICKUP', serviceType: fulfilmentOption, simulation: true }
     });
 
     const assignedEvent = await insertDeliveryEvent(client, {
@@ -538,6 +676,7 @@ export async function markOrderReadyForPickup(
       metadata: {
         partnerName: DELIVERY_PARTNER_NAME,
         partnerReference,
+        serviceType: fulfilmentOption,
         assignmentType: 'SIMULATED'
       }
     });
@@ -553,10 +692,9 @@ export async function markOrderReadyForPickup(
       partnerReference
     });
 
-    // Record readiness in history without a separate duplicate notification.
-
     return {
       delivery: await buildDeliveryWithEvents(client, delivery, false),
+      orderStage: 'READY_FOR_PICKUP' as const,
       created: true,
       simulationEnabled: true as const
     };
@@ -588,12 +726,9 @@ export async function getBuyerOrderDelivery(
   const orderId = parseUuid(params.orderId, 'ORDER_NOT_FOUND', 'orderId');
 
   // Ownership is enforced regardless of the feature flag; do not leak order existence.
-  const orderRes = await pool.query(
-    `SELECT id, status, placed_at, accepted_at FROM buyer_orders WHERE id = $1 AND buyer_id = $2`,
-    [orderId, buyerId]
-  );
-  if (orderRes.rows.length === 0) {
-    throw new DeliveryDomainError('ORDER_NOT_FOUND', 404, 'Order not found.');
+  const orderRow = await requireBuyerOrderExist(pool, { buyerId, orderId });
+  if (orderRow.fulfilment_option === 'STORE_PICKUP') {
+    return { delivery: null, simulationEnabled: isDeliverySimulationEnabled(config) };
   }
 
   if (!isDeliverySimulationEnabled(config)) {
@@ -601,7 +736,7 @@ export async function getBuyerOrderDelivery(
   }
 
   const res = await pool.query(
-    `SELECT d.*, o.status AS order_status, o.total_minor, o.placed_at, o.accepted_at,
+    `SELECT d.*, o.status AS order_status, o.fulfilment_option, o.total_minor, o.placed_at, o.accepted_at,
             o.buyer_snapshot, m.business_name AS store_name
      FROM delivery_simulations d
      JOIN buyer_orders o ON o.id = d.order_id
@@ -628,11 +763,14 @@ export async function getSellerOrderDelivery(
   const orderId = parseUuid(params.orderId, 'ORDER_NOT_FOUND', 'orderId');
 
   const orderRes = await pool.query(
-    `SELECT id, status, placed_at, accepted_at FROM buyer_orders WHERE id = $1 AND store_id = $2`,
+    `SELECT id, status, fulfilment_option, placed_at, accepted_at FROM buyer_orders WHERE id = $1 AND store_id = $2`,
     [orderId, storeId]
   );
   if (orderRes.rows.length === 0) {
     throw new DeliveryDomainError('ORDER_NOT_FOUND', 404, 'Order not found for this store.');
+  }
+  if (orderRes.rows[0].fulfilment_option === 'STORE_PICKUP') {
+    return { delivery: null, simulationEnabled: isDeliverySimulationEnabled(config) };
   }
 
   if (!isDeliverySimulationEnabled(config)) {
@@ -640,7 +778,7 @@ export async function getSellerOrderDelivery(
   }
 
   const res = await pool.query(
-    `SELECT d.*, o.status AS order_status, o.total_minor, o.placed_at, o.accepted_at,
+    `SELECT d.*, o.status AS order_status, o.fulfilment_option, o.total_minor, o.placed_at, o.accepted_at,
             o.buyer_snapshot, m.business_name AS store_name
      FROM delivery_simulations d
      JOIN buyer_orders o ON o.id = d.order_id
@@ -768,7 +906,7 @@ export async function listAdminDeliveries(
   );
 
   const rowsRes = await pool.query(
-    `SELECT d.*, o.status AS order_status, o.total_minor, o.placed_at, o.accepted_at,
+    `SELECT d.*, o.status AS order_status, o.fulfilment_option, o.total_minor, o.placed_at, o.accepted_at,
             o.buyer_snapshot, m.business_name AS store_name
      FROM delivery_simulations d
      JOIN buyer_orders o ON o.id = d.order_id
@@ -997,6 +1135,33 @@ export async function advanceDeliverySimulation(
       values
     );
     const updated = updateRes.rows[0];
+
+    const stageMap: Record<string, string | null> = {
+      OUT_FOR_DELIVERY: 'OUT_FOR_DELIVERY',
+      DELIVERED: 'DELIVERED',
+      CANCELLED: 'CANCELLED'
+    };
+    const nextOrderStage = stageMap[transition.target] ?? null;
+    if (nextOrderStage) {
+      await client.query(
+        `UPDATE buyer_orders
+         SET fulfilment_stage = $2,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = $1`,
+        [String(row.order_id), nextOrderStage]
+      );
+      await appendOrderFulfilmentAudit(client, {
+        orderId: String(row.order_id),
+        action: `DELIVERY_${transition.target}`,
+        previousStage: null,
+        newStage: nextOrderStage,
+        previousApprovalStatus: 'APPROVED',
+        newApprovalStatus: 'APPROVED',
+        actorType: 'ADMIN',
+        actorId: actorAdminId,
+        reason: note
+      });
+    }
 
     const event = await insertDeliveryEvent(client, {
       deliveryId,

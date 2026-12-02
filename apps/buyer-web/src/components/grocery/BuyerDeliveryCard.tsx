@@ -10,6 +10,7 @@ import {
 export interface BuyerDeliveryCardProps {
   orderStatus: string;
   orderAcceptedAt: string | null;
+  fulfilmentOption?: string | null;
   delivery: BuyerDelivery | null;
   simulationEnabled?: boolean;
   loading: boolean;
@@ -46,12 +47,16 @@ function stepCircleClass(state: DeliveryTimelineStep['state']): string {
 const BuyerDeliveryCard: React.FC<BuyerDeliveryCardProps> = ({
   orderStatus,
   orderAcceptedAt,
+  fulfilmentOption,
   delivery,
   simulationEnabled = true,
   loading,
   error,
   onRefresh
 }) => {
+  if (fulfilmentOption === 'STORE_PICKUP') {
+    return null;
+  }
   if (orderStatus !== 'ACCEPTED' && !delivery) {
     return null;
   }
@@ -150,7 +155,14 @@ const BuyerDeliveryCard: React.FC<BuyerDeliveryCardProps> = ({
               </div>
               <div>
                 <p className="text-[11px] font-semibold text-on-surface-variant">Service</p>
-                <p className="text-on-surface mt-0.5">{delivery.serviceType} · Simulated assignment</p>
+                <p className="text-on-surface mt-0.5">
+                  {delivery.serviceType === 'PRIORITY_DELIVERY'
+                    ? 'Priority Delivery'
+                    : delivery.serviceType === 'ECO_DELIVERY'
+                      ? 'Eco Delivery'
+                      : delivery.serviceType}{' '}
+                  · Simulated assignment
+                </p>
               </div>
             </div>
 

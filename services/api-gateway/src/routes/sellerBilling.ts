@@ -10,11 +10,18 @@ import {
   cancelStoreSubscription,
   createStoreSubscription,
   getStoreSubscriptionOverview,
-  SubscriptionDomainError
+  SubscriptionDomainError,
+  verifyStoreSubscriptionCheckout
 } from '../services/subscriptions';
+import {
+  getSellerPayoutOverview,
+  SettlementDomainError,
+  submitSellerRouteOnboarding,
+  syncSellerRouteAccountStatus
+} from '../services/marketplaceSettlement';
 
 function handleSellerBillingError(res: Response, err: unknown) {
-  if (err instanceof SubscriptionDomainError) {
+  if (err instanceof SubscriptionDomainError || err instanceof SettlementDomainError) {
     return res.status(err.status).json({
       error: err.message,
       code: err.code,
@@ -100,6 +107,42 @@ export function createSellerBillingRouter(
     }
   });
 
+  // POST /api/v1/seller/stores/:storeId/billing/subscriptions/:subscriptionId/verify
+  router.post(
+    '/subscriptions/:subscriptionId/verify',
+    requireStoreOwner,
+    async (req: AuthenticatedRequest, res: Response) => {
+      try {
+        const rl = await checkAndConsumeBillingRateLimit(redisClient, {
+          action: 'verify',
+          storeId: req.storeAccess!.storeId,
+          sellerAccountId: req.auth!.sub
+        });
+        if (!rl.allowed) {
+          res.setHeader('Retry-After', String(rl.retryAfterSeconds));
+          return res.status(429).json({
+            error: 'Too many subscription verification attempts. Please wait before trying again.',
+            code: 'BILLING_RATE_LIMITED',
+            retryAfterSeconds: rl.retryAfterSeconds
+          });
+        }
+
+        const body = (req.body || {}) as Record<string, unknown>;
+        const result = await verifyStoreSubscriptionCheckout(pool, config, client, {
+          storeId: req.storeAccess!.storeId,
+          subscriptionId: String(req.params.subscriptionId || '').trim(),
+          razorpaySubscriptionId:
+            typeof body.razorpaySubscriptionId === 'string' ? body.razorpaySubscriptionId : '',
+          razorpayPaymentId: typeof body.razorpayPaymentId === 'string' ? body.razorpayPaymentId : '',
+          razorpaySignature: typeof body.razorpaySignature === 'string' ? body.razorpaySignature : ''
+        });
+        return res.json({ success: true, ...result });
+      } catch (err) {
+        return handleSellerBillingError(res, err);
+      }
+    }
+  );
+
   // POST /api/v1/seller/stores/:storeId/billing/subscriptions/:subscriptionId/cancel
   router.post(
     '/subscriptions/:subscriptionId/cancel',
@@ -133,6 +176,43 @@ export function createSellerBillingRouter(
       }
     }
   );
+
+  // GET /api/v1/seller/stores/:storeId/billing/payouts
+  // OWNER-only Razorpay Route linked-account status & marketplace settlement ledger
+  router.get('/payouts', requireStoreOwner, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const overview = await getSellerPayoutOverview(pool, config, req.storeAccess!.storeId);
+      return res.json({ success: true, ...overview });
+    } catch (err) {
+      return handleSellerBillingError(res, err);
+    }
+  });
+
+  // POST /api/v1/seller/stores/:storeId/billing/payouts/onboarding
+  router.post('/payouts/onboarding', requireStoreOwner, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const payoutAccount = await submitSellerRouteOnboarding(pool, config, client, {
+        storeId: req.storeAccess!.storeId,
+        sellerAccountId: req.auth!.sub,
+        body: (req.body || {}) as Record<string, unknown>
+      });
+      return res.status(200).json({ success: true, payoutAccount });
+    } catch (err) {
+      return handleSellerBillingError(res, err);
+    }
+  });
+
+  // POST /api/v1/seller/stores/:storeId/billing/payouts/sync
+  router.post('/payouts/sync', requireStoreOwner, async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const payoutAccount = await syncSellerRouteAccountStatus(pool, config, client, {
+        storeId: req.storeAccess!.storeId
+      });
+      return res.json({ success: true, payoutAccount });
+    } catch (err) {
+      return handleSellerBillingError(res, err);
+    }
+  });
 
   return router;
 }

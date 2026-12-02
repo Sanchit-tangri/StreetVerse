@@ -21,9 +21,26 @@ import { requestSellerJson, SellerApiCallResult } from './sellerOnboarding';
  *   - Seller rejection (with mandatory reason) and eligible Buyer cancellation release reservations (`RELEASED`).
  */
 
-export type SellerOrderStatus = 'PENDING' | 'ACCEPTED' | 'REJECTED' | 'CANCELLED';
+export type SellerOrderStatus = 'PENDING' | 'ACCEPTED' | 'REJECTED' | 'CANCELLED' | 'EXPIRED';
 export type SellerPaymentMethod = 'UPI' | 'COD';
 export type SellerPaymentStatus = 'PENDING' | 'COMPLETED' | 'FAILED';
+export type FulfilmentOption = 'PRIORITY_DELIVERY' | 'ECO_DELIVERY' | 'STORE_PICKUP';
+export type FulfilmentApprovalStatus = 'NOT_APPLICABLE' | 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED';
+export type FulfilmentStage =
+  | 'PLACED'
+  | 'AWAITING_PAYMENT'
+  | 'PAID_AWAITING_APPROVAL'
+  | 'DEMO_PAID_AWAITING_APPROVAL'
+  | 'APPROVED_FOR_PACKING'
+  | 'PACKING'
+  | 'READY_FOR_PICKUP'
+  | 'OUT_FOR_DELIVERY'
+  | 'DELIVERED'
+  | 'READY_FOR_COLLECTION'
+  | 'COLLECTED'
+  | 'REJECTED'
+  | 'CANCELLED'
+  | 'EXPIRED';
 
 export interface SellerOrderItem {
   id: string;
@@ -60,6 +77,7 @@ export interface SellerOrderSummaryMetrics {
   acceptedCount: number;
   rejectedCount: number;
   cancelledCount: number;
+  expiredCount?: number;
   pendingSubtotalMinor: number;
 }
 
@@ -67,11 +85,16 @@ export interface SellerOrderSummaryRecord {
   id: string;
   storeId: string;
   storeName: string;
+  storeAddress?: string | null;
+  storePincode?: string | null;
   buyerSnapshot: Record<string, unknown>;
   addressSnapshot: Record<string, unknown>;
   paymentMethod: SellerPaymentMethod;
   paymentStatus: SellerPaymentStatus;
   status: SellerOrderStatus;
+  fulfilmentOption?: FulfilmentOption;
+  fulfilmentApprovalStatus?: FulfilmentApprovalStatus;
+  fulfilmentStage?: FulfilmentStage;
   subtotalMinor: number;
   deliveryFeeStatus: 'UNCONFIGURED' | 'CONFIGURED';
   deliveryFeeMinor: number | null;
@@ -82,6 +105,23 @@ export interface SellerOrderSummaryRecord {
   rejectedBySellerAccountId: string | null;
   rejectedAt: string | null;
   cancelledAt: string | null;
+  paymentDueAt?: string | null;
+  paymentExpiredAt?: string | null;
+  packingStartedAt?: string | null;
+  readyForCollectionAt?: string | null;
+  collectedAt?: string | null;
+  fulfilmentApprovedAt?: string | null;
+  fulfilmentRejectedAt?: string | null;
+  fulfilmentRejectionReason?: string | null;
+  lateCaptureReconciliationRequired?: boolean;
+  isDemoPaymentApproved?: boolean;
+  demoPaymentApproval?: {
+    approvalMode: 'DEMO_MANUAL';
+    isDemo: true;
+    status: 'APPROVED';
+    reason: string;
+    approvedAt: string;
+  } | null;
   itemCount?: number;
   totalUnits?: number;
   placedAt: string;
@@ -195,7 +235,16 @@ export function getSellerOrderStatusMeta(status: SellerOrderStatus): {
         dotClass: 'bg-error',
         description: 'Rejected by store. Reserved online stock has been released.'
       };
+    case 'EXPIRED':
+      return {
+        label: 'Payment Expired',
+        specCode: 'PAYMENT_EXPIRED',
+        badgeClass: 'bg-error/10 text-error border border-error/25',
+        dotClass: 'bg-error',
+        description: 'Expired because online payment was not completed within the payment window. Reserved stock released.'
+      };
     case 'CANCELLED':
+    default:
       return {
         label: 'Buyer Cancelled',
         specCode: 'BUYER_CANCELLED',
@@ -206,9 +255,141 @@ export function getSellerOrderStatusMeta(status: SellerOrderStatus): {
   }
 }
 
+export function formatSellerFulfilmentOptionLabel(opt?: FulfilmentOption | string | null): string {
+  switch (opt) {
+    case 'PRIORITY_DELIVERY':
+      return 'Priority Delivery';
+    case 'ECO_DELIVERY':
+      return 'Eco Delivery';
+    case 'STORE_PICKUP':
+      return 'Store Pickup';
+    default:
+      return 'Priority Delivery';
+  }
+}
+
+export function getSellerFulfilmentStageMeta(order: {
+  status: SellerOrderStatus;
+  paymentStatus: SellerPaymentStatus;
+  fulfilmentStage?: FulfilmentStage;
+  fulfilmentApprovalStatus?: FulfilmentApprovalStatus;
+}): {
+  label: string;
+  badgeClass: string;
+  dotClass: string;
+  description: string;
+} {
+  if (order.status === 'EXPIRED' || order.fulfilmentStage === 'EXPIRED') {
+    return {
+      label: 'Payment Expired',
+      badgeClass: 'bg-error/10 text-error border border-error/25',
+      dotClass: 'bg-error',
+      description: 'Order expired because Buyer payment did not complete before deadline; reserved stock released.'
+    };
+  }
+  if (order.status === 'REJECTED' || order.fulfilmentApprovalStatus === 'REJECTED') {
+    return {
+      label: order.fulfilmentApprovalStatus === 'REJECTED' ? 'Admin Rejected (Refunded)' : 'Merchant Rejected',
+      badgeClass: 'bg-error/10 text-error border border-error/25',
+      dotClass: 'bg-error',
+      description: 'Order was rejected and reserved stock returned online.'
+    };
+  }
+  if (order.status === 'CANCELLED') {
+    return {
+      label: 'Buyer Cancelled',
+      badgeClass: 'bg-surface-container-high text-on-surface-variant border border-surface-container',
+      dotClass: 'bg-outline',
+      description: 'Cancelled by Buyer prior to confirmation.'
+    };
+  }
+  switch (order.fulfilmentStage) {
+    case 'COLLECTED':
+      return {
+        label: 'Collected at Store',
+        badgeClass: 'bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 border border-emerald-500/30',
+        dotClass: 'bg-emerald-500',
+        description: 'Customer collection confirmed at store counter.'
+      };
+    case 'READY_FOR_COLLECTION':
+      return {
+        label: 'Ready for Customer Collection',
+        badgeClass: 'bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 border border-emerald-500/30',
+        dotClass: 'bg-emerald-500',
+        description: 'Order is packed and waiting at the counter for customer pickup.'
+      };
+    case 'DELIVERED':
+      return {
+        label: 'Delivered (Demo)',
+        badgeClass: 'bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 border border-emerald-500/30',
+        dotClass: 'bg-emerald-500',
+        description: 'Simulated local delivery completed.'
+      };
+    case 'OUT_FOR_DELIVERY':
+      return {
+        label: 'Out for Delivery',
+        badgeClass: 'bg-primary/15 text-primary border border-primary/30',
+        dotClass: 'bg-primary',
+        description: 'Simulated delivery partner is out for delivery.'
+      };
+    case 'READY_FOR_PICKUP':
+      return {
+        label: 'Ready for Pickup',
+        badgeClass: 'bg-blue-500/15 text-blue-800 dark:text-blue-300 border border-blue-500/30',
+        dotClass: 'bg-blue-500',
+        description: 'Packed & handed off to simulated StreetVerse Demo Logistics.'
+      };
+    case 'PACKING':
+      return {
+        label: 'Packing in Progress',
+        badgeClass: 'bg-primary/15 text-primary border border-primary/30',
+        dotClass: 'bg-primary',
+        description: 'Order is currently being packed. Mark Ready once sealed.'
+      };
+    case 'APPROVED_FOR_PACKING':
+      return {
+        label: 'Approved — Ready to Pack',
+        badgeClass: 'bg-emerald-500/15 text-emerald-800 dark:text-emerald-300 border border-emerald-500/30',
+        dotClass: 'bg-emerald-500',
+        description: 'Payment verified (or demo-approved) & Admin approved. Click Start Packing to begin.'
+      };
+    case 'DEMO_PAID_AWAITING_APPROVAL':
+      return {
+        label: 'DEMO PAYMENT APPROVED — Awaiting Admin Fulfilment Approval',
+        badgeClass: 'bg-indigo-500/15 text-indigo-800 dark:text-indigo-200 border border-indigo-500/30',
+        dotClass: 'bg-indigo-500',
+        description:
+          'Demo payment was approved by Admin (no real money received). Packing stays locked until Admin approves fulfilment.'
+      };
+    case 'PAID_AWAITING_APPROVAL':
+      return {
+        label: 'Paid — Awaiting Admin Approval',
+        badgeClass: 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/30',
+        dotClass: 'bg-amber-500',
+        description: 'Buyer payment captured. Packing stays locked until Admin approves fulfilment.'
+      };
+    case 'AWAITING_PAYMENT':
+      return {
+        label: 'Accepted — Waiting for Payment',
+        badgeClass: 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/30',
+        dotClass: 'bg-amber-500',
+        description: 'Waiting for Buyer online payment. Packing stays locked until paid & approved.'
+      };
+    case 'PLACED':
+    default:
+      return {
+        label: 'New Order',
+        badgeClass: 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/30',
+        dotClass: 'bg-amber-500',
+        description: 'New customer order awaiting your acceptance or rejection.'
+      };
+  }
+}
+
 export function getSellerPaymentStatusMeta(
   paymentMethod: SellerPaymentMethod,
-  paymentStatus: SellerPaymentStatus
+  paymentStatus: SellerPaymentStatus,
+  isDemoPaymentApproved?: boolean
 ): {
   methodLabel: string;
   statusLabel: string;
@@ -222,6 +403,15 @@ export function getSellerPaymentStatusMeta(
       statusLabel: 'Paid',
       toneClass: 'bg-secondary/15 text-secondary border border-secondary/30',
       helper: 'Payment recorded as completed.'
+    };
+  }
+  if (isDemoPaymentApproved) {
+    return {
+      methodLabel,
+      statusLabel: 'DEMO PAYMENT APPROVED — NO REAL TRANSACTION',
+      toneClass: 'bg-indigo-500/15 text-indigo-800 dark:text-indigo-200 border border-indigo-500/30',
+      helper:
+        'Demo Payment Approved for demonstration only. Actual paymentStatus remains PENDING; no real payment was collected or transferred.'
     };
   }
   if (paymentStatus === 'FAILED') {
@@ -481,9 +671,20 @@ export interface SellerDeliveryResponse {
 }
 
 export interface SellerReadyForPickupResponse {
-  delivery: SellerDelivery;
+  delivery: SellerDelivery | null;
+  orderStage?: FulfilmentStage;
+  readyForCollectionAt?: string | null;
   created: boolean;
   simulationEnabled: boolean;
+}
+
+export interface SellerPackingMutationResponse {
+  success: true;
+  orderId: string;
+  fulfilmentStage: FulfilmentStage;
+  packingStartedAt?: string;
+  collectedAt?: string;
+  changed: boolean;
 }
 
 export function getSellerDeliveryStatusMeta(status: SellerDeliveryStatus): {
@@ -601,6 +802,47 @@ export async function markSellerOrderReadyForPickup(params: {
     path: `/api/v1/seller/stores/${encodeURIComponent(params.activeStore!.id)}/orders/${encodeURIComponent(params.orderId)}/ready-for-pickup`,
     method: 'POST',
     body: {},
+    fetchImpl: params.fetchImpl
+  });
+}
+
+export async function startSellerOrderPacking(params: {
+  apiUrl?: string;
+  token: string | null | undefined;
+  activeStore: AuthorizedSellerStore | null | undefined;
+  orderId: string;
+  fetchImpl?: typeof fetch;
+}): Promise<SellerApiCallResult<SellerPackingMutationResponse>> {
+  const denied = guardOrderPermission<SellerPackingMutationResponse>(params.token, params.activeStore);
+  if (denied) return denied;
+
+  return requestSellerJson<SellerPackingMutationResponse>({
+    apiUrl: params.apiUrl,
+    token: params.token!.trim(),
+    path: `/api/v1/seller/stores/${encodeURIComponent(params.activeStore!.id)}/orders/${encodeURIComponent(params.orderId)}/start-packing`,
+    method: 'POST',
+    body: {},
+    fetchImpl: params.fetchImpl
+  });
+}
+
+export async function confirmSellerPickupCollection(params: {
+  apiUrl?: string;
+  token: string | null | undefined;
+  activeStore: AuthorizedSellerStore | null | undefined;
+  orderId: string;
+  note?: string;
+  fetchImpl?: typeof fetch;
+}): Promise<SellerApiCallResult<SellerPackingMutationResponse>> {
+  const denied = guardOrderPermission<SellerPackingMutationResponse>(params.token, params.activeStore);
+  if (denied) return denied;
+
+  return requestSellerJson<SellerPackingMutationResponse>({
+    apiUrl: params.apiUrl,
+    token: params.token!.trim(),
+    path: `/api/v1/seller/stores/${encodeURIComponent(params.activeStore!.id)}/orders/${encodeURIComponent(params.orderId)}/confirm-collection`,
+    method: 'POST',
+    body: params.note ? { note: params.note } : {},
     fetchImpl: params.fetchImpl
   });
 }

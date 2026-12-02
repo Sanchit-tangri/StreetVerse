@@ -457,8 +457,8 @@ async function main() {
       }
     }
 
-    // ---- 1. Eligible accepted UPI order shows Pay Now and honest summary ----
-    await runCase('1. Eligible accepted UPI order shows Pay Now with honest summary', async () => {
+    // ---- 1. Eligible accepted UPI order shows Pay Now, methods & non-payable QR preview ----
+    await runCase('1. Eligible accepted UPI order shows Pay Now, methods & non-payable QR demo preview', async () => {
       await reset();
       await page.getByTestId('order-payment-section').waitFor({ timeout: 20000 });
       await page.getByTestId('order-pay-now').waitFor({ timeout: 15000 });
@@ -466,7 +466,13 @@ async function main() {
       await page.getByText(/Amount payable/i).waitFor();
       await page.getByText(/₹60\.00/).first().waitFor();
       await page.getByText(/never stored by StreetVerse/i).waitFor();
+      for (const mId of ['upi', 'qr', 'netbanking', 'debit', 'credit', 'wallets']) {
+        await page.getByTestId(`payment-method-${mId}`).waitFor({ timeout: 10000 });
+      }
+      await page.getByTestId('buyer-demo-qr-card').waitFor({ timeout: 10000 });
+      await page.getByText('DEMO ONLY — QR is not scannable and no payment will be processed.').waitFor();
       const content = await page.content();
+      assert.ok(!content.includes('upi://'), 'demo QR must never encode a scannable upi:// URI');
       assert.ok(!content.includes('rzp_test_secret'), 'no key secret in DOM');
       assert.ok(!content.includes('whsec_'), 'no webhook secret in DOM');
       assert.ok(scenario.requestedPaths.some((p) => p.endsWith('/payment')), 'server payment status consulted');
@@ -523,6 +529,8 @@ async function main() {
       await page.getByText('Payment Completed').first().waitFor({ timeout: 20000 });
       assert.equal(await page.getByTestId('order-pay-now').count(), 0, 'no Pay Now after refresh');
       assert.equal(await page.getByTestId('order-payment-section').count(), 0, 'payment section retired after completion');
+      await page.getByTestId('order-payment-completed-section').waitFor({ timeout: 15000 });
+      await page.getByText(/Test Payment Successful/i).waitFor();
       await page.getByText(/Payment has been recorded as completed/i).first().waitFor();
     });
 
@@ -571,6 +579,8 @@ async function main() {
         blockedMessage: 'The payable total for this order is not finalized yet.'
       });
       await page.getByTestId('order-payment-section').waitFor({ timeout: 20000 });
+      await page.getByTestId('buyer-demo-qr-card').waitFor({ timeout: 10000 });
+      await page.getByText(/Presentation-Only Payment Preview \(Non-Payable\)/i).waitFor({ timeout: 10000 });
       await page.getByText(/delivery fee has not been configured/i).waitFor({ timeout: 15000 });
       await page.getByText(/never charge an estimated amount/i).waitFor();
       assert.equal(await page.getByTestId('order-pay-now').count(), 0, 'no Pay Now while total is unfinalized');

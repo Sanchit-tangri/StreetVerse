@@ -37,7 +37,7 @@ export function extractBillingClientIp(req: Request): string {
 export async function checkAndConsumeBillingRateLimit(
   redisClient: Partial<ManagedRedisClient> | null | undefined,
   params: {
-    action: 'create' | 'cancel';
+    action: 'create' | 'cancel' | 'verify';
     storeId: string;
     sellerAccountId: string;
     maxAttempts?: number;

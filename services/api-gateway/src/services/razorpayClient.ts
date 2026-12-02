@@ -80,6 +80,83 @@ export interface RazorpayPaymentEntity {
   created_at?: number;
 }
 
+export interface RazorpayLinkedAccountEntity {
+  id: string;
+  type?: string;
+  status?: string;
+  email?: string;
+  phone?: string;
+  legal_business_name?: string;
+  business_type?: string;
+  reference_id?: string;
+  notes?: Record<string, unknown>;
+  created_at?: number;
+}
+
+export interface RazorpayStakeholderEntity {
+  id: string;
+  entity?: string;
+  name?: string;
+  email?: string;
+  kyc?: { pan?: string };
+}
+
+export interface RazorpayRouteProductEntity {
+  id: string;
+  product_name?: string;
+  activation_status?: string;
+  requested_configuration?: Record<string, unknown>;
+  active_configuration?: Record<string, unknown>;
+  requirements?: Array<Record<string, unknown>>;
+  tnc?: { id?: string; accepted?: boolean; accepted_at?: number };
+}
+
+export interface RazorpayTransferEntity {
+  id: string;
+  entity: string;
+  status?: string;
+  source?: string;
+  recipient?: string;
+  amount: number;
+  currency: string;
+  amount_reversed?: number;
+  fees?: number;
+  tax?: number;
+  on_hold?: boolean;
+  on_hold_until?: number | null;
+  settlement_status?: 'pending' | 'on_hold' | 'settled' | string;
+  recipient_settlement_id?: string | null;
+  linked_account_notes?: string[];
+  notes?: Record<string, unknown>;
+  error?: { code?: string; description?: string; reason?: string } | null;
+  processed_at?: number | null;
+  created_at?: number;
+}
+
+export interface RazorpayTransferReversalEntity {
+  id: string;
+  entity: string;
+  transfer_id: string;
+  amount: number;
+  currency: string;
+  status?: string;
+  notes?: Record<string, unknown>;
+  created_at?: number;
+}
+
+export interface RazorpayRefundEntity {
+  id: string;
+  entity: string;
+  amount: number;
+  currency: string;
+  payment_id: string;
+  status: string;
+  speed_requested?: string;
+  speed_processed?: string;
+  notes?: Record<string, unknown>;
+  created_at?: number;
+}
+
 export class RazorpayProviderError extends Error {
   public readonly code:
     | 'PROVIDER_NOT_CONFIGURED'
@@ -128,6 +205,78 @@ export interface RazorpayClient {
   fetchOrder(orderId: string): Promise<RazorpayOrderEntity>;
   fetchPayment(paymentId: string): Promise<RazorpayPaymentEntity>;
   findOrdersByReceipt(receipt: string): Promise<RazorpayOrderEntity[]>;
+
+  // Razorpay Route v2 Linked Accounts & Route Product Configuration (optional on minimal mocks)
+  createLinkedAccount?(params: {
+    email: string;
+    phone: string;
+    legalBusinessName: string;
+    businessType: string;
+    contactName: string;
+    referenceId: string;
+    profile?: Record<string, unknown>;
+    legalInfo?: Record<string, unknown>;
+    notes?: Record<string, string>;
+  }): Promise<RazorpayLinkedAccountEntity>;
+  fetchLinkedAccount?(accountId: string): Promise<RazorpayLinkedAccountEntity>;
+  createStakeholder?(
+    accountId: string,
+    params: {
+      name: string;
+      email: string;
+      phonePrimary?: string;
+      pan?: string;
+      relationship?: { director?: boolean; executive?: boolean };
+    }
+  ): Promise<RazorpayStakeholderEntity>;
+  requestRouteProduct?(
+    accountId: string,
+    params?: { productName?: 'route'; tncAccepted?: boolean }
+  ): Promise<RazorpayRouteProductEntity>;
+  fetchRouteProduct?(accountId: string, productId: string): Promise<RazorpayRouteProductEntity>;
+  updateRouteProduct?(
+    accountId: string,
+    productId: string,
+    params: {
+      beneficiaryName: string;
+      accountNumber: string;
+      ifscCode: string;
+    }
+  ): Promise<RazorpayRouteProductEntity>;
+
+  // Razorpay Route Transfers & Reversals + Refunds
+  createPaymentTransfer?(
+    paymentId: string,
+    params: {
+      transfers: Array<{
+        account: string;
+        amount: number;
+        currency: 'INR';
+        notes?: Record<string, string>;
+        linked_account_notes?: string[];
+        on_hold?: boolean;
+        on_hold_until?: number;
+      }>;
+    }
+  ): Promise<{ entity?: string; count?: number; items: RazorpayTransferEntity[] }>;
+  fetchPaymentTransfers?(paymentId: string): Promise<RazorpayTransferEntity[]>;
+  fetchTransfer?(transferId: string, options?: { expandRecipientSettlement?: boolean }): Promise<RazorpayTransferEntity>;
+  createTransferReversal?(
+    transferId: string,
+    params: { amount: number; notes?: Record<string, string> }
+  ): Promise<RazorpayTransferReversalEntity>;
+  createPaymentRefund?(
+    paymentId: string,
+    params: {
+      amount?: number;
+      speed?: 'normal' | 'optimum';
+      reverseAll?: boolean;
+      notes?: Record<string, string>;
+      receipt?: string;
+    }
+  ): Promise<RazorpayRefundEntity>;
+  fetchRefund?(refundId: string): Promise<RazorpayRefundEntity>;
+  fetchPaymentRefunds?(paymentId: string): Promise<RazorpayRefundEntity[]>;
 }
 
 const SENSITIVE_INSTRUMENT_KEYS = new Set([
@@ -138,10 +287,18 @@ const SENSITIVE_INSTRUMENT_KEYS = new Set([
   'token_id',
   'token',
   'bank',
+  'bank_account',
+  'bank_details',
+  'beneficiary_account_number',
+  'settlements',
   'netbanking',
   'wallet',
   'account_number',
   'ifsc',
+  'ifsc_code',
+  'pan',
+  'gstin',
+  'cin',
   'cvv',
   'pin',
   'secret',
@@ -277,6 +434,62 @@ export function verifyCheckoutPaymentSignature(params: {
   return { valid: true };
 }
 
+/**
+ * Builds the canonical Razorpay Subscription Checkout signature payload: `<subscription_id>|<payment_id>`.
+ */
+export function buildSubscriptionCheckoutSignaturePayload(params: {
+  razorpaySubscriptionId: string;
+  razorpayPaymentId: string;
+}): string {
+  return `${params.razorpaySubscriptionId.trim()}|${params.razorpayPaymentId.trim()}`;
+}
+
+/**
+ * Verifies the `razorpay_signature` returned by Razorpay Subscription Checkout using
+ * HMAC-SHA256 over `<subscription_id>|<payment_id>` keyed with `RAZORPAY_KEY_SECRET`,
+ * compared in constant time. Secrets never leave the server.
+ */
+export function verifySubscriptionCheckoutSignature(params: {
+  razorpaySubscriptionId: string;
+  razorpayPaymentId: string;
+  signature: string | string[] | undefined;
+  keySecret: string | undefined;
+}): { valid: true } | { valid: false; reason: string } {
+  const secret = typeof params.keySecret === 'string' ? params.keySecret.trim() : '';
+  if (!secret) {
+    return { valid: false, reason: 'Razorpay key secret is not configured.' };
+  }
+
+  const subId = typeof params.razorpaySubscriptionId === 'string' ? params.razorpaySubscriptionId.trim() : '';
+  const paymentId = typeof params.razorpayPaymentId === 'string' ? params.razorpayPaymentId.trim() : '';
+  if (!subId || subId.length > 80 || !paymentId || paymentId.length > 80) {
+    return { valid: false, reason: 'Razorpay subscription and payment IDs are required.' };
+  }
+
+  const rawSig = Array.isArray(params.signature) ? params.signature[0] : params.signature;
+  const trimmedSig = typeof rawSig === 'string' ? rawSig.trim().toLowerCase() : '';
+  if (!trimmedSig || !/^[0-9a-f]{64}$/.test(trimmedSig)) {
+    return { valid: false, reason: 'Missing or malformed razorpay_signature.' };
+  }
+
+  const expectedHex = crypto
+    .createHmac('sha256', secret)
+    .update(buildSubscriptionCheckoutSignaturePayload({ razorpaySubscriptionId: subId, razorpayPaymentId: paymentId }))
+    .digest('hex')
+    .toLowerCase();
+
+  const actualBuf = Buffer.from(trimmedSig, 'hex');
+  const expectedBuf = Buffer.from(expectedHex, 'hex');
+  if (actualBuf.length !== expectedBuf.length) {
+    return { valid: false, reason: 'Subscription checkout signature length mismatch.' };
+  }
+  if (!crypto.timingSafeEqual(actualBuf, expectedBuf)) {
+    return { valid: false, reason: 'Subscription checkout signature mismatch.' };
+  }
+
+  return { valid: true };
+}
+
 export interface CreateRazorpayClientOptions {
   fetchImpl?: typeof fetch;
   timeoutMs?: number;
@@ -324,10 +537,15 @@ export function createRazorpayClient(
 ): RazorpayClient {
   const mode: 'test' | 'live' = config.razorpayMode === 'live' ? 'live' : 'test';
   const baseUrl = (options.baseUrl || RAZORPAY_API_BASE).replace(/\/+$/, '');
+  const baseRoot = baseUrl.endsWith('/v1') ? baseUrl.slice(0, -3) : baseUrl;
   const timeoutMs = options.timeoutMs ?? DEFAULT_PROVIDER_TIMEOUT_MS;
   const fetchImpl = options.fetchImpl ?? fetch;
 
-  async function request<T>(method: 'GET' | 'POST', reqPath: string, body?: Record<string, unknown>): Promise<T> {
+  async function requestFullUrl<T>(
+    method: 'GET' | 'POST' | 'PATCH',
+    fullUrl: string,
+    body?: Record<string, unknown>
+  ): Promise<T> {
     const creds = resolveRazorpayCredentials(config);
     const basicToken = Buffer.from(`${creds.keyId}:${creds.keySecret}`, 'utf8').toString('base64');
 
@@ -335,7 +553,7 @@ export function createRazorpayClient(
     const timer = setTimeout(() => controller.abort(), timeoutMs);
 
     try {
-      const res = await fetchImpl(`${baseUrl}${reqPath}`, {
+      const res = await fetchImpl(fullUrl, {
         method,
         headers: {
           Authorization: `Basic ${basicToken}`,
@@ -386,6 +604,14 @@ export function createRazorpayClient(
     } finally {
       clearTimeout(timer);
     }
+  }
+
+  function request<T>(method: 'GET' | 'POST' | 'PATCH', reqPath: string, body?: Record<string, unknown>): Promise<T> {
+    return requestFullUrl<T>(method, `${baseUrl}${reqPath}`, body);
+  }
+
+  function requestV2<T>(method: 'GET' | 'POST' | 'PATCH', reqPath: string, body?: Record<string, unknown>): Promise<T> {
+    return requestFullUrl<T>(method, `${baseRoot}/v2${reqPath}`, body);
   }
 
   return {
@@ -450,6 +676,113 @@ export function createRazorpayClient(
       const res = await request<{ entity?: string; items?: RazorpayOrderEntity[] }>(
         'GET',
         `/orders?receipt=${encodeURIComponent(receipt)}&count=10`
+      );
+      return Array.isArray(res?.items) ? res.items : [];
+    },
+    createLinkedAccount(params): Promise<RazorpayLinkedAccountEntity> {
+      return requestV2<RazorpayLinkedAccountEntity>('POST', '/accounts', {
+        email: params.email,
+        phone: params.phone,
+        type: 'route',
+        legal_business_name: params.legalBusinessName,
+        business_type: params.businessType,
+        contact_name: params.contactName,
+        reference_id: params.referenceId,
+        ...(params.profile ? { profile: params.profile } : {}),
+        ...(params.legalInfo ? { legal_info: params.legalInfo } : {}),
+        ...(params.notes ? { notes: params.notes } : {})
+      });
+    },
+    fetchLinkedAccount(accountId: string): Promise<RazorpayLinkedAccountEntity> {
+      return requestV2<RazorpayLinkedAccountEntity>('GET', `/accounts/${encodeURIComponent(accountId)}`);
+    },
+    createStakeholder(accountId: string, params): Promise<RazorpayStakeholderEntity> {
+      return requestV2<RazorpayStakeholderEntity>(
+        'POST',
+        `/accounts/${encodeURIComponent(accountId)}/stakeholders`,
+        {
+          name: params.name,
+          email: params.email,
+          ...(params.relationship ? { relationship: params.relationship } : {}),
+          ...(params.phonePrimary ? { phone: { primary: params.phonePrimary } } : {}),
+          ...(params.pan ? { kyc: { pan: params.pan } } : {})
+        }
+      );
+    },
+    requestRouteProduct(accountId: string, params = {}): Promise<RazorpayRouteProductEntity> {
+      return requestV2<RazorpayRouteProductEntity>(
+        'POST',
+        `/accounts/${encodeURIComponent(accountId)}/products`,
+        {
+          product_name: params.productName ?? 'route',
+          tnc_accepted: params.tncAccepted ?? true
+        }
+      );
+    },
+    fetchRouteProduct(accountId: string, productId: string): Promise<RazorpayRouteProductEntity> {
+      return requestV2<RazorpayRouteProductEntity>(
+        'GET',
+        `/accounts/${encodeURIComponent(accountId)}/products/${encodeURIComponent(productId)}`
+      );
+    },
+    updateRouteProduct(accountId: string, productId: string, params): Promise<RazorpayRouteProductEntity> {
+      return requestV2<RazorpayRouteProductEntity>(
+        'PATCH',
+        `/accounts/${encodeURIComponent(accountId)}/products/${encodeURIComponent(productId)}`,
+        {
+          settlements: {
+            account_number: params.accountNumber,
+            ifsc_code: params.ifscCode,
+            beneficiary_name: params.beneficiaryName
+          },
+          tnc_accepted: true
+        }
+      );
+    },
+    createPaymentTransfer(paymentId: string, params) {
+      return request<{ entity?: string; count?: number; items: RazorpayTransferEntity[] }>(
+        'POST',
+        `/payments/${encodeURIComponent(paymentId)}/transfers`,
+        { transfers: params.transfers }
+      );
+    },
+    async fetchPaymentTransfers(paymentId: string): Promise<RazorpayTransferEntity[]> {
+      const res = await request<{ entity?: string; items?: RazorpayTransferEntity[] }>(
+        'GET',
+        `/payments/${encodeURIComponent(paymentId)}/transfers`
+      );
+      return Array.isArray(res?.items) ? res.items : [];
+    },
+    fetchTransfer(transferId: string, options?: { expandRecipientSettlement?: boolean }): Promise<RazorpayTransferEntity> {
+      const suffix = options?.expandRecipientSettlement ? '?expand[]=recipient_settlement' : '';
+      return request<RazorpayTransferEntity>('GET', `/transfers/${encodeURIComponent(transferId)}${suffix}`);
+    },
+    createTransferReversal(transferId: string, params): Promise<RazorpayTransferReversalEntity> {
+      return request<RazorpayTransferReversalEntity>(
+        'POST',
+        `/transfers/${encodeURIComponent(transferId)}/reversals`,
+        {
+          amount: params.amount,
+          ...(params.notes ? { notes: params.notes } : {})
+        }
+      );
+    },
+    createPaymentRefund(paymentId: string, params): Promise<RazorpayRefundEntity> {
+      return request<RazorpayRefundEntity>('POST', `/payments/${encodeURIComponent(paymentId)}/refund`, {
+        ...(params.amount !== undefined ? { amount: params.amount } : {}),
+        ...(params.speed ? { speed: params.speed } : {}),
+        ...(params.reverseAll ? { reverse_all: true } : {}),
+        ...(params.receipt ? { receipt: params.receipt } : {}),
+        ...(params.notes ? { notes: params.notes } : {})
+      });
+    },
+    fetchRefund(refundId: string): Promise<RazorpayRefundEntity> {
+      return request<RazorpayRefundEntity>('GET', `/refunds/${encodeURIComponent(refundId)}`);
+    },
+    async fetchPaymentRefunds(paymentId: string): Promise<RazorpayRefundEntity[]> {
+      const res = await request<{ entity?: string; items?: RazorpayRefundEntity[] }>(
+        'GET',
+        `/payments/${encodeURIComponent(paymentId)}/refunds`
       );
       return Array.isArray(res?.items) ? res.items : [];
     }

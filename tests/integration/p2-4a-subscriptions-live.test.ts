@@ -307,6 +307,27 @@ async function main() {
         };
         providerSubs.set(subscriptionId, next);
         return next;
+      },
+      async createOrder(): Promise<any> {
+        throw new RazorpayProviderError('PROVIDER_BAD_REQUEST', 400, 'Not used in P2.4A test');
+      },
+      async fetchOrder(): Promise<any> {
+        throw new RazorpayProviderError('PROVIDER_NOT_FOUND', 404, 'Not used in P2.4A test');
+      },
+      async fetchPayment(paymentId: string): Promise<any> {
+        return {
+          id: paymentId,
+          entity: 'payment',
+          amount: 499900,
+          currency: 'INR',
+          status: 'captured',
+          order_id: null,
+          invoice_id: `inv_sub_${paymentId}`,
+          captured: true
+        };
+      },
+      async findOrdersByReceipt(): Promise<any[]> {
+        return [];
       }
     };
 
@@ -958,6 +979,111 @@ async function main() {
         body: { planId: yearlyPlanId }
       });
       assert.equal(reSub.statusCode, 201);
+
+      // Overview exposes public razorpayKeyId & keeps razorpayRouteEnabled false
+      const ovCheckout = await httpRequest({
+        port: apiPort,
+        method: 'GET',
+        path: `/api/v1/seller/stores/${storeA}/billing`,
+        headers: { Authorization: `Bearer ${ownerAJwt}` }
+      });
+      assert.equal(ovCheckout.statusCode, 200);
+      assert.equal(ovCheckout.json.razorpayKeyId, 'rzp_test_integration_key');
+      assert.equal(ovCheckout.json.razorpayRouteEnabled, false);
+      assert.equal(ovCheckout.json.subscriptionEnforcementEnabled, false);
+
+      const reLocalId = reSub.json.subscription.id;
+      const reRzpId = reSub.json.subscription.razorpaySubscriptionId;
+
+      // Bad signature is rejected cleanly and NEVER activates subscription
+      const badSigRes = await httpRequest({
+        port: apiPort,
+        method: 'POST',
+        path: `/api/v1/seller/stores/${storeA}/billing/subscriptions/${reLocalId}/verify`,
+        headers: { Authorization: `Bearer ${ownerAJwt}` },
+        body: {
+          razorpaySubscriptionId: reRzpId,
+          razorpayPaymentId: 'pay_sub_test01',
+          razorpaySignature: '0'.repeat(64)
+        }
+      });
+      assert.equal(badSigRes.statusCode, 400);
+      assert.equal(badSigRes.json.code, 'INVALID_CHECKOUT_SIGNATURE');
+
+      // Mismatched subscription ID is rejected cleanly
+      const validSig = crypto
+        .createHmac('sha256', String(config.razorpayKeySecret))
+        .update(`${reRzpId}|pay_sub_test01`)
+        .digest('hex');
+      const mismatchRes = await httpRequest({
+        port: apiPort,
+        method: 'POST',
+        path: `/api/v1/seller/stores/${storeA}/billing/subscriptions/${reLocalId}/verify`,
+        headers: { Authorization: `Bearer ${ownerAJwt}` },
+        body: {
+          razorpaySubscriptionId: 'sub_wrong_999',
+          razorpayPaymentId: 'pay_sub_test01',
+          razorpaySignature: validSig
+        }
+      });
+      assert.equal(mismatchRes.statusCode, 400);
+      assert.equal(mismatchRes.json.code, 'SUBSCRIPTION_MISMATCH');
+
+      // Authoritative fetch returning authenticated keeps AUTHORISED_PENDING_ACTIVATION (never fakes ACTIVE)
+      providerSubs.set(reRzpId, {
+        ...providerSubs.get(reRzpId)!,
+        status: 'authenticated'
+      });
+      const authOnlyRes = await httpRequest({
+        port: apiPort,
+        method: 'POST',
+        path: `/api/v1/seller/stores/${storeA}/billing/subscriptions/${reLocalId}/verify`,
+        headers: { Authorization: `Bearer ${ownerAJwt}` },
+        body: {
+          razorpaySubscriptionId: reRzpId,
+          razorpayPaymentId: 'pay_sub_test01',
+          razorpaySignature: validSig
+        }
+      });
+      assert.equal(authOnlyRes.statusCode, 200);
+      assert.equal(authOnlyRes.json.subscription.localStatus, 'AUTHORISED_PENDING_ACTIVATION');
+      assert.equal(authOnlyRes.json.subscription.hasActiveEntitlement, false);
+
+      // Authoritative fetch returning active promotes to ACTIVE, records idempotent invoice, persists on refresh
+      const nowSec = Math.floor(Date.now() / 1000);
+      providerSubs.set(reRzpId, {
+        ...providerSubs.get(reRzpId)!,
+        status: 'active',
+        paid_count: 1,
+        current_start: nowSec,
+        current_end: nowSec + 365 * 86400,
+        charge_at: nowSec + 365 * 86400
+      });
+      const activeRes = await httpRequest({
+        port: apiPort,
+        method: 'POST',
+        path: `/api/v1/seller/stores/${storeA}/billing/subscriptions/${reLocalId}/verify`,
+        headers: { Authorization: `Bearer ${ownerAJwt}` },
+        body: {
+          razorpaySubscriptionId: reRzpId,
+          razorpayPaymentId: 'pay_sub_test01',
+          razorpaySignature: validSig
+        }
+      });
+      assert.equal(activeRes.statusCode, 200);
+      assert.equal(activeRes.json.subscription.localStatus, 'ACTIVE');
+      assert.equal(activeRes.json.subscription.hasActiveEntitlement, true);
+
+      const refreshCheck = await httpRequest({
+        port: apiPort,
+        method: 'GET',
+        path: `/api/v1/seller/stores/${storeA}/billing`,
+        headers: { Authorization: `Bearer ${ownerAJwt}` }
+      });
+      assert.equal(refreshCheck.statusCode, 200);
+      assert.equal(refreshCheck.json.currentSubscription.localStatus, 'ACTIVE');
+      assert.equal(refreshCheck.json.hasActiveEntitlement, true);
+      assert.ok(refreshCheck.json.invoices.some((inv: any) => inv.razorpayPaymentId === 'pay_sub_test01'));
     });
 
     await runCase('11. Billing rate limit returns 429 BILLING_RATE_LIMITED with Retry-After via Redis', async () => {

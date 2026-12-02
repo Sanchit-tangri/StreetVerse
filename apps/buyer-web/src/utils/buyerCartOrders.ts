@@ -14,9 +14,51 @@ export type CartItemAvailabilityStatus =
   | 'LISTING_UNAVAILABLE'
   | 'STORE_UNAVAILABLE';
 
-export type OrderStatus = 'PENDING' | 'ACCEPTED' | 'REJECTED' | 'CANCELLED';
+export type OrderStatus = 'PENDING' | 'ACCEPTED' | 'REJECTED' | 'CANCELLED' | 'EXPIRED';
 export type PaymentMethod = 'UPI' | 'COD';
 export type PaymentStatus = 'PENDING' | 'COMPLETED' | 'FAILED';
+export type FulfilmentOption = 'PRIORITY_DELIVERY' | 'ECO_DELIVERY' | 'STORE_PICKUP';
+export type FulfilmentApprovalStatus = 'NOT_APPLICABLE' | 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED';
+export type FulfilmentStage =
+  | 'PLACED'
+  | 'AWAITING_PAYMENT'
+  | 'PAID_AWAITING_APPROVAL'
+  | 'DEMO_PAID_AWAITING_APPROVAL'
+  | 'APPROVED_FOR_PACKING'
+  | 'PACKING'
+  | 'READY_FOR_PICKUP'
+  | 'OUT_FOR_DELIVERY'
+  | 'DELIVERED'
+  | 'READY_FOR_COLLECTION'
+  | 'COLLECTED'
+  | 'REJECTED'
+  | 'CANCELLED'
+  | 'EXPIRED';
+
+export interface DemoFulfilmentOptionPricing {
+  option: FulfilmentOption;
+  label: string;
+  shortDescription: string;
+  deliveryTypeLabel: string;
+  requiresDeliveryAddress: boolean;
+  supportsDeliverySimulation: boolean;
+  icon: string;
+  feeStatus: 'UNCONFIGURED' | 'CONFIGURED';
+  feeMinor: number | null;
+  note: string | null;
+  updatedAt: string | null;
+}
+
+export interface BuyerUnpaidPolicySummary {
+  buyerId: string;
+  expiredUnpaidCount: number;
+  lastExpiredAt: string | null;
+  softRestricted: boolean;
+  restrictionReason: string | null;
+  softRestrictionEnabledByConfig: boolean;
+  softRestrictionThreshold: number;
+  updatedAt: string | null;
+}
 
 export interface BuyerCartItem {
   id: string;
@@ -81,8 +123,10 @@ export interface BuyerCheckoutPreview {
   storeName: string;
   lines: BuyerCheckoutLineItem[];
   subtotalMinor: number;
-  deliveryFeeStatus: 'UNCONFIGURED';
-  deliveryFeeMinor: null;
+  selectedFulfilmentOption?: FulfilmentOption;
+  fulfilmentOptions?: DemoFulfilmentOptionPricing[];
+  deliveryFeeStatus: 'UNCONFIGURED' | 'CONFIGURED';
+  deliveryFeeMinor: number | null;
   totalMinor: number;
   hasChanges: boolean;
   changesSummary: string[];
@@ -107,11 +151,16 @@ export interface BuyerOrder {
   buyerId: string;
   storeId: string;
   storeName: string;
+  storeAddress?: string | null;
+  storePincode?: string | null;
   buyerSnapshot: Record<string, unknown>;
   addressSnapshot: Record<string, unknown>;
   paymentMethod: PaymentMethod;
   paymentStatus: PaymentStatus;
   status: OrderStatus;
+  fulfilmentOption?: FulfilmentOption;
+  fulfilmentApprovalStatus?: FulfilmentApprovalStatus;
+  fulfilmentStage?: FulfilmentStage;
   subtotalMinor: number;
   deliveryFeeStatus: 'UNCONFIGURED' | 'CONFIGURED';
   deliveryFeeMinor: number | null;
@@ -122,6 +171,24 @@ export interface BuyerOrder {
   rejectedBySellerAccountId: string | null;
   rejectedAt: string | null;
   cancelledAt: string | null;
+  paymentDueAt?: string | null;
+  paymentReminderSentAt?: string | null;
+  paymentExpiredAt?: string | null;
+  packingStartedAt?: string | null;
+  readyForCollectionAt?: string | null;
+  collectedAt?: string | null;
+  fulfilmentApprovedAt?: string | null;
+  fulfilmentRejectedAt?: string | null;
+  fulfilmentRejectionReason?: string | null;
+  lateCaptureReconciliationRequired?: boolean;
+  isDemoPaymentApproved?: boolean;
+  demoPaymentApproval?: {
+    approvalMode: 'DEMO_MANUAL';
+    isDemo: true;
+    status: 'APPROVED';
+    reason: string;
+    approvedAt: string;
+  } | null;
   items: BuyerOrderItem[];
   placedAt: string;
   updatedAt: string;
@@ -169,13 +236,31 @@ export interface BuyerOrderPaymentCheckout {
   attemptId: string;
 }
 
+export interface BuyerOrderRefundSummaryItem {
+  id: string;
+  razorpayRefundId: string | null;
+  amountMinor: number;
+  currency: 'INR';
+  reason: string;
+  refundStatus: string;
+  reversalStatus: string;
+  processedAt: string | null;
+  createdAt: string;
+}
+
 export interface BuyerOrderPaymentStatus {
   orderId: string;
   storeId: string;
   storeName: string;
   orderStatus: OrderStatus;
+  fulfilmentOption?: FulfilmentOption;
+  fulfilmentApprovalStatus?: FulfilmentApprovalStatus;
+  fulfilmentStage?: FulfilmentStage;
   paymentMethod: PaymentMethod;
   paymentStatus: PaymentStatus;
+  paymentDueAt?: string | null;
+  paymentExpiredAt?: string | null;
+  lateCaptureReconciliationRequired?: boolean;
   subtotalMinor: number;
   deliveryFeeStatus: 'UNCONFIGURED' | 'CONFIGURED';
   deliveryFeeMinor: number | null;
@@ -189,6 +274,18 @@ export interface BuyerOrderPaymentStatus {
   currency: 'INR';
   latestAttempt: BuyerOrderPaymentAttempt | null;
   resumeCheckout: BuyerOrderPaymentCheckout | null;
+  isDemoPaymentApproved?: boolean;
+  demoPaymentApproval?: {
+    approvalMode: 'DEMO_MANUAL';
+    isDemo: true;
+    status: 'APPROVED';
+    reason: string;
+    approvedAt: string;
+  } | null;
+  refundSummary?: {
+    totalRefundedMinor: number;
+    refunds: BuyerOrderRefundSummaryItem[];
+  };
 }
 
 export interface BuyerOrderPaymentCreateResult {
@@ -318,7 +415,7 @@ export function formatOrderStatusMeta(status: OrderStatus): {
   switch (status) {
     case 'PENDING':
       return {
-        label: 'Pending Merchant Confirmation',
+        label: 'Pending Store Confirmation',
         description: 'Waiting for the merchant to review and accept or reject this order.',
         badgeClass: 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30'
       };
@@ -331,7 +428,13 @@ export function formatOrderStatusMeta(status: OrderStatus): {
     case 'REJECTED':
       return {
         label: 'Rejected',
-        description: 'Merchant could not fulfill this order. Any reserved online stock was released.',
+        description: 'Order could not be fulfilled. Any reserved online stock was released.',
+        badgeClass: 'bg-red-500/15 text-red-700 dark:text-red-300 border border-red-500/30'
+      };
+    case 'EXPIRED':
+      return {
+        label: 'Payment Expired',
+        description: 'Order expired because payment was not completed within the payment window. Reserved stock was released.',
         badgeClass: 'bg-red-500/15 text-red-700 dark:text-red-300 border border-red-500/30'
       };
     case 'CANCELLED':
@@ -344,9 +447,123 @@ export function formatOrderStatusMeta(status: OrderStatus): {
   }
 }
 
+export function formatFulfilmentOptionLabel(option?: string | null): string {
+  switch (option) {
+    case 'PRIORITY_DELIVERY':
+      return 'Priority Delivery';
+    case 'ECO_DELIVERY':
+      return 'Eco Delivery';
+    case 'STORE_PICKUP':
+      return 'Store Pickup';
+    default:
+      return 'Priority Delivery';
+  }
+}
+
+export function formatBuyerFulfilmentStageMeta(order: {
+  status: OrderStatus;
+  paymentStatus: PaymentStatus;
+  fulfilmentStage?: FulfilmentStage;
+  fulfilmentApprovalStatus?: FulfilmentApprovalStatus;
+  isDemoPaymentApproved?: boolean;
+}): { label: string; badgeClass: string; description: string } {
+  if (order.status === 'EXPIRED' || order.fulfilmentStage === 'EXPIRED') {
+    return {
+      label: 'Expired — Stock Released',
+      badgeClass: 'bg-red-500/15 text-red-700 dark:text-red-300 border border-red-500/30',
+      description: 'Online payment window expired before payment capture.'
+    };
+  }
+  if (order.status === 'REJECTED' || order.fulfilmentApprovalStatus === 'REJECTED') {
+    return {
+      label: 'Fulfilment Rejected',
+      badgeClass: 'bg-red-500/15 text-red-700 dark:text-red-300 border border-red-500/30',
+      description: 'Order was rejected before dispatch.'
+    };
+  }
+  if (order.status === 'CANCELLED') {
+    return {
+      label: 'Cancelled',
+      badgeClass: 'bg-surface-container text-on-surface-variant border border-outline-variant/40',
+      description: 'Order cancelled.'
+    };
+  }
+  switch (order.fulfilmentStage) {
+    case 'COLLECTED':
+      return {
+        label: 'Collected at Store',
+        badgeClass: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30',
+        description: 'You have collected your store pickup order.'
+      };
+    case 'READY_FOR_COLLECTION':
+      return {
+        label: 'Ready for Store Pickup',
+        badgeClass: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30',
+        description: 'Packed and ready for customer counter collection.'
+      };
+    case 'DELIVERED':
+      return {
+        label: 'Delivered (Demo)',
+        badgeClass: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30',
+        description: 'Simulated delivery completed.'
+      };
+    case 'OUT_FOR_DELIVERY':
+      return {
+        label: 'Out for Delivery (Demo)',
+        badgeClass: 'bg-primary/15 text-primary border border-primary/30',
+        description: 'Simulated courier is on the way.'
+      };
+    case 'READY_FOR_PICKUP':
+      return {
+        label: 'Ready for Courier Pickup',
+        badgeClass: 'bg-blue-500/15 text-blue-700 dark:text-blue-300 border border-blue-500/30',
+        description: 'Store packed your order and assigned StreetVerse Demo Logistics.'
+      };
+    case 'PACKING':
+      return {
+        label: 'Your order is being packed.',
+        badgeClass: 'bg-primary/15 text-primary border border-primary/30',
+        description: 'Your order is being packed.'
+      };
+    case 'APPROVED_FOR_PACKING':
+      return {
+        label: 'Your order has been approved for preparation.',
+        badgeClass: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300 border border-emerald-500/30',
+        description: 'Your order has been approved for preparation.'
+      };
+    case 'DEMO_PAID_AWAITING_APPROVAL':
+      return {
+        label: 'DEMO PAYMENT APPROVED — Awaiting Admin Fulfilment Approval',
+        badgeClass: 'bg-indigo-500/15 text-indigo-800 dark:text-indigo-200 border border-indigo-500/30',
+        description:
+          'Demo payment was approved by Admin (no real money charged). Waiting for Admin fulfilment approval before packing.'
+      };
+    case 'PAID_AWAITING_APPROVAL':
+      return {
+        label: 'Payment Successful — Awaiting Admin Approval',
+        badgeClass: 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/30',
+        description: 'Payment Successful — Awaiting Admin Approval'
+      };
+    case 'AWAITING_PAYMENT':
+      return {
+        label: 'Accepted — Awaiting Payment',
+        badgeClass: 'bg-amber-500/15 text-amber-800 dark:text-amber-300 border border-amber-500/30',
+        description: 'Merchant accepted your order. Complete online payment before deadline.'
+      };
+    case 'PLACED':
+    default:
+      return {
+        label: 'Awaiting Store Confirmation',
+        badgeClass: 'bg-amber-500/15 text-amber-700 dark:text-amber-300 border border-amber-500/30',
+        description: 'Order placed and stock reserved while waiting for merchant acceptance.'
+      };
+  }
+}
+
 export function formatPaymentStatusMeta(
   paymentStatus: PaymentStatus,
-  paymentMethod: PaymentMethod
+  paymentMethod: PaymentMethod,
+  isDemoPaymentApproved?: boolean
 ): {
   label: string;
   honestNotice: string;
@@ -357,6 +574,14 @@ export function formatPaymentStatusMeta(
       label: 'Payment Completed',
       honestNotice: 'Payment has been recorded as completed.',
       badgeClass: 'bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+    };
+  }
+  if (isDemoPaymentApproved) {
+    return {
+      label: 'DEMO PAYMENT APPROVED — NO REAL TRANSACTION',
+      honestNotice:
+        'Demo Payment Approval was recorded by Admin for demonstration. Actual Payment Status remains PENDING and no real money has been collected or transferred.',
+      badgeClass: 'bg-indigo-500/15 text-indigo-800 dark:text-indigo-200 border border-indigo-500/30'
     };
   }
   if (paymentStatus === 'FAILED') {
@@ -740,11 +965,20 @@ export async function acknowledgeCartPriceChanges(
 }
 
 export async function fetchCheckoutPreview(
-  options: { storeId?: string; tokenOverride?: string | null; apiUrlOverride?: string; fetchImpl?: typeof fetch } = {}
+  options: {
+    storeId?: string;
+    fulfilmentOption?: FulfilmentOption;
+    tokenOverride?: string | null;
+    apiUrlOverride?: string;
+    fetchImpl?: typeof fetch;
+  } = {}
 ): Promise<BuyerApiResult<{ preview: BuyerCheckoutPreview }> & { reviewRequired?: boolean }> {
+  const qs = options.fulfilmentOption
+    ? `?fulfilmentOption=${encodeURIComponent(options.fulfilmentOption)}`
+    : '';
   const path = options.storeId
-    ? `/api/v1/buyer/stores/${encodeURIComponent(options.storeId)}/cart/checkout-preview`
-    : '/api/v1/buyer/cart/checkout-preview';
+    ? `/api/v1/buyer/stores/${encodeURIComponent(options.storeId)}/cart/checkout-preview${qs}`
+    : `/api/v1/buyer/cart/checkout-preview${qs}`;
   const res = await buyerApiFetch<{ preview: BuyerCheckoutPreview }>({
     path,
     method: 'GET',
@@ -758,10 +992,23 @@ export async function fetchCheckoutPreview(
   return res;
 }
 
+export async function fetchBuyerUnpaidPolicy(
+  options: { tokenOverride?: string | null; apiUrlOverride?: string; fetchImpl?: typeof fetch } = {}
+): Promise<BuyerApiResult<{ policy: BuyerUnpaidPolicySummary }>> {
+  return buyerApiFetch<{ policy: BuyerUnpaidPolicySummary }>({
+    path: '/api/v1/buyer/unpaid-policy',
+    method: 'GET',
+    tokenOverride: options.tokenOverride,
+    apiUrlOverride: options.apiUrlOverride,
+    fetchImpl: options.fetchImpl
+  });
+}
+
 export async function placeBuyerOrder(params: {
   storeId?: string;
   paymentMethod: PaymentMethod;
-  addressSnapshot: BuyerAddressSnapshot;
+  fulfilmentOption?: FulfilmentOption;
+  addressSnapshot: BuyerAddressSnapshot | { fulfillmentType: 'STORE_PICKUP'; line1: string };
   idempotencyKey: string;
   expectedTotalMinor?: number;
   tokenOverride?: string | null;
@@ -779,6 +1026,7 @@ export async function placeBuyerOrder(params: {
     },
     body: {
       paymentMethod: params.paymentMethod,
+      ...(params.fulfilmentOption ? { fulfilmentOption: params.fulfilmentOption } : {}),
       addressSnapshot: params.addressSnapshot,
       ...(params.expectedTotalMinor !== undefined ? { expectedTotalMinor: params.expectedTotalMinor } : {})
     },

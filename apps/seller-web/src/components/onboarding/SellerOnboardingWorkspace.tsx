@@ -26,6 +26,8 @@ import {
   STORE_CATEGORY_OPTIONS
 } from '../../utils/onboardingConstants';
 import { StoreLocationPicker } from './StoreLocationPicker';
+import { StorefrontAvailabilityView } from '../../utils/sellerStorefront';
+import { SellerStorefrontControlCard } from './SellerStorefrontControlCard';
 import {
   SecureDocumentPreviewModal,
   SecureDocumentPreviewTarget
@@ -36,6 +38,7 @@ export interface SellerOnboardingWorkspaceProps {
   token: string;
   activeStore: AuthorizedSellerStore;
   onStatusSync?: (status: { onboardingStatus: string; submissionsCount: number }) => void;
+  onStorefrontUpdated?: (storefront: StorefrontAvailabilityView) => void;
   onAuthExpired: (message?: string) => void;
 }
 
@@ -44,6 +47,7 @@ export const SellerOnboardingWorkspace: React.FC<SellerOnboardingWorkspaceProps>
   token,
   activeStore,
   onStatusSync,
+  onStorefrontUpdated,
   onAuthExpired
 }) => {
   const allowOwner = canManageStoreKyc(activeStore);
@@ -489,6 +493,16 @@ export const SellerOnboardingWorkspace: React.FC<SellerOnboardingWorkspaceProps>
           </div>
         )}
       </div>
+
+      {/* Storefront Availability Control */}
+      <SellerStorefrontControlCard
+        apiUrl={apiUrl}
+        token={token}
+        activeStore={activeStore}
+        kycStatus={overview.verificationStatus.status}
+        onStorefrontUpdated={onStorefrontUpdated}
+        onAuthExpired={onAuthExpired}
+      />
 
       {/* 2. Store Profile, Physical Shop Eligibility & GPS Location Form */}
       <form

@@ -2,12 +2,15 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AuthorizedSellerStore, hasSellerPermission } from '../../utils/sellerSession';
 import {
   acceptSellerOrder,
+  confirmSellerPickupCollection,
   extractFulfilmentBuyerSummary,
   fetchSellerOrderDelivery,
   fetchSellerOrderDetail,
   fetchSellerOrders,
   formatInrFromMinor,
+  formatSellerFulfilmentOptionLabel,
   formatShortOrderId,
+  getSellerFulfilmentStageMeta,
   getSellerOrderErrorMessage,
   getSellerOrderStatusMeta,
   getSellerPaymentStatusMeta,
@@ -17,7 +20,8 @@ import {
   SellerOrderDetailRecord,
   SellerOrderStatus,
   SellerOrderSummaryMetrics,
-  SellerOrderSummaryRecord
+  SellerOrderSummaryRecord,
+  startSellerOrderPacking
 } from '../../utils/sellerOrders';
 import { SellerOrderActionModal } from './SellerOrderActionModal';
 import { SellerOrderDetailPanel } from './SellerOrderDetailPanel';
@@ -44,10 +48,11 @@ const STATUS_FILTER_TABS: ReadonlyArray<{
   label: string;
 }> = [
   { value: '', label: 'All Orders' },
-  { value: 'PENDING', label: 'Order Placed (ORDER_PLACED)' },
-  { value: 'ACCEPTED', label: 'Accepted (MERCHANT_ACCEPTED)' },
-  { value: 'REJECTED', label: 'Rejected (MERCHANT_REJECTED)' },
-  { value: 'CANCELLED', label: 'Buyer Cancelled (BUYER_CANCELLED)' }
+  { value: 'PENDING', label: 'New Orders' },
+  { value: 'ACCEPTED', label: 'Accepted' },
+  { value: 'REJECTED', label: 'Rejected' },
+  { value: 'CANCELLED', label: 'Buyer Cancelled' },
+  { value: 'EXPIRED', label: 'Payment Expired' }
 ];
 
 export const SellerOrdersWorkspace: React.FC<SellerOrdersWorkspaceProps> = ({
@@ -79,7 +84,9 @@ export const SellerOrdersWorkspace: React.FC<SellerOrdersWorkspaceProps> = ({
   const [deliveryLoading, setDeliveryLoading] = useState(false);
   const [deliveryError, setDeliveryError] = useState<string | null>(null);
   const [deliverySimulationEnabled, setDeliverySimulationEnabled] = useState(true);
+  const [packingSubmitting, setPackingSubmitting] = useState(false);
   const [readySubmitting, setReadySubmitting] = useState(false);
+  const [collectionSubmitting, setCollectionSubmitting] = useState(false);
 
   const [actionModal, setActionModal] = useState<{
     mode: 'ACCEPT' | 'REJECT';
@@ -270,9 +277,79 @@ export const SellerOrdersWorkspace: React.FC<SellerOrdersWorkspaceProps> = ({
 
     setDelivery(res.data.delivery);
     setDeliverySimulationEnabled(res.data.simulationEnabled);
-    setBannerSuccess(
-      `Order #${formatShortOrderId(orderId)} marked ready for pickup. DEMO delivery ${res.data.delivery.partnerReference} assigned to ${res.data.delivery.partnerName} (SIMULATED — no real courier).`
-    );
+    if (res.data.delivery) {
+      setBannerSuccess(
+        `Order #${formatShortOrderId(orderId)} marked ready for pickup. DEMO delivery ${res.data.delivery.partnerReference} assigned to ${res.data.delivery.partnerName} (SIMULATED — no real courier).`
+      );
+    } else {
+      setBannerSuccess(
+        `Order #${formatShortOrderId(orderId)} marked Ready for Customer Collection at store counter.`
+      );
+    }
+    setRefreshTick((t) => t + 1);
+    onOrderActionSuccess?.();
+  };
+
+  const handleStartPacking = async () => {
+    if (!selectedDetail || packingSubmitting) return;
+    const requestedStoreId = activeStore.id;
+    const orderId = selectedDetail.id;
+
+    setPackingSubmitting(true);
+    setBannerError(null);
+    setBannerSuccess(null);
+
+    const res = await startSellerOrderPacking({
+      apiUrl,
+      token,
+      activeStore,
+      orderId
+    });
+    if (activeStoreIdRef.current !== requestedStoreId) return;
+    setPackingSubmitting(false);
+
+    if (res.authExpired) {
+      onAuthExpired(res.error || undefined);
+      return;
+    }
+    if (!res.ok || !res.data) {
+      setBannerError(getSellerOrderErrorMessage(res, 'Could not start packing for this order.'));
+      if (res.status === 409) setRefreshTick((t) => t + 1);
+      return;
+    }
+    setBannerSuccess(`Packing started for order #${formatShortOrderId(orderId)}.`);
+    setRefreshTick((t) => t + 1);
+    onOrderActionSuccess?.();
+  };
+
+  const handleConfirmCollection = async () => {
+    if (!selectedDetail || collectionSubmitting) return;
+    const requestedStoreId = activeStore.id;
+    const orderId = selectedDetail.id;
+
+    setCollectionSubmitting(true);
+    setBannerError(null);
+    setBannerSuccess(null);
+
+    const res = await confirmSellerPickupCollection({
+      apiUrl,
+      token,
+      activeStore,
+      orderId
+    });
+    if (activeStoreIdRef.current !== requestedStoreId) return;
+    setCollectionSubmitting(false);
+
+    if (res.authExpired) {
+      onAuthExpired(res.error || undefined);
+      return;
+    }
+    if (!res.ok || !res.data) {
+      setBannerError(getSellerOrderErrorMessage(res, 'Could not confirm customer pickup collection.'));
+      if (res.status === 409) setRefreshTick((t) => t + 1);
+      return;
+    }
+    setBannerSuccess(`Store pickup collection confirmed for order #${formatShortOrderId(orderId)}.`);
     setRefreshTick((t) => t + 1);
     onOrderActionSuccess?.();
   };
@@ -480,7 +557,7 @@ export const SellerOrdersWorkspace: React.FC<SellerOrdersWorkspaceProps> = ({
           </div>
           <div className="min-w-0 rounded-xl bg-amber-500/10 border border-amber-500/25 p-space-sm">
             <p className="text-[11px] font-semibold text-amber-800 dark:text-amber-300">
-              Awaiting Action (ORDER_PLACED)
+              New Orders Awaiting Decision
             </p>
             <p className="font-headline-sm text-lg font-bold text-on-surface mt-0.5">
               {summary.pendingCount}
@@ -647,10 +724,15 @@ export const SellerOrdersWorkspace: React.FC<SellerOrdersWorkspaceProps> = ({
             </div>
           ) : (
             orders.map((ord) => {
-              const statusMeta = getSellerOrderStatusMeta(ord.status);
-              const payMeta = getSellerPaymentStatusMeta(ord.paymentMethod, ord.paymentStatus);
+              const stageMeta = getSellerFulfilmentStageMeta(ord);
+              const payMeta = getSellerPaymentStatusMeta(
+                ord.paymentMethod,
+                ord.paymentStatus,
+                ord.isDemoPaymentApproved
+              );
               const buyerSummary = extractFulfilmentBuyerSummary(ord);
               const isSelected = selectedOrderId === ord.id;
+              const fulfilmentLabel = formatSellerFulfilmentOptionLabel(ord.fulfilmentOption);
               return (
                 <div
                   key={ord.id}
@@ -665,10 +747,13 @@ export const SellerOrdersWorkspace: React.FC<SellerOrdersWorkspaceProps> = ({
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5 flex-wrap">
                         <span
-                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold ${statusMeta.badgeClass}`}
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-full text-[10px] font-bold ${stageMeta.badgeClass}`}
                         >
-                          <span className={`w-1.5 h-1.5 rounded-full ${statusMeta.dotClass}`} />
-                          <span>{statusMeta.label}</span>
+                          <span className={`w-1.5 h-1.5 rounded-full ${stageMeta.dotClass}`} />
+                          <span>{stageMeta.label}</span>
+                        </span>
+                        <span className="px-2 py-0.5 rounded-full text-[10px] font-bold bg-primary/10 text-primary">
+                          {fulfilmentLabel}
                         </span>
                         <span className="text-[11px] font-mono text-outline">
                           #{formatShortOrderId(ord.id)}
@@ -839,8 +924,12 @@ export const SellerOrdersWorkspace: React.FC<SellerOrdersWorkspaceProps> = ({
               deliveryLoading={deliveryLoading}
               deliveryError={deliveryError}
               deliverySimulationEnabled={deliverySimulationEnabled}
+              packingSubmitting={packingSubmitting}
               readySubmitting={readySubmitting}
+              collectionSubmitting={collectionSubmitting}
+              onStartPacking={() => void handleStartPacking()}
               onMarkReadyForPickup={() => void handleMarkReadyForPickup()}
+              onConfirmCollection={() => void handleConfirmCollection()}
               onRefreshDelivery={() => void loadDelivery(selectedDetail.id)}
             />
           ) : null}

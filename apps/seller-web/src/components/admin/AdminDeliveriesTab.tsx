@@ -16,6 +16,7 @@ export interface AdminDeliveriesTabProps {
   token: string;
   admin: AdminAccountPublic;
   onAuthExpired: (message?: string) => void;
+  onOpenFulfilmentApproval?: () => void;
 }
 
 const EMPTY_SUMMARY: AdminDeliverySummary = {
@@ -71,7 +72,8 @@ export const AdminDeliveriesTab: React.FC<AdminDeliveriesTabProps> = ({
   apiUrl,
   token,
   admin,
-  onAuthExpired
+  onAuthExpired,
+  onOpenFulfilmentApproval
 }) => {
   const [summary, setSummary] = useState<AdminDeliverySummary>(EMPTY_SUMMARY);
   const [deliveries, setDeliveries] = useState<AdminDelivery[]>([]);
@@ -254,9 +256,20 @@ export const AdminDeliveriesTab: React.FC<AdminDeliveriesTabProps> = ({
               audit every transition. No external courier API, real rider, GPS or delivery charge is involved.
             </p>
           </div>
-          <span className="px-2.5 py-1 rounded-full bg-red-500/10 border border-red-500/30 text-[10px] font-extrabold tracking-wide text-red-700 dark:text-red-300 uppercase">
-            DEMO SIMULATION
-          </span>
+          <div className="flex flex-wrap items-center gap-2">
+            {onOpenFulfilmentApproval && (
+              <button
+                type="button"
+                onClick={onOpenFulfilmentApproval}
+                className="px-3 py-1.5 rounded-lg bg-primary text-on-primary text-xs font-bold"
+              >
+                Payment &amp; Fulfilment Approval →
+              </button>
+            )}
+            <span className="px-2.5 py-1 rounded-full bg-red-500/10 border border-red-500/30 text-[10px] font-extrabold tracking-wide text-red-700 dark:text-red-300 uppercase">
+              DEMO SIMULATION
+            </span>
+          </div>
         </div>
       </div>
 
@@ -394,6 +407,13 @@ export const AdminDeliveriesTab: React.FC<AdminDeliveriesTabProps> = ({
                         <td className="py-2.5 pr-3 font-mono font-semibold text-on-surface">{d.partnerReference}</td>
                         <td className="py-2.5 pr-3">
                           <p className="font-semibold text-on-surface">#{d.orderId.slice(0, 8)}</p>
+                          <p className="text-[10px] font-semibold text-primary">
+                            {d.serviceType === 'PRIORITY_DELIVERY'
+                              ? 'Priority Delivery'
+                              : d.serviceType === 'ECO_DELIVERY'
+                                ? 'Eco Delivery'
+                                : d.serviceType}
+                          </p>
                           <p className="text-[10px] text-outline font-mono">{d.orderId}</p>
                         </td>
                         <td className="py-2.5 pr-3 text-on-surface">{d.storeName || '—'}</td>

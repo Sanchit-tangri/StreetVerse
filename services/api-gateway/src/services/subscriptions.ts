@@ -4,11 +4,14 @@ import { StrictPgClient, StrictPgPool, withPgTransaction } from '../db/postgres'
 import { UUID_REGEX } from './inventory';
 import {
   RazorpayClient,
+  RazorpayPaymentEntity,
   RazorpayPlanEntity,
   RazorpayProviderError,
   RazorpaySubscriptionEntity,
+  resolveRazorpayCredentials,
   scrubRazorpayPayload,
-  verifyRazorpayWebhookSignature
+  verifyRazorpayWebhookSignature,
+  verifySubscriptionCheckoutSignature
 } from './razorpayClient';
 import { sanitizeErrorForLog } from '../utils/infraErrors';
 
@@ -140,6 +143,8 @@ export interface SellerStoreBillingOverview {
   storeId: string;
   providerEnv: ProviderEnv;
   providerConfigured: boolean;
+  razorpayKeyId: string | null;
+  razorpayRouteEnabled: boolean;
   subscriptionEnforcementEnabled: boolean;
   hasActiveEntitlement: boolean;
   currentSubscription: StoreSubscriptionRecord | null;
@@ -767,19 +772,21 @@ export async function archiveAdminSubscriptionPlan(
 
 export async function getStoreSubscriptionOverview(
   pool: StrictPgPool,
-  config: Pick<GatewayConfig, 'razorpayMode' | 'razorpayKeyId' | 'razorpayKeySecret' | 'subscriptionEnforcementEnabled'>,
+  config: Pick<GatewayConfig, 'razorpayMode' | 'razorpayKeyId' | 'razorpayKeySecret' | 'subscriptionEnforcementEnabled'> &
+    Partial<Pick<GatewayConfig, 'razorpayRouteEnabled'>>,
   storeId: string
 ): Promise<SellerStoreBillingOverview> {
   if (!UUID_REGEX.test(storeId)) {
     throw new SubscriptionDomainError('INVALID_STORE_ID', 400, 'Valid store UUID is required.');
   }
   const providerEnv: ProviderEnv = config.razorpayMode === 'live' ? 'live' : 'test';
-  const providerConfigured = Boolean(
-    config.razorpayKeyId?.trim() &&
-      config.razorpayKeySecret?.trim() &&
-      !(providerEnv === 'test' && config.razorpayKeyId.trim().startsWith('rzp_live_')) &&
-      !(providerEnv === 'live' && config.razorpayKeyId.trim().startsWith('rzp_test_'))
-  );
+  let resolvedKeyId: string | null = null;
+  try {
+    resolvedKeyId = resolveRazorpayCredentials(config).keyId;
+  } catch {
+    resolvedKeyId = null;
+  }
+  const providerConfigured = Boolean(resolvedKeyId);
 
   const [subsRes, invRes, plansRes] = await Promise.all([
     pool.query(
@@ -812,6 +819,8 @@ export async function getStoreSubscriptionOverview(
     storeId,
     providerEnv,
     providerConfigured,
+    razorpayKeyId: resolvedKeyId,
+    razorpayRouteEnabled: Boolean(config.razorpayRouteEnabled),
     subscriptionEnforcementEnabled: Boolean(config.subscriptionEnforcementEnabled),
     hasActiveEntitlement: currentSubscription?.localStatus === 'ACTIVE',
     currentSubscription,
@@ -1176,6 +1185,212 @@ export async function cancelStoreSubscription(
     }
 
     return mapSubscriptionRow(upd.rows[0]);
+  });
+}
+
+export async function verifyStoreSubscriptionCheckout(
+  pool: StrictPgPool,
+  config: Pick<GatewayConfig, 'razorpayMode' | 'razorpayKeyId' | 'razorpayKeySecret'>,
+  razorpayClient: RazorpayClient,
+  params: {
+    storeId: string;
+    subscriptionId: string;
+    razorpaySubscriptionId: string;
+    razorpayPaymentId: string;
+    razorpaySignature: string;
+  }
+): Promise<{
+  subscription: StoreSubscriptionRecord;
+  alreadyActive: boolean;
+  checkoutVerified: true;
+}> {
+  if (!UUID_REGEX.test(params.storeId) || !UUID_REGEX.test(params.subscriptionId)) {
+    throw new SubscriptionDomainError('INVALID_INPUT', 400, 'Valid storeId and subscriptionId UUIDs are required.');
+  }
+
+  const rzpSubId = typeof params.razorpaySubscriptionId === 'string' ? params.razorpaySubscriptionId.trim() : '';
+  const rzpPayId = typeof params.razorpayPaymentId === 'string' ? params.razorpayPaymentId.trim() : '';
+  const rzpSig = typeof params.razorpaySignature === 'string' ? params.razorpaySignature.trim() : '';
+
+  if (!rzpSubId || !rzpPayId || !rzpSig) {
+    throw new SubscriptionDomainError(
+      'INVALID_INPUT',
+      400,
+      'razorpaySubscriptionId, razorpayPaymentId, and razorpaySignature are required.'
+    );
+  }
+
+  const providerEnv: ProviderEnv = config.razorpayMode === 'live' ? 'live' : 'test';
+  let creds: { mode: 'test' | 'live'; keyId: string; keySecret: string };
+  try {
+    creds = resolveRazorpayCredentials(config);
+  } catch (err) {
+    if (err instanceof RazorpayProviderError) {
+      throw new SubscriptionDomainError(err.code, err.status, err.message);
+    }
+    throw err;
+  }
+
+  if (!razorpayClient.isConfigured()) {
+    throw new SubscriptionDomainError('PROVIDER_NOT_CONFIGURED', 503, 'Razorpay subscription billing is not configured.');
+  }
+  if (razorpayClient.mode !== providerEnv) {
+    throw new SubscriptionDomainError(
+      'PROVIDER_ENVIRONMENT_MISMATCH',
+      503,
+      'Razorpay client environment does not match gateway configuration.'
+    );
+  }
+
+  const curRes = await pool.query(
+    `SELECT ss.*, m.business_name AS store_name
+     FROM store_subscriptions ss
+     JOIN merchants m ON m.id = ss.merchant_id
+     WHERE ss.id = $1 AND ss.merchant_id = $2 AND ss.provider_env = $3`,
+    [params.subscriptionId, params.storeId, providerEnv]
+  );
+  if (curRes.rows.length === 0) {
+    throw new SubscriptionDomainError('SUBSCRIPTION_NOT_FOUND', 404, 'Subscription not found for this store.');
+  }
+  const cur = curRes.rows[0];
+  const storedSubId = typeof cur.razorpay_subscription_id === 'string' ? cur.razorpay_subscription_id.trim() : '';
+  if (!storedSubId || storedSubId !== rzpSubId) {
+    throw new SubscriptionDomainError(
+      'SUBSCRIPTION_MISMATCH',
+      400,
+      'Returned Razorpay subscription ID does not match the store subscription record.'
+    );
+  }
+
+  const sigCheck = verifySubscriptionCheckoutSignature({
+    razorpaySubscriptionId: storedSubId,
+    razorpayPaymentId: rzpPayId,
+    signature: rzpSig,
+    keySecret: creds.keySecret
+  });
+  if (!sigCheck.valid) {
+    throw new SubscriptionDomainError('INVALID_CHECKOUT_SIGNATURE', 400, sigCheck.reason);
+  }
+
+  let authoritativeSub: RazorpaySubscriptionEntity;
+  try {
+    authoritativeSub = await razorpayClient.fetchSubscription(storedSubId);
+  } catch (err) {
+    if (err instanceof RazorpayProviderError) {
+      throw new SubscriptionDomainError(err.code, err.status, err.message);
+    }
+    throw err;
+  }
+
+  let authoritativePayment: RazorpayPaymentEntity | null = null;
+  try {
+    authoritativePayment = await razorpayClient.fetchPayment(rzpPayId);
+  } catch {
+    authoritativePayment = null;
+  }
+
+  return withPgTransaction(pool, async (client) => {
+    const lockedRes = await client.query(
+      `SELECT * FROM store_subscriptions WHERE id = $1 FOR UPDATE`,
+      [params.subscriptionId]
+    );
+    const existing = lockedRes.rows[0];
+    const existingLocal = existing.local_status as LocalSubscriptionStatus;
+
+    const candidateProviderStatus = String(authoritativeSub.status || existing.provider_status);
+    const candidateLocal = mapProviderToLocalSubscriptionStatus(candidateProviderStatus);
+
+    let shouldUpdateStatus = true;
+    if (TERMINAL_LOCAL_STATUSES.has(existingLocal) && !TERMINAL_LOCAL_STATUSES.has(candidateLocal)) {
+      shouldUpdateStatus = false;
+    }
+    const curRank = EARLY_LIFECYCLE_RANK[String(existing.provider_status)] ?? -1;
+    const newRank = EARLY_LIFECYCLE_RANK[candidateProviderStatus] ?? -1;
+    if (curRank > 0 && newRank > 0 && newRank < curRank) {
+      shouldUpdateStatus = false;
+    }
+
+    if (authoritativePayment && authoritativePayment.status === 'captured' && authoritativePayment.captured === true) {
+      await client.query(
+        `INSERT INTO subscription_invoices
+           (subscription_id, merchant_id, provider_env, razorpay_invoice_id, razorpay_payment_id,
+            amount_minor, currency, status, billing_start, billing_end, paid_at, provider_payload_summary)
+         VALUES ($1, $2, $3, $4, $5, $6, 'INR', 'CHARGED', $7, $8, CURRENT_TIMESTAMP, $9::jsonb)
+         ON CONFLICT (provider_env, razorpay_payment_id) WHERE razorpay_payment_id IS NOT NULL DO NOTHING`,
+        [
+          existing.id,
+          existing.merchant_id,
+          providerEnv,
+          authoritativePayment.invoice_id ?? null,
+          rzpPayId,
+          Number.isSafeInteger(authoritativePayment.amount)
+            ? Number(authoritativePayment.amount)
+            : Number(existing.price_minor_snapshot),
+          unixToDate(authoritativeSub.current_start),
+          unixToDate(authoritativeSub.current_end),
+          JSON.stringify(scrubRazorpayPayload({ source: 'checkout_verify', paymentId: rzpPayId }))
+        ]
+      );
+    }
+
+    let finalRow = existing;
+    if (shouldUpdateStatus) {
+      const nextActivatedAt = candidateLocal === 'ACTIVE' ? new Date() : null;
+      const nextEndedAt = ['CANCELLED', 'COMPLETED', 'EXPIRED'].includes(candidateLocal) ? new Date() : null;
+
+      const updRes = await client.query(
+        `UPDATE store_subscriptions
+         SET provider_status = $1,
+             local_status = $2,
+             paid_count = GREATEST(paid_count, COALESCE($3::int, paid_count)),
+             current_start = COALESCE($4::timestamptz, current_start),
+             current_end = COALESCE($5::timestamptz, current_end),
+             next_charge_at = COALESCE($6::timestamptz, next_charge_at),
+             activated_at = COALESCE(activated_at, $7::timestamptz),
+             ended_at = COALESCE(ended_at, $8::timestamptz),
+             last_provider_synced_at = CURRENT_TIMESTAMP,
+             updated_at = CURRENT_TIMESTAMP
+         WHERE id = $9
+         RETURNING *`,
+        [
+          candidateProviderStatus,
+          candidateLocal,
+          typeof authoritativeSub.paid_count === 'number' && authoritativeSub.paid_count >= 0
+            ? authoritativeSub.paid_count
+            : null,
+          unixToDate(authoritativeSub.current_start),
+          unixToDate(authoritativeSub.current_end),
+          unixToDate(authoritativeSub.charge_at),
+          nextActivatedAt,
+          nextEndedAt,
+          existing.id
+        ]
+      );
+      finalRow = updRes.rows[0];
+
+      if (candidateLocal === 'ACTIVE' && existingLocal !== 'ACTIVE') {
+        await queueSubscriptionOwnerNotification(client, {
+          merchantId: String(existing.merchant_id),
+          eventType: 'SUBSCRIPTION_ACTIVATED',
+          payload: {
+            subscriptionId: String(existing.id),
+            razorpaySubscriptionId: storedSubId,
+            razorpayPaymentId: rzpPayId,
+            businessName: String(cur.store_name),
+            planName: String(existing.plan_name_snapshot),
+            priceMinor: Number(existing.price_minor_snapshot),
+            localStatus: candidateLocal
+          }
+        });
+      }
+    }
+
+    const mapped = mapSubscriptionRow(finalRow);
+    return {
+      subscription: mapped,
+      alreadyActive: existingLocal === 'ACTIVE' && mapped.localStatus === 'ACTIVE',
+      checkoutVerified: true
+    };
   });
 }
 

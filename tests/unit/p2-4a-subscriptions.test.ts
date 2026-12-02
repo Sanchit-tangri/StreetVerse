@@ -4,11 +4,13 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { parseGatewayConfig, GatewayConfig } from '../../services/api-gateway/src/config/env';
 import {
+  buildSubscriptionCheckoutSignaturePayload,
   createRazorpayClient,
   RazorpayProviderError,
   resolveRazorpayCredentials,
   scrubRazorpayPayload,
-  verifyRazorpayWebhookSignature
+  verifyRazorpayWebhookSignature,
+  verifySubscriptionCheckoutSignature
 } from '../../services/api-gateway/src/services/razorpayClient';
 import {
   assertRazorpayPlanMatchesConfig,
@@ -28,7 +30,8 @@ import {
   isTerminalSubscriptionStatus,
   fetchStoreSubscriptionOverview,
   createStoreSubscriptionApi,
-  cancelStoreSubscriptionApi
+  cancelStoreSubscriptionApi,
+  verifyStoreSubscriptionCheckoutApi
 } from '../../apps/seller-web/src/utils/sellerBilling';
 import { fetchAdminSubscriptionPlans, createAdminSubscriptionPlanApi } from '../../apps/seller-web/src/utils/adminBilling';
 
@@ -291,6 +294,35 @@ async function runUnitTests(): Promise<void> {
     assert.equal((scrubbed as any).token_id, '[REDACTED]');
     assert.equal((scrubbed as any).nested.key_secret, '[REDACTED]');
     assert.equal((scrubbed as any).nested.amount, 49900);
+
+    // Subscription Checkout HMAC (`<subscription_id>|<payment_id>`)
+    const keySec = 'rzp_sub_checkout_secret_123';
+    const subPayload = buildSubscriptionCheckoutSignaturePayload({
+      razorpaySubscriptionId: 'sub_Demo123',
+      razorpayPaymentId: 'pay_Demo456'
+    });
+    assert.equal(subPayload, 'sub_Demo123|pay_Demo456');
+    const validSubCheckoutSig = crypto.createHmac('sha256', keySec).update(subPayload).digest('hex');
+    assert.deepEqual(
+      verifySubscriptionCheckoutSignature({
+        razorpaySubscriptionId: 'sub_Demo123',
+        razorpayPaymentId: 'pay_Demo456',
+        signature: validSubCheckoutSig,
+        keySecret: keySec
+      }),
+      { valid: true }
+    );
+    // Swapped order `<payment_id>|<subscription_id>` must fail
+    const swappedSig = crypto.createHmac('sha256', keySec).update('pay_Demo456|sub_Demo123').digest('hex');
+    assert.equal(
+      verifySubscriptionCheckoutSignature({
+        razorpaySubscriptionId: 'sub_Demo123',
+        razorpayPaymentId: 'pay_Demo456',
+        signature: swappedSig,
+        keySecret: keySec
+      }).valid,
+      false
+    );
     passed.push('webhook-hmac-and-payload-scrubbing');
   }
 
@@ -436,6 +468,17 @@ async function runUnitTests(): Promise<void> {
       cancelAtCycleEnd: false
     });
     assert.equal(staffCancel.status, 403);
+
+    const staffVerify = await verifyStoreSubscriptionCheckoutApi({
+      token: fakeJwt,
+      activeStore: staffStore,
+      subscriptionId: 'sub-1',
+      razorpaySubscriptionId: 'sub_Demo1',
+      razorpayPaymentId: 'pay_Demo1',
+      razorpaySignature: 'a'.repeat(64)
+    });
+    assert.equal(staffVerify.status, 403);
+    assert.equal(staffVerify.code, 'BILLING_OWNER_REQUIRED');
 
     const reviewerAdmin = {
       id: 'adm-1',
