@@ -21,6 +21,7 @@ import {
   FulfilmentDomainError,
   startOrderPacking
 } from '../services/fulfilment';
+import { DiscoveryEventPublisher, NOOP_DISCOVERY_PUBLISHER } from '../realtime/discoverySocket';
 
 function handleSellerOrderError(res: Response, err: unknown) {
   if (err instanceof OrderDomainError) {
@@ -55,7 +56,11 @@ function handleSellerOrderError(res: Response, err: unknown) {
   return res.status(mapped.status).json({ error: mapped.message, code: mapped.code });
 }
 
-export function createSellerOrderRouter(pool: StrictPgPool, config: GatewayConfig): Router {
+export function createSellerOrderRouter(
+  pool: StrictPgPool,
+  config: GatewayConfig,
+  discoveryPublisher: DiscoveryEventPublisher = NOOP_DISCOVERY_PUBLISHER
+): Router {
   const router = Router({ mergeParams: true });
 
   router.use(requireSellerJwt(config));
@@ -179,11 +184,16 @@ export function createSellerOrderRouter(pool: StrictPgPool, config: GatewayConfi
   // POST /api/v1/seller/stores/:storeId/orders/:orderId/reject
   router.post('/:orderId/reject', requireOrderManage, async (req: AuthenticatedRequest, res: Response) => {
     try {
+      const storeId = req.storeAccess!.storeId;
       const result = await rejectOrder(pool, {
-        storeId: req.storeAccess!.storeId,
+        storeId,
         orderId: String(req.params.orderId || '').trim(),
         actorSellerAccountId: req.auth!.sub,
         reason: (req.body as { reason?: unknown })?.reason
+      });
+      discoveryPublisher.emitStorefrontInventoryChanged({
+        storeId,
+        availabilityStatus: 'UPDATED'
       });
       return res.json({ success: true, ...result });
     } catch (err) {

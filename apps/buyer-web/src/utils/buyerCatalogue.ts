@@ -78,6 +78,8 @@ export interface PublicStoreSummary {
   is_open: boolean;
   rating: number | null;
   distance_meters?: number | null;
+  within_initial_radius?: boolean | null;
+  discovery_band?: 'WITHIN_2_KM' | 'EXPANDED_2_TO_5_KM' | null;
   active_listing_count: number;
   available_listing_count?: number;
   min_price: number | null;
@@ -342,6 +344,7 @@ export function groupStoreSpecificProductListings(
 async function fetchPublicJson<T>(params: {
   url: string;
   fetchImpl?: typeof fetch;
+  signal?: AbortSignal;
   networkErrorMessage: string;
 }): Promise<CatalogueApiResult<T>> {
   const fetchImpl = params.fetchImpl || (typeof fetch !== 'undefined' ? fetch : null);
@@ -358,6 +361,7 @@ async function fetchPublicJson<T>(params: {
   try {
     const res = await fetchImpl(params.url, {
       method: 'GET',
+      signal: params.signal,
       headers: {
         'ngrok-skip-browser-warning': 'true'
       }
@@ -379,7 +383,16 @@ async function fetchPublicJson<T>(params: {
       error: null,
       code: null
     };
-  } catch {
+  } catch (err) {
+    if ((err as { name?: string })?.name === 'AbortError') {
+      return {
+        ok: false,
+        status: 0,
+        data: null,
+        error: 'Request cancelled.',
+        code: 'ABORTED'
+      };
+    }
     return {
       ok: false,
       status: 0,
@@ -400,6 +413,7 @@ export async function fetchPublicEligibleStores(params: {
   radiusKm?: number | null;
   limit?: number;
   offset?: number;
+  signal?: AbortSignal;
   fetchImpl?: typeof fetch;
 }): Promise<
   CatalogueApiResult<{
@@ -419,9 +433,9 @@ export async function fetchPublicEligibleStores(params: {
   if (isValidCoordinatePair(params.lat, params.lng)) {
     qs.set('lat', String(params.lat));
     qs.set('lng', String(params.lng));
-    if (typeof params.radiusKm === 'number' && params.radiusKm >= 0.1 && params.radiusKm <= 5) {
-      qs.set('radiusKm', String(params.radiusKm));
-    }
+    // Strictly permit only 2 km (default) or 5 km (expanded); reject/clamp any invalid value safely.
+    const effectiveRadius = params.radiusKm === 5 ? 5 : 2;
+    qs.set('radiusKm', String(effectiveRadius));
   }
   if (typeof params.limit === 'number') qs.set('limit', String(params.limit));
   if (typeof params.offset === 'number') qs.set('offset', String(params.offset));
@@ -430,6 +444,7 @@ export async function fetchPublicEligibleStores(params: {
   return fetchPublicJson({
     url: `${baseUrl}/api/v1/catalogue/stores${query}`,
     fetchImpl: params.fetchImpl,
+    signal: params.signal,
     networkErrorMessage: 'Unable to load StreetVerse grocery stores right now. Please retry.'
   });
 }

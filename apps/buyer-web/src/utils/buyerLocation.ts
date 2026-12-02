@@ -1,11 +1,20 @@
-import { resolveBuyerApiUrl, SessionStorageLike } from './buyerSession';
+import { buildBuyerAuthHeaders, resolveBuyerApiUrl, SessionStorageLike } from './buyerSession';
 
 export const BUYER_SELECTED_LOCATION_STORAGE_KEY = 'streetverse_buyer_selected_location';
 export const BUYER_SAVED_ADDRESSES_STORAGE_KEY = 'streetverse_buyer_saved_addresses';
 
+export const DEFAULT_DISCOVERY_RADIUS_KM = 2 as const;
+export const EXPANDED_DISCOVERY_RADIUS_KM = 5 as const;
+export const MAX_DISCOVERY_RADIUS_KM = 5 as const;
+
+export function normalizeDiscoveryRadiusKm(radius: number | null | undefined): 2 | 5 {
+  return radius === 5 ? 5 : 2;
+}
+
 export type BuyerLocationSource =
   | 'PROFILE_ADDRESS'
   | 'SAVED_ADDRESS'
+  | 'SERVER_ADDRESS'
   | 'MANUAL'
   | 'MAP_PIN'
   | 'GPS'
@@ -25,10 +34,27 @@ export interface BuyerSelectedLocation {
 export interface BuyerSavedAddress {
   id: string;
   label: string;
+  addressLine?: string;
   pincode: string | null;
   latitude: number | null;
   longitude: number | null;
-  source: 'PROFILE_ADDRESS' | 'SAVED_ADDRESS';
+  isDefault?: boolean;
+  geocodeStatus?: 'RESOLVED' | 'FAILED' | 'PENDING';
+  source: 'PROFILE_ADDRESS' | 'SAVED_ADDRESS' | 'SERVER_ADDRESS';
+}
+
+export interface ServerBuyerAddress {
+  id: string;
+  label: string | null;
+  addressLine: string;
+  city: string | null;
+  state: string | null;
+  pincode: string | null;
+  latitude: number | null;
+  longitude: number | null;
+  geocodeStatus: 'RESOLVED' | 'FAILED' | 'PENDING';
+  isDefault: boolean;
+  updatedAt: string;
 }
 
 export interface GeolocationResult {
@@ -154,10 +180,7 @@ export function createManualBuyerLocation(
     pincode: extractPincodeFromText(resolvedLabel),
     latitude: lat,
     longitude: lng,
-    preferredRadiusKm:
-      typeof coords?.radiusKm === 'number' && coords.radiusKm >= 0.1 && coords.radiusKm <= 5
-        ? coords.radiusKm
-        : null,
+    preferredRadiusKm: hasCoords ? normalizeDiscoveryRadiusKm(coords?.radiusKm) : null,
     source: coords?.source ?? (hasCoords && !cleaned ? 'MAP_PIN' : 'MANUAL')
   };
 }
@@ -175,25 +198,22 @@ export function readSelectedBuyerLocation(
         if (parsed && typeof parsed.label === 'string' && parsed.label.trim().length > 0 && parsed.source !== 'UNSET') {
           const lat = typeof parsed.latitude === 'number' && Number.isFinite(parsed.latitude) ? parsed.latitude : null;
           const lng = typeof parsed.longitude === 'number' && Number.isFinite(parsed.longitude) ? parsed.longitude : null;
+          const validCoords = isValidCoordinatePair(lat, lng);
           return {
             id: typeof parsed.id === 'string' ? parsed.id : 'saved-loc',
             label: parsed.label.trim(),
             searchToken: typeof parsed.searchToken === 'string' ? parsed.searchToken : deriveLocationSearchToken(parsed.label),
             pincode: typeof parsed.pincode === 'string' ? parsed.pincode : extractPincodeFromText(parsed.label),
-            latitude: isValidCoordinatePair(lat, lng) ? lat : null,
-            longitude: isValidCoordinatePair(lat, lng) ? lng : null,
-            preferredRadiusKm:
-              typeof parsed.preferredRadiusKm === 'number' &&
-              parsed.preferredRadiusKm >= 0.1 &&
-              parsed.preferredRadiusKm <= 5
-                ? parsed.preferredRadiusKm
-                : null,
+            latitude: validCoords ? lat : null,
+            longitude: validCoords ? lng : null,
+            preferredRadiusKm: validCoords ? normalizeDiscoveryRadiusKm(parsed.preferredRadiusKm) : null,
             source:
               parsed.source === 'PROFILE_ADDRESS' ||
-              parsed.source === 'SAVED_ADDRESS' ||
-              parsed.source === 'MANUAL' ||
-              parsed.source === 'MAP_PIN' ||
-              parsed.source === 'GPS'
+                parsed.source === 'SAVED_ADDRESS' ||
+                parsed.source === 'SERVER_ADDRESS' ||
+                parsed.source === 'MANUAL' ||
+                parsed.source === 'MAP_PIN' ||
+                parsed.source === 'GPS'
                 ? parsed.source
                 : 'MANUAL'
           };
@@ -465,6 +485,278 @@ export async function geocodeAddressWithOsm(params: {
   }
 }
 
+export async function geocodeBuyerAddress(params: {
+  address: string;
+  city?: string | null;
+  state?: string | null;
+  pincode?: string | null;
+  apiUrl?: string;
+  fetchImpl?: typeof fetch;
+}): Promise<
+  | { ok: true; best: OsmGeocodeCandidate; candidates: OsmGeocodeCandidate[] }
+  | { ok: false; code?: string; error: string }
+> {
+  const trimmed = params.address.trim();
+  if (!trimmed) {
+    return {
+      ok: false,
+      code: 'ADDRESS_REQUIRED',
+      error: 'Please enter your delivery address, neighborhood, or 6-digit PIN code.'
+    };
+  }
+  const fetchImpl = params.fetchImpl || (typeof fetch !== 'undefined' ? fetch : null);
+  if (!fetchImpl) {
+    return {
+      ok: false,
+      code: 'FETCH_UNAVAILABLE',
+      error: 'Unable to locate this address right now because network access is unavailable.'
+    };
+  }
+
+  const baseUrl = resolveBuyerApiUrl(params.apiUrl);
+  try {
+    const res = await fetchImpl(`${baseUrl}/api/v1/location/geocode`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'ngrok-skip-browser-warning': 'true'
+      },
+      body: JSON.stringify({
+        address: trimmed,
+        ...(params.city ? { city: params.city } : {}),
+        ...(params.state ? { state: params.state } : {}),
+        ...(params.pincode ? { pincode: params.pincode } : {})
+      })
+    });
+    const data = (await res.json().catch(() => null)) as {
+      ok?: boolean;
+      success?: boolean;
+      error?: string;
+      code?: string;
+      best?: OsmGeocodeCandidate;
+      candidates?: OsmGeocodeCandidate[];
+    } | null;
+
+    if (!res.ok || !data?.best || !isValidCoordinatePair(data.best.latitude, data.best.longitude)) {
+      return {
+        ok: false,
+        code: typeof data?.code === 'string' ? data.code : 'ADDRESS_GEOCODE_FAILED',
+        error:
+          typeof data?.error === 'string' && data.error.trim()
+            ? data.error
+            : 'We could not pinpoint this address on the map. Please add a landmark, neighborhood, city, or 6-digit PIN code.'
+      };
+    }
+
+    const candidates = Array.isArray(data.candidates) && data.candidates.length > 0 ? data.candidates : [data.best];
+    return {
+      ok: true,
+      best: data.best,
+      candidates
+    };
+  } catch {
+    return {
+      ok: false,
+      code: 'GEOCODE_NETWORK_ERROR',
+      error: 'Could not verify address coordinates right now. Please try again or refine your address.'
+    };
+  }
+}
+
+export function serverAddressToBuyerLocation(
+  addr: ServerBuyerAddress,
+  radiusKm: 2 | 5 = 2
+): BuyerSelectedLocation {
+  const validCoords = isValidCoordinatePair(addr.latitude, addr.longitude);
+  const text = (addr.addressLine || addr.label || '').trim();
+  return {
+    id: addr.id,
+    label: text,
+    searchToken: deriveLocationSearchToken(text),
+    pincode: addr.pincode ?? extractPincodeFromText(text),
+    latitude: validCoords ? addr.latitude : null,
+    longitude: validCoords ? addr.longitude : null,
+    preferredRadiusKm: validCoords ? radiusKm : null,
+    source: 'SAVED_ADDRESS'
+  };
+}
+
+export function mergeBuyerSavedAddresses(
+  serverAddresses: ServerBuyerAddress[],
+  localAddresses: BuyerSavedAddress[]
+): BuyerSavedAddress[] {
+  const merged: BuyerSavedAddress[] = [];
+  const seenLabels = new Set<string>();
+
+  for (const s of serverAddresses) {
+    const clean = (s.addressLine || '').trim();
+    if (!clean) continue;
+    seenLabels.add(clean.toLowerCase());
+    merged.push({
+      id: s.id,
+      label: clean,
+      addressLine: clean,
+      pincode: s.pincode ?? extractPincodeFromText(clean),
+      latitude: isValidCoordinatePair(s.latitude, s.longitude) ? s.latitude : null,
+      longitude: isValidCoordinatePair(s.latitude, s.longitude) ? s.longitude : null,
+      isDefault: s.isDefault,
+      geocodeStatus: s.geocodeStatus,
+      source: 'SERVER_ADDRESS'
+    });
+  }
+
+  for (const loc of localAddresses) {
+    const key = loc.label.trim().toLowerCase();
+    if (!key || seenLabels.has(key)) continue;
+    seenLabels.add(key);
+    merged.push(loc);
+  }
+
+  return merged;
+}
+
+export async function fetchBuyerAddressesFromServer(params: {
+  token: string;
+  apiUrl?: string;
+  fetchImpl?: typeof fetch;
+}): Promise<{ ok: true; addresses: ServerBuyerAddress[] } | { ok: false; error: string }> {
+  const fetchImpl = params.fetchImpl || (typeof fetch !== 'undefined' ? fetch : null);
+  if (!fetchImpl || !params.token) {
+    return { ok: false, error: 'Authentication or network client missing.' };
+  }
+  const baseUrl = resolveBuyerApiUrl(params.apiUrl);
+  try {
+    const res = await fetchImpl(`${baseUrl}/api/user/addresses`, {
+      method: 'GET',
+      headers: buildBuyerAuthHeaders(params.token)
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: typeof data?.error === 'string' ? data.error : 'Unable to fetch saved addresses.'
+      };
+    }
+    return {
+      ok: true,
+      addresses: Array.isArray(data?.addresses) ? data.addresses : []
+    };
+  } catch {
+    return { ok: false, error: 'Network error while fetching saved addresses.' };
+  }
+}
+
+export async function createBuyerAddressOnServer(params: {
+  token: string;
+  payload: {
+    label?: string | null;
+    addressLine: string;
+    city?: string | null;
+    state?: string | null;
+    pincode?: string | null;
+    latitude?: number | null;
+    longitude?: number | null;
+    isDefault?: boolean;
+  };
+  apiUrl?: string;
+  fetchImpl?: typeof fetch;
+}): Promise<{ ok: true; address: ServerBuyerAddress } | { ok: false; code?: string; error: string }> {
+  const fetchImpl = params.fetchImpl || (typeof fetch !== 'undefined' ? fetch : null);
+  if (!fetchImpl || !params.token) {
+    return { ok: false, error: 'Authentication or network client missing.' };
+  }
+  const baseUrl = resolveBuyerApiUrl(params.apiUrl);
+  try {
+    const res = await fetchImpl(`${baseUrl}/api/user/addresses`, {
+      method: 'POST',
+      headers: {
+        ...buildBuyerAuthHeaders(params.token),
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify(params.payload)
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.address) {
+      return {
+        ok: false,
+        code: typeof data?.code === 'string' ? data.code : 'CREATE_ADDRESS_FAILED',
+        error: typeof data?.error === 'string' ? data.error : 'Could not save delivery address.'
+      };
+    }
+    return { ok: true, address: data.address };
+  } catch {
+    return { ok: false, error: 'Network error while saving delivery address.' };
+  }
+}
+
+export async function selectDefaultBuyerAddressOnServer(params: {
+  token: string;
+  addressId: string;
+  payload?: {
+    addressLine?: string;
+    latitude?: number | null;
+    longitude?: number | null;
+    isDefault?: boolean;
+  };
+  apiUrl?: string;
+  fetchImpl?: typeof fetch;
+}): Promise<{ ok: true; address: ServerBuyerAddress } | { ok: false; error: string }> {
+  const fetchImpl = params.fetchImpl || (typeof fetch !== 'undefined' ? fetch : null);
+  if (!fetchImpl || !params.token) {
+    return { ok: false, error: 'Authentication or network client missing.' };
+  }
+  const baseUrl = resolveBuyerApiUrl(params.apiUrl);
+  try {
+    const res = await fetchImpl(`${baseUrl}/api/user/addresses/${encodeURIComponent(params.addressId)}`, {
+      method: 'PATCH',
+      headers: {
+        ...buildBuyerAuthHeaders(params.token),
+        'Content-Type': 'application/json'
+      },
+      body: JSON.stringify({ ...(params.payload || {}), isDefault: true })
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok || !data?.address) {
+      return {
+        ok: false,
+        error: typeof data?.error === 'string' ? data.error : 'Could not select delivery address.'
+      };
+    }
+    return { ok: true, address: data.address };
+  } catch {
+    return { ok: false, error: 'Network error while selecting delivery address.' };
+  }
+}
+
+export async function deleteBuyerAddressOnServer(params: {
+  token: string;
+  addressId: string;
+  apiUrl?: string;
+  fetchImpl?: typeof fetch;
+}): Promise<{ ok: boolean; error?: string }> {
+  const fetchImpl = params.fetchImpl || (typeof fetch !== 'undefined' ? fetch : null);
+  if (!fetchImpl || !params.token) {
+    return { ok: false, error: 'Authentication or network client missing.' };
+  }
+  const baseUrl = resolveBuyerApiUrl(params.apiUrl);
+  try {
+    const res = await fetchImpl(`${baseUrl}/api/user/addresses/${encodeURIComponent(params.addressId)}`, {
+      method: 'DELETE',
+      headers: buildBuyerAuthHeaders(params.token)
+    });
+    const data = await res.json().catch(() => null);
+    if (!res.ok) {
+      return {
+        ok: false,
+        error: typeof data?.error === 'string' ? data.error : 'Could not delete saved address.'
+      };
+    }
+    return { ok: true };
+  } catch {
+    return { ok: false, error: 'Network error while deleting saved address.' };
+  }
+}
+
 export function buildStoreCoverageNotice(params: {
   selectedLocation: BuyerSelectedLocation;
   filterByLocationText: boolean;
@@ -479,36 +771,37 @@ export function buildStoreCoverageNotice(params: {
     if (totalStores === 0) {
       return {
         tone: 'warning',
-        title: `No Eligible Stores Within ${discovery.appliedRadiusKm} km (${selectedLocation.label})`,
+        title: `No stores found within ${discovery.appliedRadiusKm} km (${selectedLocation.label})`,
         detail:
-          discovery.eligibility?.note ||
-          `No open, Admin-approved stores with active listings fell within the ${discovery.appliedRadiusKm} km straight-line discovery radius (max ${discovery.maxRadiusKm} km). Clear location coordinates to browse all covered stores.`
+          discovery.appliedRadiusKm === 2
+            ? `No stores found within 2 km of your selected address. You can expand search to 5 km or choose another delivery address.`
+            : `No open, Admin-approved stores with in-stock listings were found within the 5 km maximum radius of your selected address.`
       };
     }
-    if (discovery.expanded) {
+    if (discovery.appliedRadiusKm === 5) {
       return {
-        tone: 'warning',
-        title: `Discovery Expanded to ${discovery.appliedRadiusKm} km Straight-Line Radius`,
+        tone: 'info',
+        title: `Expanded search active: within 5 km (${selectedLocation.label})`,
         detail:
           discovery.eligibility?.note ||
-          `No eligible stores were within ${discovery.initialRadiusKm} km, so straight-line discovery expanded automatically to ${discovery.appliedRadiusKm} km (serviceability confirmation and delivery ETA remain unverified).`
+          'Showing nearest eligible stores within 5 km straight-line distance (2 km stores shown first, followed by additional stores in 2–5 km). Stores beyond 5 km never appear.'
       };
     }
     return {
       tone: 'info',
-      title: `Nearby Discovery Active Within ${discovery.appliedRadiusKm} km (${selectedLocation.label})`,
+      title: `Delivering within 2 km of ${selectedLocation.label}`,
       detail:
         discovery.eligibility?.note ||
-        `Showing open, Admin-approved stores within ${discovery.appliedRadiusKm} km straight-line distance. Delivery eligibility and platform coverage are tracked separately.`
+        'Showing nearest eligible open stores within 2 km straight-line distance. Optionally expand to 5 km max if you want more options.'
     };
   }
 
   if (selectedLocation.source === 'GPS' || hasCoords) {
     return {
-      tone: 'warning',
-      title: `Coordinates Ready (${selectedLocation.latitude}, ${selectedLocation.longitude})`,
+      tone: 'info',
+      title: `Location coordinates ready (${selectedLocation.label})`,
       detail:
-        'Public catalogue discovery filters open, Admin-approved stores by straight-line radius (2 km → 3 km → 5 km max). Merchant delivery radius and platform coverage remain separate.'
+        'Nearby discovery searches open, Admin-approved stores within 2 km first, with an optional expansion to 5 km max.'
     };
   }
 
@@ -517,24 +810,24 @@ export function buildStoreCoverageNotice(params: {
       tone: 'warning',
       title: `No Eligible Stores Matched "${selectedLocation.searchToken}"`,
       detail:
-        'No open, Admin-approved stores currently matched this area/pincode text fallback. You can add map coordinates for spatial discovery or clear the filter.'
+        'No open, Admin-approved stores currently matched this area/pincode text fallback. Add/locate your address coordinates for 2 km spatial discovery.'
     };
   }
 
   if (hasExplicitArea) {
     return {
-      tone: 'info',
-      title: `Selected Address (Text Fallback): ${selectedLocation.label}`,
+      tone: 'warning',
+      title: `Coordinates missing for "${selectedLocation.label}"`,
       detail:
-        'No coordinates are attached to this saved address yet. Add GPS or map coordinates for radius-based spatial discovery, or filter by pincode/area text.'
+        'We could not locate coordinates for this address yet. Click Change Location to refine the address (city, landmark, 6-digit PIN) or drop a map pin.'
     };
   }
 
   return {
     tone: 'info',
-    title: 'Browsing All Eligible Open Stores Across StreetVerse',
+    title: 'Select a delivery address to discover nearby stores within 2 km',
     detail:
-      'Set GPS or map coordinates for hyperlocal radius discovery (2 km → 3 km → 5 km max), or enter a pincode/area fallback. Delivery eligibility is not assumed.'
+      'Add or select a delivery address to automatically see eligible stores within 2 km (optionally expandable up to 5 km max).'
   };
 }
 

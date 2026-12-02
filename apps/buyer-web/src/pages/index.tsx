@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import Link from 'next/link';
 import { useRouter } from 'next/router';
 import { MapPin, RefreshCw, Store } from 'lucide-react';
@@ -22,11 +22,19 @@ import {
   BuyerSavedAddress,
   BuyerSelectedLocation,
   createUnsetLocation,
+  fetchBuyerAddressesFromServer,
   isValidCoordinatePair,
+  mergeBuyerSavedAddresses,
+  normalizeDiscoveryRadiusKm,
   readSavedBuyerAddresses,
   readSelectedBuyerLocation,
-  saveSelectedBuyerLocation
+  saveSelectedBuyerLocation,
+  serverAddressToBuyerLocation
 } from '../utils/buyerLocation';
+import {
+  connectDiscoverySocket,
+  DiscoverySocketState
+} from '../utils/discoveryRealtime';
 import {
   AuthenticatedBuyerUser,
   buildBuyerAuthHeaders,
@@ -47,8 +55,17 @@ export default function BuyerGroceryHomePage() {
   );
   const [savedAddresses, setSavedAddresses] = useState<BuyerSavedAddress[]>([]);
   const [filterByLocationText, setFilterByLocationText] = useState<boolean>(false);
-  const [selectedRadiusKm, setSelectedRadiusKm] = useState<number | null>(null);
+  const [selectedRadiusKm, setSelectedRadiusKm] = useState<2 | 5>(2);
   const [openLocationModalTick, setOpenLocationModalTick] = useState<boolean>(false);
+  const [realtimeStatus, setRealtimeStatus] = useState<DiscoverySocketState>('disconnected');
+  const [lastRealtimeUpdateAt, setLastRealtimeUpdateAt] = useState<string | null>(null);
+  const [realtimeRefreshTick, setRealtimeRefreshTick] = useState<number>(0);
+
+  const storeRequestSeqRef = useRef<number>(0);
+  const storesLoadedOnceRef = useRef<boolean>(false);
+  const lastManualFetchKeyRef = useRef<string>('');
+  const selectedLocationRef = useRef<BuyerSelectedLocation>(selectedLocation);
+  selectedLocationRef.current = selectedLocation;
 
   const [selectedCategory, setSelectedCategory] = useState<string>('ALL');
   const [searchInput, setSearchInput] = useState<string>('');
@@ -72,12 +89,59 @@ export default function BuyerGroceryHomePage() {
   const [productsError, setProductsError] = useState<string | null>(null);
   const [retryTick, setRetryTick] = useState<number>(0);
 
+  const syncServerAddresses = useCallback(
+    async (
+      user: AuthenticatedBuyerUser | null,
+      token: string | null,
+      adoptServerDefault = false
+    ) => {
+      const localList = readSavedBuyerAddresses(user?.address ?? null);
+      if (!token) {
+        setSavedAddresses(localList);
+        return;
+      }
+      const res = await fetchBuyerAddressesFromServer({ token });
+      if (!res.ok) {
+        setSavedAddresses(localList);
+        return;
+      }
+      const merged = mergeBuyerSavedAddresses(res.addresses, localList);
+      setSavedAddresses(merged);
+
+      const defaultAddr = res.addresses.find((a) => a.isDefault) ?? res.addresses[0] ?? null;
+      if (
+        defaultAddr &&
+        isValidCoordinatePair(defaultAddr.latitude, defaultAddr.longitude)
+      ) {
+        const current = selectedLocationRef.current;
+        const shouldAdopt =
+          adoptServerDefault ||
+          current.source === 'UNSET' ||
+          current.source === 'PROFILE_ADDRESS' ||
+          current.id === defaultAddr.id;
+        if (shouldAdopt) {
+          const nextLoc = serverAddressToBuyerLocation(defaultAddr, 2);
+          setSelectedLocation(nextLoc);
+          saveSelectedBuyerLocation(nextLoc);
+          if (current.id !== nextLoc.id || current.latitude !== nextLoc.latitude || current.longitude !== nextLoc.longitude) {
+            setSelectedRadiusKm(2);
+            setStoresOffset(0);
+          }
+        }
+      }
+    },
+    []
+  );
+
   useEffect(() => {
     const initialLoc = readSelectedBuyerLocation(hydratedUser?.address ?? null);
     setSelectedLocation(initialLoc);
-    setSelectedRadiusKm(initialLoc.preferredRadiusKm ?? null);
+    setSelectedRadiusKm(normalizeDiscoveryRadiusKm(initialLoc.preferredRadiusKm));
     setSavedAddresses(readSavedBuyerAddresses(hydratedUser?.address ?? null));
-  }, [hydratedUser]);
+    if (hydratedToken) {
+      void syncServerAddresses(hydratedUser, hydratedToken, false);
+    }
+  }, [hydratedUser, hydratedToken, syncServerAddresses]);
 
   useEffect(() => {
     if (!router.isReady) return;
@@ -101,9 +165,47 @@ export default function BuyerGroceryHomePage() {
       setSelectedLocation((prev) =>
         prev.source === 'UNSET' && user?.address ? createUnsetLocation(user.address) : prev
       );
+      if (token) {
+        void syncServerAddresses(user, token, false);
+      }
     },
-    []
+    [syncServerAddresses]
   );
+
+  useEffect(() => {
+    let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+    const conn = connectDiscoverySocket({
+      token: hydratedToken,
+      onConnectionStateChange: (state, didReconnect) => {
+        setRealtimeStatus(state);
+        if (didReconnect) {
+          setLastRealtimeUpdateAt(new Date().toISOString());
+          setRealtimeRefreshTick((t) => t + 1);
+          if (hydratedToken) {
+            void syncServerAddresses(hydratedUser, hydratedToken, true);
+          }
+        }
+      },
+      onMarketplaceUpdate: () => {
+        if (debounceTimer) clearTimeout(debounceTimer);
+        debounceTimer = setTimeout(() => {
+          setLastRealtimeUpdateAt(new Date().toISOString());
+          setRealtimeRefreshTick((t) => t + 1);
+        }, 80);
+      },
+      onBuyerAddressUpdate: () => {
+        if (hydratedToken) {
+          setLastRealtimeUpdateAt(new Date().toISOString());
+          void syncServerAddresses(hydratedUser, hydratedToken, true);
+        }
+      }
+    });
+
+    return () => {
+      if (debounceTimer) clearTimeout(debounceTimer);
+      conn.disconnect();
+    };
+  }, [hydratedToken, hydratedUser, syncServerAddresses]);
 
   const verifyBuyerProfileSession = useCallback(async () => {
     const apiUrl = resolveBuyerApiUrl();
@@ -132,9 +234,27 @@ export default function BuyerGroceryHomePage() {
   })();
 
   useEffect(() => {
-    let cancelled = false;
-    setStoresLoading(true);
+    const manualKey = `${selectedCategory}|${selectedProductFilter?.id || ''}|${effectiveStoreQuery || ''}|${hasSpatialCoords}|${selectedLocation.id}|${selectedLocation.latitude}|${selectedLocation.longitude}|${selectedRadiusKm}|${storesOffset}|${retryTick}`;
+    const isSilentRealtimeRefresh =
+      storesLoadedOnceRef.current && lastManualFetchKeyRef.current === manualKey;
+    lastManualFetchKeyRef.current = manualKey;
+
+    if (!isSilentRealtimeRefresh) {
+      setStoresLoading(true);
+    }
     setStoresError(null);
+
+    if (selectedLocation.source === 'MANUAL' && !hasSpatialCoords && !filterByLocationText) {
+      setStores([]);
+      setTotalStores(0);
+      setDiscoveryMeta(null);
+      setStoresError('We could not pinpoint coordinates for your entered address. Please update or refine your delivery address.');
+      setStoresLoading(false);
+      return;
+    }
+
+    const controller = new AbortController();
+    const reqSeq = ++storeRequestSeqRef.current;
 
     fetchPublicEligibleStores({
       category: selectedCategory,
@@ -144,36 +264,49 @@ export default function BuyerGroceryHomePage() {
       lng: hasSpatialCoords ? selectedLocation.longitude : null,
       radiusKm: hasSpatialCoords ? selectedRadiusKm : null,
       limit: STORES_PAGE_LIMIT,
-      offset: storesOffset
+      offset: storesOffset,
+      signal: controller.signal
     }).then((res) => {
-      if (cancelled) return;
+      if (reqSeq !== storeRequestSeqRef.current || res.code === 'ABORTED') return;
       if (!res.ok || !res.data) {
         setStores([]);
         setTotalStores(0);
         setDiscoveryMeta(null);
         setStoresError(res.error || 'Unable to load neighborhood stores right now.');
       } else {
-        setStores(res.data.stores || []);
+        const deduped: PublicStoreSummary[] = [];
+        const seenIds = new Set<string>();
+        for (const st of res.data.stores || []) {
+          if (!seenIds.has(st.id)) {
+            seenIds.add(st.id);
+            deduped.push(st);
+          }
+        }
+        setStores(deduped);
         setTotalStores(Number(res.data.totalCount ?? 0));
         setDiscoveryMeta(res.data.discovery ?? null);
+        storesLoadedOnceRef.current = true;
       }
       setStoresLoading(false);
     });
 
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [
     selectedCategory,
     selectedProductFilter,
     effectiveStoreQuery,
+    filterByLocationText,
     hasSpatialCoords,
+    selectedLocation.source,
     selectedLocation.id,
     selectedLocation.latitude,
     selectedLocation.longitude,
     selectedRadiusKm,
     storesOffset,
-    retryTick
+    retryTick,
+    realtimeRefreshTick
   ]);
 
   useEffect(() => {
@@ -211,12 +344,24 @@ export default function BuyerGroceryHomePage() {
     next: BuyerSelectedLocation,
     nextSaved?: BuyerSavedAddress[]
   ) => {
-    setSelectedLocation(next);
-    saveSelectedBuyerLocation(next);
+    const locationChanged =
+      next.id !== selectedLocation.id ||
+      next.latitude !== selectedLocation.latitude ||
+      next.longitude !== selectedLocation.longitude;
+    const nextRadius: 2 | 5 = locationChanged
+      ? 2
+      : normalizeDiscoveryRadiusKm(next.preferredRadiusKm);
+    const normalizedNext: BuyerSelectedLocation = isValidCoordinatePair(next.latitude, next.longitude)
+      ? { ...next, preferredRadiusKm: nextRadius }
+      : next;
+
+    setSelectedLocation(normalizedNext);
+    setSelectedRadiusKm(nextRadius);
+    saveSelectedBuyerLocation(normalizedNext);
     if (nextSaved) {
       setSavedAddresses(nextSaved);
     }
-    if (!next.searchToken) {
+    if (!normalizedNext.searchToken) {
       setFilterByLocationText(false);
     }
     setStoresOffset(0);
@@ -296,9 +441,12 @@ export default function BuyerGroceryHomePage() {
           selectedLocation={selectedLocation}
           savedAddresses={savedAddresses}
           profileAddress={hydratedUser?.address ?? null}
+          buyerToken={hydratedToken}
           filterByLocationText={filterByLocationText}
           selectedRadiusKm={selectedRadiusKm}
           coverageNotice={coverageNotice}
+          realtimeStatus={realtimeStatus}
+          lastRealtimeUpdateAt={lastRealtimeUpdateAt}
           externalOpen={openLocationModalTick}
           onExternalOpenHandled={() => setOpenLocationModalTick(false)}
           onSelectLocation={handleSelectLocation}
@@ -307,13 +455,19 @@ export default function BuyerGroceryHomePage() {
             setStoresOffset(0);
           }}
           onSelectRadiusKm={(radius) => {
-            setSelectedRadiusKm(radius);
-            const nextLoc = { ...selectedLocation, preferredRadiusKm: radius };
+            const normalized = normalizeDiscoveryRadiusKm(radius);
+            setSelectedRadiusKm(normalized);
+            const nextLoc = { ...selectedLocation, preferredRadiusKm: normalized };
             setSelectedLocation(nextLoc);
             if (nextLoc.source !== 'UNSET') {
               saveSelectedBuyerLocation(nextLoc);
             }
             setStoresOffset(0);
+          }}
+          onAddressesSynced={() => {
+            if (hydratedToken) {
+              void syncServerAddresses(hydratedUser, hydratedToken, false);
+            }
           }}
         />
 
@@ -380,29 +534,50 @@ export default function BuyerGroceryHomePage() {
               </p>
             </div>
 
-            {storeTotalPages > 1 && (
-              <div className="flex items-center gap-2 text-sm">
+            <div className="flex flex-wrap items-center gap-2">
+              {hasSpatialCoords && (
                 <button
                   type="button"
-                  disabled={storesOffset === 0 || storesLoading}
-                  onClick={() => setStoresOffset(Math.max(0, storesOffset - STORES_PAGE_LIMIT))}
-                  className="min-h-[38px] px-3 py-1.5 rounded-lg bg-surface-container-lowest border border-outline-variant text-on-surface font-medium disabled:opacity-40"
+                  onClick={() => {
+                    const nextR: 2 | 5 = selectedRadiusKm === 5 ? 2 : 5;
+                    setSelectedRadiusKm(nextR);
+                    const nextLoc = { ...selectedLocation, preferredRadiusKm: nextR };
+                    setSelectedLocation(nextLoc);
+                    saveSelectedBuyerLocation(nextLoc);
+                    setStoresOffset(0);
+                  }}
+                  className="min-h-[38px] px-3.5 py-1.5 rounded-lg border border-outline-variant bg-surface-container-lowest hover:bg-surface-container-low text-xs font-semibold text-primary"
                 >
-                  Previous
+                  {selectedRadiusKm === 5
+                    ? 'Show stores within 2 km'
+                    : 'Show stores within 5 km'}
                 </button>
-                <span className="text-on-surface-variant tabular-nums">
-                  {storeCurrentPage} / {storeTotalPages}
-                </span>
-                <button
-                  type="button"
-                  disabled={storesOffset + STORES_PAGE_LIMIT >= totalStores || storesLoading}
-                  onClick={() => setStoresOffset(storesOffset + STORES_PAGE_LIMIT)}
-                  className="min-h-[38px] px-3 py-1.5 rounded-lg bg-surface-container-lowest border border-outline-variant text-on-surface font-medium disabled:opacity-40"
-                >
-                  Next
-                </button>
-              </div>
-            )}
+              )}
+
+              {storeTotalPages > 1 && (
+                <div className="flex items-center gap-2 text-sm">
+                  <button
+                    type="button"
+                    disabled={storesOffset === 0 || storesLoading}
+                    onClick={() => setStoresOffset(Math.max(0, storesOffset - STORES_PAGE_LIMIT))}
+                    className="min-h-[38px] px-3 py-1.5 rounded-lg bg-surface-container-lowest border border-outline-variant text-on-surface font-medium disabled:opacity-40"
+                  >
+                    Previous
+                  </button>
+                  <span className="text-on-surface-variant tabular-nums">
+                    {storeCurrentPage} / {storeTotalPages}
+                  </span>
+                  <button
+                    type="button"
+                    disabled={storesOffset + STORES_PAGE_LIMIT >= totalStores || storesLoading}
+                    onClick={() => setStoresOffset(storesOffset + STORES_PAGE_LIMIT)}
+                    className="min-h-[38px] px-3 py-1.5 rounded-lg bg-surface-container-lowest border border-outline-variant text-on-surface font-medium disabled:opacity-40"
+                  >
+                    Next
+                  </button>
+                </div>
+              )}
+            </div>
           </div>
 
           {storesLoading ? (
@@ -437,11 +612,17 @@ export default function BuyerGroceryHomePage() {
             <div className="rounded-xl bg-surface-container-lowest border border-outline-variant p-8 text-center flex flex-col items-center gap-3">
               <Store className="w-9 h-9 text-outline" aria-hidden="true" />
               <h3 className="font-display text-lg font-bold text-on-surface">
-                No matching stores nearby
+                {discoveryMeta?.mode === 'SPATIAL' && discoveryMeta.appliedRadiusKm === 2
+                  ? 'No stores found within 2 km of your selected address.'
+                  : discoveryMeta?.mode === 'SPATIAL' && discoveryMeta.appliedRadiusKm === 5
+                    ? 'No stores found within 5 km of your selected address.'
+                    : 'No matching stores nearby'}
               </h3>
               <p className="text-sm text-on-surface-variant max-w-md">
                 {discoveryMeta?.mode === 'SPATIAL'
-                  ? `No open stores found within ${discoveryMeta.appliedRadiusKm} km of this location.`
+                  ? discoveryMeta.appliedRadiusKm === 2
+                    ? 'You can expand your search up to 5 km or select another delivery address.'
+                    : 'No eligible open stores with available inventory are within 5 km of your selected address. Stores beyond 5 km are not shown.'
                   : 'No open stores matched your selected category or search.'}
               </p>
               <div className="flex flex-wrap justify-center gap-2 mt-1">
@@ -452,24 +633,36 @@ export default function BuyerGroceryHomePage() {
                       type="button"
                       onClick={() => {
                         setSelectedRadiusKm(5);
+                        const nextLoc = { ...selectedLocation, preferredRadiusKm: 5 };
+                        setSelectedLocation(nextLoc);
+                        saveSelectedBuyerLocation(nextLoc);
                         setStoresOffset(0);
                       }}
                       className="min-h-[40px] px-4 py-2 rounded-lg bg-primary text-on-primary text-sm font-semibold"
                     >
-                      Expand to 5 km
+                      Show stores within 5 km
                     </button>
                   )}
+                {discoveryMeta?.mode === 'SPATIAL' && (
+                  <button
+                    type="button"
+                    onClick={() => setOpenLocationModalTick(true)}
+                    className="min-h-[40px] px-4 py-2 rounded-lg border border-outline-variant bg-surface-container-low text-sm font-medium text-on-surface"
+                  >
+                    Change address
+                  </button>
+                )}
                 {(hasSpatialCoords || filterByLocationText) && (
                   <button
                     type="button"
                     onClick={() => {
                       setFilterByLocationText(false);
-                      setSelectedRadiusKm(null);
+                      setSelectedRadiusKm(2);
                       handleSelectLocation(createUnsetLocation(null));
                     }}
                     className="min-h-[40px] px-4 py-2 rounded-lg border border-outline-variant bg-surface-container-low text-sm font-medium text-on-surface"
                   >
-                    Show all areas
+                    Browse all areas
                   </button>
                 )}
                 {(selectedCategory !== 'ALL' || appliedSearch || selectedProductFilter) && (
@@ -494,6 +687,12 @@ export default function BuyerGroceryHomePage() {
             <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-5">
               {stores.map((store) => {
                 const distanceLabel = formatStraightLineDistance(store.distance_meters);
+                const isExpandedBand =
+                  discoveryMeta?.mode === 'SPATIAL' &&
+                  selectedRadiusKm === 5 &&
+                  (store.within_initial_radius === false ||
+                    store.discovery_band === 'EXPANDED_2_TO_5_KM' ||
+                    (typeof store.distance_meters === 'number' && store.distance_meters > 2000));
                 return (
                   <article
                     key={store.id}
@@ -510,10 +709,23 @@ export default function BuyerGroceryHomePage() {
                             {distanceLabel ? ` — ${distanceLabel}` : ''}
                           </p>
                         </div>
-                        <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-secondary shrink-0 pt-1">
-                          <span className="w-2 h-2 rounded-full bg-secondary" aria-hidden="true" />
-                          Open
-                        </span>
+                        <div className="flex flex-col items-end gap-1 shrink-0 pt-0.5">
+                          <span className="inline-flex items-center gap-1.5 text-xs font-semibold text-secondary">
+                            <span className="w-2 h-2 rounded-full bg-secondary" aria-hidden="true" />
+                            Open
+                          </span>
+                          {discoveryMeta?.mode === 'SPATIAL' && selectedRadiusKm === 5 && (
+                            <span
+                              className={`text-[11px] font-medium px-2 py-0.5 rounded-full ${
+                                isExpandedBand
+                                  ? 'bg-amber-500/15 text-amber-700 dark:text-amber-300'
+                                  : 'bg-primary/10 text-primary'
+                              }`}
+                            >
+                              {isExpandedBand ? 'Additional (2–5 km)' : 'Within 2 km'}
+                            </span>
+                          )}
+                        </div>
                       </div>
 
                       <div className="flex items-start gap-2 text-sm text-on-surface-variant">

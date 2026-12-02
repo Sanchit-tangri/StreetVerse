@@ -104,7 +104,7 @@ async function runTests(): Promise<void> {
       q: '411038',
       lat: 18.5074,
       lng: 73.8077,
-      radiusKm: 3,
+      radiusKm: 2,
       limit: 9,
       offset: 0,
       fetchImpl: mockFetch
@@ -115,7 +115,7 @@ async function runTests(): Promise<void> {
     assert.equal(res.data?.stores[0].business_name, 'Kothrud Kirana Kendra');
     assert.equal(
       urls[0],
-      'http://localhost:5000/api/v1/catalogue/stores?category=DAIRY&q=411038&lat=18.5074&lng=73.8077&radiusKm=3&limit=9&offset=0'
+      'http://localhost:5000/api/v1/catalogue/stores?category=DAIRY&q=411038&lat=18.5074&lng=73.8077&radiusKm=2&limit=9&offset=0'
     );
 
     const prodSearch = await fetchPublicGlobalProducts({
@@ -171,8 +171,8 @@ async function runTests(): Promise<void> {
         filterByLocationText: false,
         totalStores: 3
       });
-      assert.equal(gpsNotice.tone, 'warning');
-      assert.ok(gpsNotice.detail.includes('Merchant delivery radius'));
+      assert.equal(gpsNotice.tone, 'info');
+      assert.ok(gpsNotice.detail.includes('within 2 km'));
     }
 
     const gpsDenied = await requestBrowserGeolocation({
@@ -201,14 +201,14 @@ async function runTests(): Promise<void> {
       totalStores: 1,
       discovery: {
         mode: 'SPATIAL',
-        appliedRadiusKm: 3,
+        appliedRadiusKm: 5,
         expanded: true,
         initialRadiusKm: 2,
         maxRadiusKm: 5
       }
     });
-    assert.equal(expandedSpatialNotice.tone, 'warning');
-    assert.ok(expandedSpatialNotice.title.includes('3 km'));
+    assert.equal(expandedSpatialNotice.tone, 'info');
+    assert.ok(expandedSpatialNotice.title.includes('5 km'));
 
     const osmOk = await geocodeAddressWithOsm({
       query: 'Kothrud Pune',

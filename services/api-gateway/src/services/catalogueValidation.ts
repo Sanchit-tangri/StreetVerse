@@ -91,8 +91,12 @@ export function parseAdminCatalogueListQuery(query: Record<string, unknown>):
 }
 
 export const INITIAL_DISCOVERY_RADIUS_KM = 2;
-export const EXPANDED_DISCOVERY_RADIUS_KM = 3;
+export const EXPANDED_DISCOVERY_RADIUS_KM = 5;
 export const MAX_DISCOVERY_RADIUS_KM = 5;
+export const ALLOWED_DISCOVERY_RADII_KM = new Set<number>([
+  INITIAL_DISCOVERY_RADIUS_KM,
+  EXPANDED_DISCOVERY_RADIUS_KM
+]);
 
 function parseOptionalFiniteNumber(raw: unknown): number | null {
   if (raw === undefined || raw === null) return null;
@@ -202,6 +206,9 @@ export function parsePublicCatalogueStoresQuery(query: Record<string, unknown>):
     if (Number.isNaN(lng) || lng < -180 || lng > 180) {
       return { ok: false, error: 'Invalid longitude coordinate. Expected a number between -180 and 180.' };
     }
+    if (lat === 0 && lng === 0) {
+      return { ok: false, error: 'Invalid coordinates (0, 0).' };
+    }
   }
 
   const rawRadius = query.radiusKm !== undefined ? query.radiusKm : query.radius;
@@ -210,10 +217,10 @@ export function parsePublicCatalogueStoresQuery(query: Record<string, unknown>):
     if (lat === null || lng === null) {
       return { ok: false, error: 'Discovery radiusKm requires lat and lng coordinates.' };
     }
-    if (Number.isNaN(radiusKm) || radiusKm < 0.1 || radiusKm > MAX_DISCOVERY_RADIUS_KM) {
+    if (Number.isNaN(radiusKm) || !ALLOWED_DISCOVERY_RADII_KM.has(radiusKm)) {
       return {
         ok: false,
-        error: `Discovery radiusKm must be between 0.1 and ${MAX_DISCOVERY_RADIUS_KM} km.`
+        error: `Discovery radiusKm must be ${INITIAL_DISCOVERY_RADIUS_KM} or ${MAX_DISCOVERY_RADIUS_KM} km.`
       };
     }
   }

@@ -4,6 +4,7 @@ import { StrictPgPool } from '../db/postgres';
 import { AuthenticatedRequest, requireSellerJwt, requireStoreMembership } from '../middleware/authJwt';
 import { GatewayConfig } from '../config/env';
 import { KycDocumentStorage, KYC_MAX_FILE_SIZE_BYTES } from '../storage/kycDocumentStorage';
+import { DiscoveryEventPublisher, NOOP_DISCOVERY_PUBLISHER } from '../realtime/discoverySocket';
 import {
   deleteDraftDocument,
   getOnboardingOverview,
@@ -57,7 +58,8 @@ function handleDocumentMultipart(req: Request, res: Response, next: NextFunction
 export function createOnboardingRouter(
   merchantPool: StrictPgPool,
   config: GatewayConfig,
-  kycStorage: KycDocumentStorage
+  kycStorage: KycDocumentStorage,
+  discoveryPublisher: DiscoveryEventPublisher = NOOP_DISCOVERY_PUBLISHER
 ): Router {
   const router = Router({ mergeParams: true });
 
@@ -132,6 +134,18 @@ export function createOnboardingRouter(
     const result = await updateOnboardingDraft(merchantPool, merchantId, sellerAccountId, update);
     if (!result.ok) {
       return res.status(result.status).json({ error: result.error, code: result.code });
+    }
+
+    if (result.data.locationChangeDetected) {
+      discoveryPublisher.emitStorefrontLocationChanged({
+        storeId: merchantId,
+        reason: 'STORE_LOCATION_UPDATED'
+      });
+      discoveryPublisher.emitStorefrontAvailabilityChanged({
+        storeId: merchantId,
+        isOpen: false,
+        reason: 'REVERIFICATION_TRIGGERED'
+      });
     }
 
     return res.status(200).json({

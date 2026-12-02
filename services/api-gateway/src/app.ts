@@ -9,6 +9,7 @@ import { createEmailService, EmailService, EmailTransporterLike } from './servic
 import { createAuthRouter } from './routes/auth';
 import { createSellerRouter } from './routes/seller';
 import { createUserRouter } from './routes/user';
+import { createLocationRouter } from './routes/location';
 import { createSearchRouter, AiSearchFetcher } from './routes/search';
 import { ConversationBroadcaster, createConversationsRouter } from './routes/conversations';
 import { createOnboardingRouter } from './routes/onboarding';
@@ -51,6 +52,13 @@ import {
 import { createKycDocumentStorage, KycDocumentStorage } from './storage/kycDocumentStorage';
 import { createStrictPgPool, StrictPgPool } from './db/postgres';
 import { runMerchantMigrations } from './db/migrations';
+import { runCustomerMigrations } from './db/migrations/customerMigrations';
+import { GeocodeFetcher } from './services/geocoding';
+import {
+  attachDiscoverySocketHandlers,
+  DiscoveryEventPublisher,
+  NOOP_DISCOVERY_PUBLISHER
+} from './realtime/discoverySocket';
 import {
   closeManagedRedisClient,
   createManagedRedisClient,
@@ -71,6 +79,8 @@ export interface GatewayAppDeps {
   emailService?: EmailService;
   emailTransporter?: EmailTransporterLike | null;
   aiSearchFetcher?: AiSearchFetcher;
+  geocodeFetcher?: GeocodeFetcher;
+  discoveryPublisher?: DiscoveryEventPublisher;
   /** Override KYC document storage (inject a mock in tests). */
   kycStorage?: KycDocumentStorage;
   /** Explicitly enable/disable or override background MO-B4 notification outbox worker. */
@@ -160,6 +170,20 @@ export function createGatewayApp(config: GatewayConfig, deps: GatewayAppDeps = {
         : { realtimeDelivered: false }
   };
 
+  let discoveryPublisher: DiscoveryEventPublisher | null = deps.discoveryPublisher ?? null;
+  const lazyDiscoveryPublisher: DiscoveryEventPublisher = {
+    emitStorefrontAvailabilityChanged: (payload) =>
+      (discoveryPublisher ?? NOOP_DISCOVERY_PUBLISHER).emitStorefrontAvailabilityChanged(payload),
+    emitStorefrontInventoryChanged: (payload) =>
+      (discoveryPublisher ?? NOOP_DISCOVERY_PUBLISHER).emitStorefrontInventoryChanged(payload),
+    emitStorefrontLocationChanged: (payload) =>
+      (discoveryPublisher ?? NOOP_DISCOVERY_PUBLISHER).emitStorefrontLocationChanged(payload),
+    emitMarketplaceDiscoveryInvalidated: (payload) =>
+      (discoveryPublisher ?? NOOP_DISCOVERY_PUBLISHER).emitMarketplaceDiscoveryInvalidated(payload),
+    emitBuyerAddressChanged: (buyerUserId, payload) =>
+      (discoveryPublisher ?? NOOP_DISCOVERY_PUBLISHER).emitBuyerAddressChanged(buyerUserId, payload)
+  };
+
   // Mount StreetVerse Authentication Router (Buyer & Seller)
   app.use('/api/v1/auth', createAuthRouter(customerPool, merchantPool, config, emailService));
 
@@ -169,13 +193,13 @@ export function createGatewayApp(config: GatewayConfig, deps: GatewayAppDeps = {
   // Mount MO-A: Seller Onboarding & KYC Routes (OWNER-only)
   app.use(
     '/api/v1/seller/stores/:storeId/onboarding',
-    createOnboardingRouter(merchantPool, config, kycStorage)
+    createOnboardingRouter(merchantPool, config, kycStorage, lazyDiscoveryPublisher)
   );
 
   // Mount Phase 2.12: Owner-Only Storefront Availability Activation/Pause Routes
   app.use(
     '/api/v1/seller/stores/:storeId/storefront',
-    createStorefrontRouter(merchantPool, config)
+    createStorefrontRouter(merchantPool, config, lazyDiscoveryPublisher)
   );
 
   const notificationWorkerEnabled =
@@ -207,7 +231,10 @@ export function createGatewayApp(config: GatewayConfig, deps: GatewayAppDeps = {
 
   // Mount Phase 2.11: Admin Fulfilment Approval, Demo Delivery Pricing & Unpaid/Expired Ops.
   // Registered before the general admin router so its scoped routes are matched first.
-  app.use('/api/v1/admin/fulfilment', createAdminFulfilmentRouter(merchantPool, config, razorpayClient));
+  app.use(
+    '/api/v1/admin/fulfilment',
+    createAdminFulfilmentRouter(merchantPool, config, razorpayClient, lazyDiscoveryPublisher)
+  );
 
   // Mount Phase 2.4C: Admin Delivery Operations (simulated only).
   // Registered before the general admin router so its scoped routes are matched first.
@@ -222,7 +249,8 @@ export function createGatewayApp(config: GatewayConfig, deps: GatewayAppDeps = {
       redis,
       kycStorage,
       () => notificationWorker.getTelemetry(),
-      razorpayClient
+      razorpayClient,
+      lazyDiscoveryPublisher
     )
   );
 
@@ -278,18 +306,21 @@ export function createGatewayApp(config: GatewayConfig, deps: GatewayAppDeps = {
     createSellerBillingRouter(merchantPool, config, redis, razorpayClient)
   );
 
-  app.use('/api/v1', createCatalogueRouter(merchantPool, config));
+  app.use('/api/v1', createCatalogueRouter(merchantPool, config, lazyDiscoveryPublisher));
+
+  // Mount Phase 2.13: Public Nominatim Address Geocoding Utility
+  app.use('/api/v1/location', createLocationRouter({ geocodeFetcher: deps.geocodeFetcher }));
 
   // Mount Phase 2.2A: Seller Store-Scoped Inventory & Online Stock Allocation Routes
   app.use(
     '/api/v1/seller/stores/:storeId/inventory',
-    createInventoryRouter(merchantPool, config)
+    createInventoryRouter(merchantPool, config, lazyDiscoveryPublisher)
   );
 
   // Mount Phase 2.3A: Seller Store-Scoped Order Management Routes
   app.use(
     '/api/v1/seller/stores/:storeId/orders',
-    createSellerOrderRouter(merchantPool, config)
+    createSellerOrderRouter(merchantPool, config, lazyDiscoveryPublisher)
   );
 
   // Mount Phase 2.3A: Buyer Cart, Checkout & Order Routes
@@ -298,7 +329,8 @@ export function createGatewayApp(config: GatewayConfig, deps: GatewayAppDeps = {
     createBuyerOrderRouter(merchantPool, config, {
       customerPool,
       razorpayClient,
-      redis
+      redis,
+      discoveryPublisher: lazyDiscoveryPublisher
     })
   );
 
@@ -309,7 +341,13 @@ export function createGatewayApp(config: GatewayConfig, deps: GatewayAppDeps = {
   );
 
   // Mount User Settings Router (JWT protected)
-  app.use('/api/user', createUserRouter(customerPool, config, emailService));
+  app.use(
+    '/api/user',
+    createUserRouter(customerPool, config, emailService, {
+      geocodeFetcher: deps.geocodeFetcher,
+      discoveryPublisher: lazyDiscoveryPublisher
+    })
+  );
 
   // Mount AI Search Proxy Router
   app.use('/api/v1/search', createSearchRouter(merchantPool, config.aiEngineUrl, deps.aiSearchFetcher));
@@ -457,6 +495,17 @@ export function createGatewayApp(config: GatewayConfig, deps: GatewayAppDeps = {
     enableRedisAdapter
   });
   conversationBroadcaster = chatHub.broadcaster;
+
+  if (!deps.discoveryPublisher) {
+    const discoveryHub = attachDiscoverySocketHandlers({
+      io,
+      config,
+      customerPool,
+      isFanoutReady: chatHub.isFanoutReady,
+      enableRedisAdapter
+    });
+    discoveryPublisher = discoveryHub.publisher;
+  }
 
   server.once('listening', () => {
     void chatHub.ensurePubSubReady();
@@ -644,11 +693,18 @@ export async function startGatewayServer(
   if (!deps.skipMigrations) {
     const ownsMigrationPool = !deps.merchantPool;
     const migrationPool = deps.merchantPool || createStrictPgPool(config.merchantDbUrl, 'merchant');
+    const ownsCustomerMigrationPool = !deps.customerPool;
+    const customerMigrationPool =
+      deps.customerPool || createStrictPgPool(config.customerDbUrl, 'customer');
     try {
       await runMerchantMigrations(migrationPool);
+      await runCustomerMigrations(customerMigrationPool);
     } finally {
       if (ownsMigrationPool) {
         await migrationPool.end().catch(() => { });
+      }
+      if (ownsCustomerMigrationPool) {
+        await customerMigrationPool.end().catch(() => { });
       }
     }
   }

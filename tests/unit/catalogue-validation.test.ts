@@ -124,24 +124,33 @@ test('parsePublicStoreListingsQuery validates category, search, default limit=50
   assert(!parsePublicStoreListingsQuery({ limit: '101' }).ok, 'limit > 100 rejected');
 });
 
-test('parsePublicCatalogueStoresQuery validates spatial lat/lng pairs and bounded radiusKm <= 5', () => {
-  const spatial = parsePublicCatalogueStoresQuery({
+test('parsePublicCatalogueStoresQuery validates spatial lat/lng pairs and strict 2 km / 5 km radii', () => {
+  const defaulted = parsePublicCatalogueStoresQuery({
     lat: '18.5074',
     lng: '73.8077',
-    radiusKm: '3',
     limit: '10',
     offset: '0'
   });
   assert(
-    spatial.ok &&
-      spatial.value.lat === 18.5074 &&
-      spatial.value.lng === 73.8077 &&
-      spatial.value.radiusKm === 3,
-    'accepts valid lat/lng and radiusKm <= 5'
+    defaulted.ok &&
+      defaulted.value.lat === 18.5074 &&
+      defaulted.value.lng === 73.8077 &&
+      defaulted.value.radiusKm === null,
+    'omitted radiusKm parses cleanly as null (gateway applies strict 2 km default)'
   );
+
+  const expanded = parsePublicCatalogueStoresQuery({
+    lat: '18.5074',
+    lng: '73.8077',
+    radiusKm: '5'
+  });
+  assert(expanded.ok && expanded.value.radiusKm === 5, 'accepts expanded radiusKm=5');
+
   assert(!parsePublicCatalogueStoresQuery({ lat: '18.5074' }).ok, 'lat without lng rejected');
   assert(!parsePublicCatalogueStoresQuery({ lat: '95', lng: '73.8' }).ok, 'out-of-range lat rejected');
+  assert(!parsePublicCatalogueStoresQuery({ lat: '18.5', lng: '73.8', radiusKm: '3' }).ok, 'radiusKm=3 rejected');
   assert(!parsePublicCatalogueStoresQuery({ lat: '18.5', lng: '73.8', radiusKm: '8' }).ok, 'radiusKm > 5 rejected');
+  assert(!parsePublicCatalogueStoresQuery({ lat: '18.5', lng: '73.8', radiusKm: 'unlimited' }).ok, 'unlimited radiusKm rejected');
   assert(!parsePublicCatalogueStoresQuery({ radiusKm: '2' }).ok, 'radiusKm without coordinates rejected');
 });
 

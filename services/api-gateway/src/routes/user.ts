@@ -8,12 +8,27 @@ import {
   isRedisUnavailableError,
   sanitizeErrorForLog
 } from '../utils/infraErrors';
+import { GeocodeFetcher } from '../services/geocoding';
+import {
+  createBuyerAddress,
+  deleteBuyerAddress,
+  listBuyerAddresses,
+  updateBuyerAddress
+} from '../services/buyerAddresses';
+import { DiscoveryEventPublisher, NOOP_DISCOVERY_PUBLISHER } from '../realtime/discoverySocket';
+
+export interface UserRouterOptions {
+  geocodeFetcher?: GeocodeFetcher;
+  discoveryPublisher?: DiscoveryEventPublisher;
+}
 
 export function createUserRouter(
   customerPool: StrictPgPool,
   jwtConfig: JwtAuthConfig,
-  emailService: EmailService
+  emailService: EmailService,
+  options: UserRouterOptions = {}
 ): Router {
+  const discoveryPublisher = options.discoveryPublisher ?? NOOP_DISCOVERY_PUBLISHER;
   const router = Router();
 
   const isValidEmail = (email: string): boolean => {
@@ -220,6 +235,92 @@ export function createUserRouter(
       });
     } catch (err: any) {
       return handleUserRouteError(res, 'Update Address', err);
+    }
+  });
+
+  // GET /api/user/addresses
+  router.get('/addresses', async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const userId = req.auth?.sub;
+      if (!userId) return res.status(401).json({ error: 'Authentication required.' });
+      const result = await listBuyerAddresses(customerPool, userId);
+      if (!result.ok) {
+        return res.status(result.status).json({ success: false, code: result.code, error: result.error });
+      }
+      return res.status(200).json({ success: true, ...result.data });
+    } catch (err: any) {
+      return handleUserRouteError(res, 'List Buyer Addresses', err);
+    }
+  });
+
+  // POST /api/user/addresses
+  router.post('/addresses', async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const userId = req.auth?.sub;
+      if (!userId) return res.status(401).json({ error: 'Authentication required.' });
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const result = await createBuyerAddress(customerPool, userId, body, options.geocodeFetcher);
+      if (!result.ok) {
+        return res.status(result.status).json({ success: false, code: result.code, error: result.error });
+      }
+      discoveryPublisher.emitBuyerAddressChanged(userId, {
+        addressId: result.data.address.id,
+        isDefault: result.data.address.isDefault,
+        hasCoordinates: result.data.address.latitude !== null && result.data.address.longitude !== null,
+        action: 'CREATED'
+      });
+      return res.status(201).json({ success: true, address: result.data.address });
+    } catch (err: any) {
+      return handleUserRouteError(res, 'Create Buyer Address', err);
+    }
+  });
+
+  // PATCH /api/user/addresses/:addressId
+  router.patch('/addresses/:addressId', async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const userId = req.auth?.sub;
+      if (!userId) return res.status(401).json({ error: 'Authentication required.' });
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const result = await updateBuyerAddress(
+        customerPool,
+        userId,
+        req.params.addressId,
+        body,
+        options.geocodeFetcher
+      );
+      if (!result.ok) {
+        return res.status(result.status).json({ success: false, code: result.code, error: result.error });
+      }
+      discoveryPublisher.emitBuyerAddressChanged(userId, {
+        addressId: result.data.address.id,
+        isDefault: result.data.address.isDefault,
+        hasCoordinates: result.data.address.latitude !== null && result.data.address.longitude !== null,
+        action: body.isDefault === true ? 'SELECTED' : 'UPDATED'
+      });
+      return res.status(200).json({ success: true, address: result.data.address });
+    } catch (err: any) {
+      return handleUserRouteError(res, 'Update Buyer Address', err);
+    }
+  });
+
+  // DELETE /api/user/addresses/:addressId
+  router.delete('/addresses/:addressId', async (req: AuthenticatedRequest, res: Response) => {
+    try {
+      const userId = req.auth?.sub;
+      if (!userId) return res.status(401).json({ error: 'Authentication required.' });
+      const result = await deleteBuyerAddress(customerPool, userId, req.params.addressId);
+      if (!result.ok) {
+        return res.status(result.status).json({ success: false, code: result.code, error: result.error });
+      }
+      discoveryPublisher.emitBuyerAddressChanged(userId, {
+        addressId: result.data.deletedId,
+        isDefault: false,
+        hasCoordinates: false,
+        action: 'DELETED'
+      });
+      return res.status(200).json({ success: true, deletedId: result.data.deletedId });
+    } catch (err: any) {
+      return handleUserRouteError(res, 'Delete Buyer Address', err);
     }
   });
 
