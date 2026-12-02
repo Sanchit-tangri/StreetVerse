@@ -361,20 +361,6 @@ async function seedSingleKothrudStore(params: {
          WHERE id = $3`,
         [resolvedOwnerEmail, passwordHash, store.merchantId]
       );
-      await client.query(
-        `UPDATE store_kyc_submissions
-         SET seller_contact_snapshot = $1::jsonb, updated_at = CURRENT_TIMESTAMP
-         WHERE id = $2`,
-        [
-          JSON.stringify({
-            sellerAccountId: store.sellerAccountId,
-            email: resolvedSellerEmail,
-            phone: store.sellerPhone,
-            isEmailVerified: true
-          }),
-          store.submissionId
-        ]
-      );
       return 'updated';
     }
     return 'skipped';
