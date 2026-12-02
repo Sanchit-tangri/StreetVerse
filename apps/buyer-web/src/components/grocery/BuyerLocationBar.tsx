@@ -14,41 +14,56 @@ import {
   addSavedBuyerAddress,
   BuyerSavedAddress,
   BuyerSelectedLocation,
+  createBuyerAddressOnServer,
   createManualBuyerLocation,
   createUnsetLocation,
-  geocodeAddressWithOsm,
+  deleteBuyerAddressOnServer,
+  extractPincodeFromText,
+  geocodeBuyerAddress,
   isValidCoordinatePair,
+  mergeBuyerSavedAddresses,
   removeSavedBuyerAddress,
   requestBrowserGeolocation,
+  selectDefaultBuyerAddressOnServer,
+  serverAddressToBuyerLocation,
   StoreCoverageNotice
 } from '../../utils/buyerLocation';
+import type { DiscoverySocketState } from '../../utils/discoveryRealtime';
 
 interface BuyerLocationBarProps {
   selectedLocation: BuyerSelectedLocation;
   savedAddresses: BuyerSavedAddress[];
   profileAddress?: string | null;
+  buyerToken?: string | null;
   filterByLocationText: boolean;
   selectedRadiusKm: number | null;
   coverageNotice: StoreCoverageNotice;
+  realtimeStatus?: DiscoverySocketState;
+  lastRealtimeUpdateAt?: string | null;
   externalOpen?: boolean;
   onExternalOpenHandled?: () => void;
   onSelectLocation: (next: BuyerSelectedLocation, nextSaved?: BuyerSavedAddress[]) => void;
   onToggleFilterByLocation: (enabled: boolean) => void;
   onSelectRadiusKm: (radiusKm: number | null) => void;
+  onAddressesSynced?: () => void;
 }
 
 export const BuyerLocationBar: React.FC<BuyerLocationBarProps> = ({
   selectedLocation,
   savedAddresses,
   profileAddress,
+  buyerToken,
   filterByLocationText,
   selectedRadiusKm,
   coverageNotice,
+  realtimeStatus,
+  lastRealtimeUpdateAt,
   externalOpen = false,
   onExternalOpenHandled,
   onSelectLocation,
   onToggleFilterByLocation,
-  onSelectRadiusKm
+  onSelectRadiusKm,
+  onAddressesSynced
 }) => {
   const [isModalOpen, setIsModalOpen] = useState(false);
   const [showAdvancedMap, setShowAdvancedMap] = useState(false);
@@ -63,6 +78,7 @@ export const BuyerLocationBar: React.FC<BuyerLocationBarProps> = ({
   const [saveToAddressBook, setSaveToAddressBook] = useState(true);
   const [gpsLoading, setGpsLoading] = useState(false);
   const [osmLoading, setOsmLoading] = useState(false);
+  const [coordsEditedManually, setCoordsEditedManually] = useState(false);
   const [locationError, setLocationError] = useState<string | null>(null);
   const [lookupSuccess, setLookupSuccess] = useState<string | null>(null);
 
@@ -70,6 +86,7 @@ export const BuyerLocationBar: React.FC<BuyerLocationBarProps> = ({
     if (externalOpen) {
       setLocationError(null);
       setLookupSuccess(null);
+      setCoordsEditedManually(false);
       setIsModalOpen(true);
       onExternalOpenHandled?.();
     }
@@ -83,14 +100,14 @@ export const BuyerLocationBar: React.FC<BuyerLocationBarProps> = ({
     selectedLocation.longitude
   );
 
-  const handleManualApply = (e: React.FormEvent) => {
+  const handleManualApply = async (e: React.FormEvent) => {
     e.preventDefault();
     const cleaned = manualInput.trim();
     const hasLatInput = latInput.trim().length > 0;
     const hasLngInput = lngInput.trim().length > 0;
 
     if (hasLatInput !== hasLngInput) {
-      setLocationError('Enter both coordinates or leave them blank to search by neighborhood name.');
+      setLocationError('Enter both coordinates or leave them blank to locate your address automatically.');
       return;
     }
     if (hasLatInput && !hasDraftCoords) {
@@ -98,27 +115,83 @@ export const BuyerLocationBar: React.FC<BuyerLocationBarProps> = ({
       return;
     }
     if (!cleaned && !hasDraftCoords) {
-      setLocationError('Please enter a neighborhood, city, or 6-digit PIN code.');
+      setLocationError('Please enter a delivery address, neighborhood, city, or 6-digit PIN code.');
       return;
     }
 
     setLocationError(null);
     setLookupSuccess(null);
+
+    const useManualCoords = coordsEditedManually && hasDraftCoords;
+
+    let resolvedLat: number | null = useManualCoords || (!cleaned && hasDraftCoords) ? parsedLat : null;
+    let resolvedLng: number | null = useManualCoords || (!cleaned && hasDraftCoords) ? parsedLng : null;
+
+    // Automatically geocode typed address unless coordinates were explicitly edited in this modal session.
+    // Do NOT require browser GPS permission and NEVER invent fallback coordinates.
+    if (cleaned && !useManualCoords) {
+      setOsmLoading(true);
+      const geo = await geocodeBuyerAddress({ address: cleaned });
+      setOsmLoading(false);
+      if (!geo.ok) {
+        setLocationError(geo.error);
+        return;
+      }
+      resolvedLat = geo.best.latitude;
+      resolvedLng = geo.best.longitude;
+      setLatInput(String(resolvedLat));
+      setLngInput(String(resolvedLng));
+    }
+
+    if (buyerToken && saveToAddressBook && cleaned && resolvedLat !== null && resolvedLng !== null) {
+      setOsmLoading(true);
+      const savedRes = await createBuyerAddressOnServer({
+        token: buyerToken,
+        payload: {
+          addressLine: cleaned,
+          pincode: extractPincodeFromText(cleaned),
+          latitude: resolvedLat,
+          longitude: resolvedLng,
+          isDefault: true
+        }
+      });
+      setOsmLoading(false);
+      if (!savedRes.ok) {
+        setLocationError(savedRes.error);
+        return;
+      }
+      const nextLoc = serverAddressToBuyerLocation(savedRes.address, 2);
+      const nextSaved = mergeBuyerSavedAddresses(
+        [savedRes.address],
+        addSavedBuyerAddress(cleaned, profileAddress, undefined, {
+          latitude: resolvedLat,
+          longitude: resolvedLng
+        })
+      );
+      onSelectLocation(nextLoc, nextSaved);
+      onAddressesSynced?.();
+      setManualInput('');
+      setCoordsEditedManually(false);
+      setIsModalOpen(false);
+      return;
+    }
+
     const nextLoc = createManualBuyerLocation(cleaned, {
-      latitude: hasDraftCoords ? parsedLat : null,
-      longitude: hasDraftCoords ? parsedLng : null,
-      radiusKm: selectedRadiusKm,
+      latitude: resolvedLat,
+      longitude: resolvedLng,
+      radiusKm: 2,
       source: hasDraftCoords && !cleaned ? 'MAP_PIN' : 'MANUAL'
     });
     const nextSaved =
       saveToAddressBook && cleaned
         ? addSavedBuyerAddress(cleaned, profileAddress, undefined, {
-            latitude: nextLoc.latitude,
-            longitude: nextLoc.longitude
-          })
+          latitude: nextLoc.latitude,
+          longitude: nextLoc.longitude
+        })
         : savedAddresses;
     onSelectLocation(nextLoc, nextSaved);
     setManualInput('');
+    setCoordsEditedManually(false);
     setIsModalOpen(false);
   };
 
@@ -126,16 +199,19 @@ export const BuyerLocationBar: React.FC<BuyerLocationBarProps> = ({
     setLocationError(null);
     setLookupSuccess(null);
     setOsmLoading(true);
-    const res = await geocodeAddressWithOsm({ query: manualInput });
+    const res = await geocodeBuyerAddress({ address: manualInput });
     setOsmLoading(false);
     if (!res.ok) {
       setLocationError(res.error);
       return;
     }
-    const best = res.candidates[0];
+    const best = res.best;
     setLatInput(String(best.latitude));
     setLngInput(String(best.longitude));
-    setLookupSuccess(`Area found: ${best.displayName.split(',').slice(0, 2).join(',')}. Select Apply Location to save.`);
+    setCoordsEditedManually(true);
+    setLookupSuccess(
+      `Address located (${best.displayName.split(',').slice(0, 2).join(',')}). Select Apply Location to view stores within 2 km.`
+    );
   };
 
   const handleUseGps = async () => {
@@ -152,7 +228,7 @@ export const BuyerLocationBar: React.FC<BuyerLocationBarProps> = ({
     setLngInput(String(res.location.longitude ?? ''));
     onSelectLocation({
       ...res.location,
-      preferredRadiusKm: selectedRadiusKm
+      preferredRadiusKm: 2
     });
     setIsModalOpen(false);
   };
@@ -167,20 +243,61 @@ export const BuyerLocationBar: React.FC<BuyerLocationBarProps> = ({
     const nextLng = Math.max(-180, Math.min(180, baseLng + relX * 0.01)).toFixed(6);
     setLatInput(nextLat);
     setLngInput(nextLng);
-    setLookupSuccess('Map pin updated. Select Apply Location to browse near this spot.');
+    setCoordsEditedManually(true);
+    setLookupSuccess('Map pin updated. Select Apply Location to browse stores within 2 km.');
   };
 
-  const handleSelectSaved = (addr: BuyerSavedAddress) => {
+  const handleSelectSaved = async (addr: BuyerSavedAddress) => {
     setLocationError(null);
     setLookupSuccess(null);
+
+    let resolvedLat = addr.latitude;
+    let resolvedLng = addr.longitude;
+
+    if (!isValidCoordinatePair(resolvedLat, resolvedLng)) {
+      setOsmLoading(true);
+      const geo = await geocodeBuyerAddress({ address: addr.label });
+      setOsmLoading(false);
+      if (!geo.ok) {
+        setManualInput(addr.label);
+        setLocationError(geo.error);
+        return;
+      }
+      resolvedLat = geo.best.latitude;
+      resolvedLng = geo.best.longitude;
+    }
+
+    if (buyerToken && addr.source === 'SERVER_ADDRESS') {
+      setOsmLoading(true);
+      const selRes = await selectDefaultBuyerAddressOnServer({
+        token: buyerToken,
+        addressId: addr.id,
+        payload:
+          addr.latitude !== resolvedLat || addr.longitude !== resolvedLng
+            ? { latitude: resolvedLat, longitude: resolvedLng, isDefault: true }
+            : { isDefault: true }
+      });
+      setOsmLoading(false);
+      if (!selRes.ok) {
+        setLocationError(selRes.error);
+        return;
+      }
+      setLatInput(String(resolvedLat));
+      setLngInput(String(resolvedLng));
+      onSelectLocation(serverAddressToBuyerLocation(selRes.address, 2));
+      onAddressesSynced?.();
+      setIsModalOpen(false);
+      return;
+    }
+
     const manual = createManualBuyerLocation(addr.label, {
-      latitude: addr.latitude,
-      longitude: addr.longitude,
-      radiusKm: selectedRadiusKm,
-      source: addr.source
+      latitude: resolvedLat,
+      longitude: resolvedLng,
+      radiusKm: 2,
+      source: addr.source === 'PROFILE_ADDRESS' ? 'PROFILE_ADDRESS' : 'SAVED_ADDRESS'
     });
-    setLatInput(addr.latitude !== null ? String(addr.latitude) : '');
-    setLngInput(addr.longitude !== null ? String(addr.longitude) : '');
+    setLatInput(resolvedLat !== null ? String(resolvedLat) : '');
+    setLngInput(resolvedLng !== null ? String(resolvedLng) : '');
     onSelectLocation({
       ...manual,
       id: addr.id
@@ -188,9 +305,25 @@ export const BuyerLocationBar: React.FC<BuyerLocationBarProps> = ({
     setIsModalOpen(false);
   };
 
-  const handleRemoveSaved = (id: string) => {
-    const nextSaved = removeSavedBuyerAddress(id, profileAddress);
-    if (selectedLocation.id === id) {
+  const handleRemoveSaved = async (addr: BuyerSavedAddress) => {
+    if (buyerToken && addr.source === 'SERVER_ADDRESS') {
+      const delRes = await deleteBuyerAddressOnServer({ token: buyerToken, addressId: addr.id });
+      if (!delRes.ok) {
+        setLocationError(delRes.error || 'Could not remove saved address.');
+        return;
+      }
+      const nextSaved = savedAddresses.filter((item) => item.id !== addr.id);
+      if (selectedLocation.id === addr.id) {
+        onSelectLocation(createUnsetLocation(null), nextSaved);
+      } else {
+        onSelectLocation(selectedLocation, nextSaved);
+      }
+      onAddressesSynced?.();
+      return;
+    }
+
+    const nextSaved = removeSavedBuyerAddress(addr.id, profileAddress);
+    if (selectedLocation.id === addr.id) {
       onSelectLocation(createUnsetLocation(profileAddress), nextSaved);
     } else {
       onSelectLocation(selectedLocation, nextSaved);
@@ -201,10 +334,10 @@ export const BuyerLocationBar: React.FC<BuyerLocationBarProps> = ({
   const previewLng = hasDraftCoords ? parsedLng : selectedLocation.longitude;
   const osmEmbedUrl = isValidCoordinatePair(previewLat, previewLng)
     ? `https://www.openstreetmap.org/export/embed.html?bbox=${(previewLng! - 0.01).toFixed(6)}%2C${(
-        previewLat! - 0.01
-      ).toFixed(6)}%2C${(previewLng! + 0.01).toFixed(6)}%2C${(previewLat! + 0.01).toFixed(
-        6
-      )}&layer=mapnik&marker=${previewLat!.toFixed(6)}%2C${previewLng!.toFixed(6)}`
+      previewLat! - 0.01
+    ).toFixed(6)}%2C${(previewLng! + 0.01).toFixed(6)}%2C${(previewLat! + 0.01).toFixed(
+      6
+    )}&layer=mapnik&marker=${previewLat!.toFixed(6)}%2C${previewLng!.toFixed(6)}`
     : null;
 
   return (
@@ -216,35 +349,50 @@ export const BuyerLocationBar: React.FC<BuyerLocationBarProps> = ({
             <MapPin className="w-4 h-4" aria-hidden="true" />
           </div>
           <div className="min-w-0">
-            <p className="text-sm font-semibold text-on-surface truncate">
-              {selectedLocation.source === 'UNSET'
-                ? 'Showing all open neighborhood stores'
-                : `Shopping near ${selectedLocation.label}`}
-            </p>
+            <div className="flex flex-wrap items-center gap-2">
+              <p className="text-sm font-semibold text-on-surface truncate">
+                {selectedLocation.source === 'UNSET'
+                  ? 'Delivering to: Select delivery address'
+                  : `Delivering to: ${selectedLocation.label}`}
+              </p>
+              {realtimeStatus === 'connected' && (
+                <span className="inline-flex items-center gap-1 px-2 py-0.5 rounded-full bg-secondary/15 text-secondary text-[11px] font-semibold">
+                  <span className="w-1.5 h-1.5 rounded-full bg-secondary" aria-hidden="true" />
+                  {lastRealtimeUpdateAt ? 'Updated just now' : 'Live updates'}
+                </span>
+              )}
+            </div>
             <p className="text-xs text-on-surface-variant truncate">
               {coverageNotice.tone === 'warning'
                 ? coverageNotice.detail
-                : 'Store eligibility is checked at checkout.'}
+                : 'Showing nearest eligible open stores within your selected radius. Delivery eligibility is checked at checkout.'}
             </p>
           </div>
         </div>
 
         <div className="flex flex-wrap items-center gap-2 shrink-0">
           {activeCoordsAvailable && (
-            <select
-              aria-label="Discovery radius"
-              value={selectedRadiusKm === null ? 'AUTO' : String(selectedRadiusKm)}
-              onChange={(e) => {
-                const val = e.target.value;
-                onSelectRadiusKm(val === 'AUTO' ? null : Number(val));
-              }}
-              className="min-h-[40px] px-3 py-1.5 rounded-lg bg-surface-container-low border border-outline-variant text-xs font-medium text-on-surface cursor-pointer"
-            >
-              <option value="AUTO">Nearby (up to 5 km)</option>
-              <option value="2">Within 2 km</option>
-              <option value="3">Within 3 km</option>
-              <option value="5">Within 5 km</option>
-            </select>
+            <>
+              <select
+                aria-label="Discovery radius"
+                value={selectedRadiusKm === 5 ? '5' : '2'}
+                onChange={(e) => {
+                  const val = Number(e.target.value);
+                  onSelectRadiusKm(val === 5 ? 5 : 2);
+                }}
+                className="min-h-[40px] px-3 py-1.5 rounded-lg bg-surface-container-low border border-outline-variant text-xs font-medium text-on-surface cursor-pointer"
+              >
+                <option value="2">Within 2 km</option>
+                <option value="5">Within 5 km</option>
+              </select>
+              <button
+                type="button"
+                onClick={() => onSelectRadiusKm(selectedRadiusKm === 5 ? 2 : 5)}
+                className="min-h-[40px] px-3 py-1.5 rounded-lg border border-outline-variant bg-surface-container-low hover:bg-surface-container text-xs font-semibold text-primary transition-colors"
+              >
+                {selectedRadiusKm === 5 ? 'Show stores within 2 km' : 'Show stores within 5 km'}
+              </button>
+            </>
           )}
 
           {!activeCoordsAvailable && selectedLocation.searchToken && (
@@ -264,6 +412,7 @@ export const BuyerLocationBar: React.FC<BuyerLocationBarProps> = ({
             onClick={() => {
               setLocationError(null);
               setLookupSuccess(null);
+              setCoordsEditedManually(false);
               setIsModalOpen(true);
             }}
             className="min-h-[40px] px-4 py-1.5 rounded-lg bg-primary text-on-primary text-sm font-semibold hover:opacity-95 transition-opacity"
@@ -388,11 +537,10 @@ export const BuyerLocationBar: React.FC<BuyerLocationBarProps> = ({
                         return (
                           <div
                             key={addr.id}
-                            className={`flex items-center justify-between gap-2 px-3 py-2 rounded-xl border text-sm ${
-                              isSelected
-                                ? 'bg-primary/10 border-primary text-on-surface font-semibold'
-                                : 'bg-surface-container-low border-outline-variant text-on-surface-variant'
-                            }`}
+                            className={`flex items-center justify-between gap-2 px-3 py-2 rounded-xl border text-sm ${isSelected
+                              ? 'bg-primary/10 border-primary text-on-surface font-semibold'
+                              : 'bg-surface-container-low border-outline-variant text-on-surface-variant'
+                              }`}
                           >
                             <button
                               type="button"
@@ -406,10 +554,10 @@ export const BuyerLocationBar: React.FC<BuyerLocationBarProps> = ({
                               )}
                               <span className="truncate">{addr.label}</span>
                             </button>
-                            {addr.source === 'SAVED_ADDRESS' && (
+                            {(addr.source === 'SAVED_ADDRESS' || addr.source === 'SERVER_ADDRESS') && (
                               <button
                                 type="button"
-                                onClick={() => handleRemoveSaved(addr.id)}
+                                onClick={() => void handleRemoveSaved(addr)}
                                 aria-label={`Remove ${addr.label}`}
                                 className="p-1.5 text-on-surface-variant hover:text-error"
                               >
@@ -451,7 +599,10 @@ export const BuyerLocationBar: React.FC<BuyerLocationBarProps> = ({
                             type="number"
                             step="any"
                             value={latInput}
-                            onChange={(e) => setLatInput(e.target.value)}
+                            onChange={(e) => {
+                              setLatInput(e.target.value);
+                              setCoordsEditedManually(true);
+                            }}
                             placeholder="18.5074"
                             className="w-full min-h-[40px] px-3 py-1.5 rounded-lg bg-surface-container-lowest border border-outline-variant text-sm text-on-surface tabular-nums"
                           />
@@ -465,7 +616,10 @@ export const BuyerLocationBar: React.FC<BuyerLocationBarProps> = ({
                             type="number"
                             step="any"
                             value={lngInput}
-                            onChange={(e) => setLngInput(e.target.value)}
+                            onChange={(e) => {
+                              setLngInput(e.target.value);
+                              setCoordsEditedManually(true);
+                            }}
                             placeholder="73.8077"
                             className="w-full min-h-[40px] px-3 py-1.5 rounded-lg bg-surface-container-lowest border border-outline-variant text-sm text-on-surface tabular-nums"
                           />
@@ -515,9 +669,10 @@ export const BuyerLocationBar: React.FC<BuyerLocationBarProps> = ({
                   </button>
                   <button
                     type="submit"
-                    className="min-h-[44px] px-5 py-2 rounded-xl bg-primary text-on-primary text-sm font-semibold hover:opacity-95"
+                    disabled={osmLoading}
+                    className="min-h-[44px] px-5 py-2 rounded-xl bg-primary text-on-primary text-sm font-semibold hover:opacity-95 disabled:opacity-60"
                   >
-                    Apply Location
+                    {osmLoading ? 'Locating address...' : 'Apply Location'}
                   </button>
                 </div>
               </form>

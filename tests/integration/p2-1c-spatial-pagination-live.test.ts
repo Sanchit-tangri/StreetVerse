@@ -376,10 +376,10 @@ async function main() {
     }
 
     // =========================================================================
-    // CASE 1: Spatial store discovery tiers (2 km -> 3 km -> 5 km max) & eligibility
+    // CASE 1: Strict 2 km default & explicit 5 km expanded spatial store discovery
     // =========================================================================
-    await runCase('1. Spatial store discovery applies 2km -> 3km -> 5km tiered expansion, orders by straight-line distance, and excludes closed/unapproved/far stores', async () => {
-      // A) Tier 1: Store 1km is inside initial 2km radius -> no expansion
+    await runCase('1. Spatial store discovery enforces 2km default, optional 5km expansion (excluding >5km), rejects unsupported radii, and excludes closed/unapproved stores', async () => {
+      // A) Default spatial query strictly applies 2km radius without auto-expansion
       const t1 = await httpRequest({
         port: apiPort,
         method: 'GET',
@@ -387,47 +387,47 @@ async function main() {
       });
       assert(t1.statusCode === 200, 'Spatial query succeeds');
       assert(t1.json.discovery.mode === 'SPATIAL' && t1.json.discovery.appliedRadiusKm === 2, `Expected appliedRadiusKm 2, got ${t1.json.discovery?.appliedRadiusKm}`);
-      assert(t1.json.discovery.expanded === false, 'Initial 2km hit should not expand');
+      assert(t1.json.discovery.expanded === false, 'Default 2km query does not auto-expand');
       assert(t1.json.discovery.eligibility.merchantDeliveryRadiusSupported === false, 'Delivery radius strictly separated');
       assert(t1.json.discovery.eligibility.platformDeliveryCoverageSupported === false, 'Platform coverage strictly separated');
       assert(t1.json.discovery.eligibility.deliveryEligibilityStatus === 'UNVERIFIED', 'Delivery eligibility stays UNVERIFIED');
       assert(t1.json.stores.length === 1 && t1.json.stores[0].id === store1km, 'Only open approved store inside 2km returned (closed & unapproved at 0.3km excluded)');
       assert(typeof t1.json.stores[0].distance_meters === 'number' && t1.json.stores[0].distance_meters > 900 && t1.json.stores[0].distance_meters < 1100, 'Accurate straight-line distance returned');
 
-      // B) Tier 2: Filter for product carried only by 2.5km store -> expands 2km -> 3km automatically
-      const t2 = await httpRequest({
+      // B) Default 2km returns empty cleanly when product is only carried outside 2km (does NOT auto-expand)
+      const t2DefaultEmpty = await httpRequest({
         port: apiPort,
         method: 'GET',
         path: `/api/v1/catalogue/stores?lat=18.5074&lng=73.8077&productId=${only25kmProdId}`
       });
-      assert(t2.statusCode === 200 && t2.json.discovery.appliedRadiusKm === 3 && t2.json.discovery.expanded === true, 'Expands from 2km to 3km when 0 stores within 2km');
-      assert(t2.json.stores.length === 1 && t2.json.stores[0].id === store25km, 'Surfaces 2.5km store cleanly');
+      assert(t2DefaultEmpty.statusCode === 200 && t2DefaultEmpty.json.discovery.appliedRadiusKm === 2 && t2DefaultEmpty.json.discovery.expanded === false, 'Stays strictly at 2km without auto-expanding');
+      assert(t2DefaultEmpty.json.totalCount === 0 && t2DefaultEmpty.json.stores.length === 0, '2.5km store is excluded at default 2km');
 
-      // C) Tier 3: Filter for product carried only by 4.2km store -> expands to max 5km
-      const t3 = await httpRequest({
+      // C) Manipulated radiusKm=3 or radiusKm=10 is rejected cleanly with 400
+      const invalidRadius3 = await httpRequest({
         port: apiPort,
         method: 'GET',
-        path: `/api/v1/catalogue/stores?lat=18.5074&lng=73.8077&productId=${only42kmProdId}`
+        path: '/api/v1/catalogue/stores?lat=18.5074&lng=73.8077&radiusKm=3'
       });
-      assert(t3.statusCode === 200 && t3.json.discovery.appliedRadiusKm === 5 && t3.json.discovery.expanded === true, 'Expands up to max 5km when 3km has 0 matches');
-      assert(t3.json.stores.length === 1 && t3.json.stores[0].id === store42km, 'Surfaces 4.2km store within 5km cap');
+      assert(invalidRadius3.statusCode === 400, 'Unsupported radiusKm=3 rejected with 400');
 
-      // D) Store beyond 5km max radius (8.5km) is NEVER returned spatially, even at max tier
+      // D) Buyer explicitly opts into 5km expansion -> surfaces 2.5km & 4.2km stores, still excludes 8.5km store
+      const t3Expanded5 = await httpRequest({
+        port: apiPort,
+        method: 'GET',
+        path: `/api/v1/catalogue/stores?lat=18.5074&lng=73.8077&radiusKm=5&productId=${only42kmProdId}`
+      });
+      assert(t3Expanded5.statusCode === 200 && t3Expanded5.json.discovery.appliedRadiusKm === 5 && t3Expanded5.json.discovery.expanded === true, 'Explicit radiusKm=5 expands discovery');
+      assert(t3Expanded5.json.stores.length === 1 && t3Expanded5.json.stores[0].id === store42km, 'Surfaces 4.2km store within 5km cap');
+
+      // E) Store beyond 5km max radius (8.5km) is NEVER returned spatially, even at max 5km
       const tFar = await httpRequest({
         port: apiPort,
         method: 'GET',
-        path: `/api/v1/catalogue/stores?lat=18.5074&lng=73.8077&productId=${onlyFarProdId}`
+        path: `/api/v1/catalogue/stores?lat=18.5074&lng=73.8077&radiusKm=5&productId=${onlyFarProdId}`
       });
       assert(tFar.statusCode === 200 && tFar.json.totalCount === 0 && tFar.json.stores.length === 0, 'Store at 8.5km excluded beyond 5km max discovery radius');
       assert(tFar.json.discovery.appliedRadiusKm === 5, 'Reports max 5km cap reached');
-
-      // E) Explicit pinned radiusKm=2 does not auto-expand
-      const pinned = await httpRequest({
-        port: apiPort,
-        method: 'GET',
-        path: `/api/v1/catalogue/stores?lat=18.5074&lng=73.8077&radiusKm=2&productId=${only25kmProdId}`
-      });
-      assert(pinned.statusCode === 200 && pinned.json.totalCount === 0 && pinned.json.discovery.expanded === false && pinned.json.discovery.appliedRadiusKm === 2, 'Pinned radiusKm=2 stays strict');
 
       // F) Explicit radiusKm=5 shows all 3 approved open stores within 5km sorted nearest-first (1km -> 2.5km -> 4.2km)
       const ordered = await httpRequest({

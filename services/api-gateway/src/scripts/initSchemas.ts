@@ -2,6 +2,7 @@ import fs from 'fs';
 import path from 'path';
 import { loadGatewayEnvFiles, validateNodeEnv, ValidNodeEnv } from '../config/env';
 import { runMerchantMigrations, MerchantMigrationRunResult } from '../db/migrations';
+import { runCustomerMigrations, CustomerMigrationRunResult } from '../db/migrations/customerMigrations';
 import { createStrictPgPool, StrictPgPool } from '../db/postgres';
 import { sanitizeErrorForLog } from '../utils/infraErrors';
 
@@ -49,6 +50,7 @@ export interface InitProductionSchemasOptions {
 
 export interface InitProductionSchemasResult {
   customerSchemaApplied: boolean;
+  customerMigrations: CustomerMigrationRunResult;
   merchantBaseSchemaApplied: boolean;
   merchantMigrations: MerchantMigrationRunResult;
 }
@@ -116,7 +118,8 @@ export async function initProductionSchemas(
       options.customerSchemaSql ?? fs.readFileSync(CUSTOMER_SCHEMA_SQL_PATH, 'utf8');
     console.log(`[StreetVerse Schema Init] Applying Customer DB schema (env=${config.nodeEnv})...`);
     await customerPool.query(customerSql);
-    console.log('[StreetVerse Schema Init] Customer DB schema verified.');
+    const customerMigrations = await runCustomerMigrations(customerPool);
+    console.log('[StreetVerse Schema Init] Customer DB schema and migrations verified.');
 
     const baseCheck = await merchantPool.query(`SELECT to_regclass('public.merchants') AS merchants_tbl`);
     const hasMerchantsTable = Boolean(baseCheck.rows[0]?.merchants_tbl);
@@ -141,6 +144,7 @@ export async function initProductionSchemas(
 
     return {
       customerSchemaApplied: true,
+      customerMigrations,
       merchantBaseSchemaApplied,
       merchantMigrations
     };

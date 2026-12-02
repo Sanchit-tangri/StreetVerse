@@ -149,6 +149,10 @@ function run(): void {
       path.join(repoRoot, 'packages/database-schemas/customer-db/migrations/001_s1_4_c_conversations_messages.sql'),
       'utf8'
     );
+    const custMig002 = fs.readFileSync(
+      path.join(repoRoot, 'packages/database-schemas/customer-db/migrations/002_buyer_addresses.sql'),
+      'utf8'
+    );
     for (const token of [
       'conversations',
       'conversation_participants',
@@ -158,6 +162,14 @@ function run(): void {
       'idx_messages_client_idempotency'
     ]) {
       assert.ok(custMig001.includes(token), `customer migration 001 missing ${token}`);
+      assert.ok(custSchema.includes(token), `customer schema.sql missing ${token}`);
+    }
+    for (const token of [
+      'buyer_addresses',
+      'idx_buyer_addresses_user_lookup',
+      'idx_buyer_addresses_one_default'
+    ]) {
+      assert.ok(custMig002.includes(token), `customer migration 002 missing ${token}`);
       assert.ok(custSchema.includes(token), `customer schema.sql missing ${token}`);
     }
     passed.push('customer-schema-migration-parity');

@@ -324,16 +324,21 @@ async function main(): Promise<void> {
         path.join(repoRoot, 'packages/database-schemas/customer-db/migrations/001_s1_4_c_conversations_messages.sql'),
         'utf8'
       );
+      const custMig002Sql = fs.readFileSync(
+        path.join(repoRoot, 'packages/database-schemas/customer-db/migrations/002_buyer_addresses.sql'),
+        'utf8'
+      );
       await adminCustPool.query(custSchemaSql);
       await adminCustPool.query(custMig001Sql);
-      await adminCustPool.query(custMig001Sql);
+      await adminCustPool.query(custMig002Sql);
+      await adminCustPool.query(custMig002Sql);
 
       const custTblRes = await adminCustPool.query(
         `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE' ORDER BY table_name`
       );
       assert.deepEqual(
         custTblRes.rows.map((r: any) => r.table_name),
-        ['booking_receipts', 'conversation_participants', 'conversations', 'messages', 'orders', 'users']
+        ['booking_receipts', 'buyer_addresses', 'conversation_participants', 'conversations', 'messages', 'orders', 'users']
       );
 
       const merchSchemaSql = fs.readFileSync(path.join(repoRoot, 'packages/database-schemas/merchant-db/schema.sql'), 'utf8');

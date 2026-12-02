@@ -4,6 +4,7 @@ import { ManagedRedisClient } from '../db/redis';
 import { GatewayConfig } from '../config/env';
 import { AdminPermission, AuthenticatedRequest, requireAdminJwt } from '../middleware/authJwt';
 import { KycDocumentStorage } from '../storage/kycDocumentStorage';
+import { DiscoveryEventPublisher, NOOP_DISCOVERY_PUBLISHER } from '../realtime/discoverySocket';
 import {
   authenticateAdminAccount,
   getAdminOnboardingQueue,
@@ -112,7 +113,8 @@ export function createAdminRouter(
   redisClient: Partial<ManagedRedisClient> | null,
   kycStorage: KycDocumentStorage,
   getOutboxWorkerTelemetry?: () => OutboxWorkerTelemetry | null,
-  razorpayClient?: RazorpayClient
+  razorpayClient?: RazorpayClient,
+  discoveryPublisher: DiscoveryEventPublisher = NOOP_DISCOVERY_PUBLISHER
 ): Router {
   const router = Router();
   const billingClient = razorpayClient ?? createRazorpayClient(config);
@@ -347,6 +349,15 @@ export function createAdminRouter(
       return res.status(result.status).json({ error: result.error, code: result.code });
     }
 
+    discoveryPublisher.emitStorefrontLocationChanged({
+      storeId: result.data.storeId,
+      reason: 'KYC_APPROVED'
+    });
+    discoveryPublisher.emitMarketplaceDiscoveryInvalidated({
+      storeId: result.data.storeId,
+      reason: 'KYC_APPROVED'
+    });
+
     return res.status(200).json({ success: true, decision: result.data });
   });
 
@@ -371,6 +382,12 @@ export function createAdminRouter(
         return res.status(result.status).json({ error: result.error, code: result.code });
       }
 
+      discoveryPublisher.emitStorefrontAvailabilityChanged({
+        storeId: result.data.storeId,
+        isOpen: false,
+        reason: 'KYC_MORE_INFO_REQUESTED'
+      });
+
       return res.status(200).json({ success: true, decision: result.data });
     }
   );
@@ -392,6 +409,12 @@ export function createAdminRouter(
     if (!result.ok) {
       return res.status(result.status).json({ error: result.error, code: result.code });
     }
+
+    discoveryPublisher.emitStorefrontAvailabilityChanged({
+      storeId: result.data.storeId,
+      isOpen: false,
+      reason: 'KYC_REJECTED'
+    });
 
     return res.status(200).json({ success: true, decision: result.data });
   });
@@ -521,9 +544,10 @@ export function createAdminRouter(
     const verified = requireAdminPermission(req, res, 'STORE_COMPLIANCE_MANAGE');
     if (!verified) return;
 
+    const storeId = String(req.params?.storeId ?? '').trim();
     const body = (req.body ?? {}) as Record<string, unknown>;
     const result = await suspendMerchantStore(merchantPool, {
-      storeId: String(req.params?.storeId ?? ''),
+      storeId,
       adminId: verified.actor.actorId,
       suspensionType: body.suspensionType,
       violationCategory: body.violationCategory,
@@ -535,6 +559,12 @@ export function createAdminRouter(
       return res.status(result.status).json({ error: result.error, code: result.code });
     }
 
+    discoveryPublisher.emitStorefrontAvailabilityChanged({
+      storeId,
+      isOpen: false,
+      reason: 'STORE_SUSPENDED'
+    });
+
     return res.status(200).json({ success: true, suspension: result.data });
   });
 
@@ -543,9 +573,10 @@ export function createAdminRouter(
     const verified = requireAdminPermission(req, res, 'STORE_COMPLIANCE_MANAGE');
     if (!verified) return;
 
+    const storeId = String(req.params?.storeId ?? '').trim();
     const body = (req.body ?? {}) as Record<string, unknown>;
     const result = await reactivateMerchantStore(merchantPool, {
-      storeId: String(req.params?.storeId ?? ''),
+      storeId,
       adminId: verified.actor.actorId,
       reason: body.reason,
       correctiveEvidenceReviewed: body.correctiveEvidenceReviewed,
@@ -556,6 +587,16 @@ export function createAdminRouter(
     if (!result.ok) {
       return res.status(result.status).json({ error: result.error, code: result.code });
     }
+
+    discoveryPublisher.emitStorefrontAvailabilityChanged({
+      storeId,
+      isOpen: false,
+      reason: 'STORE_REACTIVATED'
+    });
+    discoveryPublisher.emitMarketplaceDiscoveryInvalidated({
+      storeId,
+      reason: 'STORE_REACTIVATED'
+    });
 
     return res.status(200).json({ success: true, reactivation: result.data });
   });

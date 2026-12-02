@@ -15,6 +15,7 @@ import {
   validateCatalogueAttributes
 } from '../services/catalogueValidation';
 import { hasStorePermission, isValidStoreMembershipRole } from '../services/sellerRbac';
+import { DiscoveryEventPublisher, NOOP_DISCOVERY_PUBLISHER } from '../realtime/discoverySocket';
 
 const text = (v: unknown, max: number) => typeof v === 'string' && v.trim() && v.trim().length <= max ? v.trim() : null;
 const norm = (v: string) => v.trim().toLowerCase().replace(/\s+/g, ' ');
@@ -57,7 +58,11 @@ function fail(res: Response, e: unknown) {
   return res.status(m.status).json({ error: m.message, code: m.code });
 }
 
-export function createCatalogueRouter(pool: StrictPgPool, config: JwtAuthConfig): Router {
+export function createCatalogueRouter(
+  pool: StrictPgPool,
+  config: JwtAuthConfig,
+  discoveryPublisher: DiscoveryEventPublisher = NOOP_DISCOVERY_PUBLISHER
+): Router {
   const router = Router();
 
   router.get('/catalogue/products', async (req, res) => {
@@ -172,8 +177,9 @@ export function createCatalogueRouter(pool: StrictPgPool, config: JwtAuthConfig)
       const hasCoordinates = lat !== null && lng !== null;
 
       if (hasCoordinates) {
-        const maxRadiusMeters = (radiusKm ?? MAX_DISCOVERY_RADIUS_KM) * 1000;
-        const pinnedRadiusMeters = radiusKm !== null ? radiusKm * 1000 : null;
+        const appliedRadiusKm = radiusKm ?? INITIAL_DISCOVERY_RADIUS_KM;
+        const maxRadiusMeters = Math.min(MAX_DISCOVERY_RADIUS_KM, appliedRadiusKm) * 1000;
+        const initialRadiusMeters = INITIAL_DISCOVERY_RADIUS_KM * 1000;
         const r = await pool.query(
           `WITH candidate_stores AS (
              SELECT m.id,
@@ -199,6 +205,12 @@ export function createCatalogueRouter(pool: StrictPgPool, config: JwtAuthConfig)
              JOIN store_onboarding_profiles sop ON sop.merchant_id = m.id
              WHERE m.is_open = true
                AND sop.status = 'APPROVED'
+               AND COALESCE(sop.approved_latitude, m.latitude) IS NOT NULL
+               AND COALESCE(sop.approved_longitude, m.longitude) IS NOT NULL
+               AND NOT (
+                 COALESCE(sop.approved_latitude, m.latitude) = 0
+                 AND COALESCE(sop.approved_longitude, m.longitude) = 0
+               )
                AND (
                  (
                    sop.approved_latitude IS NOT NULL
@@ -304,76 +316,72 @@ export function createCatalogueRouter(pool: StrictPgPool, config: JwtAuthConfig)
              JOIN candidate_stores cs ON cs.id = el.merchant_id
              GROUP BY cs.id, cs.business_name, cs.category, cs.address, cs.pincode,
                       cs.latitude, cs.longitude, cs.is_open, cs.rating, cs.distance_meters
-           ),
-           effective_radius AS (
-             SELECT CASE
-               WHEN $9::float8 IS NOT NULL THEN $9::float8
-               WHEN EXISTS (SELECT 1 FROM grouped_stores WHERE distance_meters <= 2000) THEN 2000::float8
-               WHEN EXISTS (SELECT 1 FROM grouped_stores WHERE distance_meters <= 3000) THEN 3000::float8
-               ELSE 5000::float8
-             END AS radius_meters
-           ),
-           radius_filtered AS (
-             SELECT gs.*
-             FROM grouped_stores gs
-             CROSS JOIN effective_radius er
-             WHERE gs.distance_meters <= er.radius_meters
+             HAVING COUNT(el.listing_id) FILTER (WHERE el.availability_status IN ('AVAILABLE', 'NOT_TRACKED')) > 0
            ),
            counted AS (
              SELECT COUNT(*)::int AS total_count,
-                    (SELECT radius_meters FROM effective_radius)::float AS applied_radius_meters
-             FROM radius_filtered
+                    COUNT(*) FILTER (WHERE distance_meters <= $9::float8)::int AS within_initial_count,
+                    COUNT(*) FILTER (WHERE distance_meters > $9::float8)::int AS beyond_initial_count
+             FROM grouped_stores
            ),
            paged AS (
              SELECT id, business_name, category, address, pincode, latitude, longitude, is_open, rating,
                     distance_meters, active_listing_count, available_listing_count,
                     min_price, max_price, matched_categories, all_matched_listings
-             FROM radius_filtered
+             FROM grouped_stores
              ORDER BY distance_meters ASC, rating DESC NULLS LAST, business_name ASC, id ASC
              LIMIT $6 OFFSET $7
            )
            SELECT c.total_count,
-                  c.applied_radius_meters,
+                  c.within_initial_count,
+                  c.beyond_initial_count,
                   p.id, p.business_name, p.category, p.address, p.pincode, p.latitude, p.longitude,
                   p.is_open, p.rating, p.distance_meters, p.active_listing_count, p.available_listing_count,
                   p.min_price, p.max_price, p.matched_categories, p.all_matched_listings
            FROM counted c
            LEFT JOIN paged p ON true
            ORDER BY p.distance_meters ASC NULLS LAST, p.rating DESC NULLS LAST, p.business_name ASC NULLS LAST, p.id ASC NULLS LAST`,
-          [category, productId, q, lat, lng, limit, offset, maxRadiusMeters, pinnedRadiusMeters]
+          [category, productId, q, lat, lng, limit, offset, maxRadiusMeters, initialRadiusMeters]
         );
 
         const totalCount = Number(r.rows[0]?.total_count ?? 0);
-        const appliedRadiusKm = Number(((Number(r.rows[0]?.applied_radius_meters ?? 2000)) / 1000).toFixed(2));
-        const expanded = radiusKm === null && appliedRadiusKm > INITIAL_DISCOVERY_RADIUS_KM;
+        const withinInitialCount = Number(r.rows[0]?.within_initial_count ?? 0);
+        const beyondInitialCount = Number(r.rows[0]?.beyond_initial_count ?? 0);
+        const expanded = appliedRadiusKm > INITIAL_DISCOVERY_RADIUS_KM;
 
         const stores = r.rows
           .filter((row) => row.id !== null)
-          .map((row) => ({
-            id: row.id,
-            business_name: row.business_name,
-            category: row.category,
-            address: row.address,
-            pincode: row.pincode,
-            latitude: row.latitude,
-            longitude: row.longitude,
-            is_open: Boolean(row.is_open),
-            rating: row.rating,
-            distance_meters: Number(row.distance_meters),
-            active_listing_count: row.active_listing_count,
-            available_listing_count: row.available_listing_count ?? 0,
-            min_price: row.min_price,
-            max_price: row.max_price,
-            matched_categories: row.matched_categories || [],
-            sample_listings: Array.isArray(row.all_matched_listings) ? row.all_matched_listings.slice(0, 3) : [],
-            eligibility: {
-              withinDiscoveryRadius: true,
-              discoveryRadiusKm: appliedRadiusKm,
-              merchantDeliveryEligible: null,
-              platformCoverageEligible: null,
-              deliveryEligibilityStatus: 'UNVERIFIED' as const
-            }
-          }));
+          .map((row) => {
+            const distanceMeters = Number(row.distance_meters);
+            const withinInitial = distanceMeters <= initialRadiusMeters;
+            return {
+              id: row.id,
+              business_name: row.business_name,
+              category: row.category,
+              address: row.address,
+              pincode: row.pincode,
+              latitude: row.latitude,
+              longitude: row.longitude,
+              is_open: Boolean(row.is_open),
+              rating: row.rating,
+              distance_meters: distanceMeters,
+              within_initial_radius: withinInitial,
+              discovery_band: withinInitial ? ('WITHIN_2_KM' as const) : ('EXPANDED_2_TO_5_KM' as const),
+              active_listing_count: row.active_listing_count,
+              available_listing_count: row.available_listing_count ?? 0,
+              min_price: row.min_price,
+              max_price: row.max_price,
+              matched_categories: row.matched_categories || [],
+              sample_listings: Array.isArray(row.all_matched_listings) ? row.all_matched_listings.slice(0, 3) : [],
+              eligibility: {
+                withinDiscoveryRadius: true,
+                discoveryRadiusKm: appliedRadiusKm,
+                merchantDeliveryEligible: null,
+                platformCoverageEligible: null,
+                deliveryEligibilityStatus: 'UNVERIFIED' as const
+              }
+            };
+          });
 
         return res.json({
           success: true,
@@ -390,14 +398,16 @@ export function createCatalogueRouter(pool: StrictPgPool, config: JwtAuthConfig)
             maxRadiusKm: MAX_DISCOVERY_RADIUS_KM,
             appliedRadiusKm,
             expanded,
+            withinInitialCount,
+            beyondInitialCount,
             distanceMetric: 'STRAIGHT_LINE_EARTH_DISTANCE' as const,
             eligibility: {
               merchantDeliveryRadiusSupported: false,
               platformDeliveryCoverageSupported: false,
               deliveryEligibilityStatus: 'UNVERIFIED' as const,
               note: expanded
-                ? `No eligible stores matched within ${INITIAL_DISCOVERY_RADIUS_KM} km, so straight-line discovery expanded to ${appliedRadiusKm} km (max ${MAX_DISCOVERY_RADIUS_KM} km). Delivery radius and platform coverage checks are not yet enforced.`
-                : `Showing stores within ${appliedRadiusKm} km straight-line discovery radius. Merchant delivery radius and StreetVerse platform coverage are not yet enforced.`
+                ? `Showing eligible stores within ${appliedRadiusKm} km straight-line radius (including additional stores between ${INITIAL_DISCOVERY_RADIUS_KM} km and ${MAX_DISCOVERY_RADIUS_KM} km).`
+                : `Showing eligible stores within the default ${INITIAL_DISCOVERY_RADIUS_KM} km straight-line radius. You can expand up to ${MAX_DISCOVERY_RADIUS_KM} km.`
             }
           },
           stores
@@ -496,6 +506,7 @@ export function createCatalogueRouter(pool: StrictPgPool, config: JwtAuthConfig)
                     sop.approved_latitude, m.latitude,
                     sop.approved_longitude, m.longitude,
                     m.is_open, m.rating
+           HAVING COUNT(el.listing_id) FILTER (WHERE el.availability_status IN ('AVAILABLE', 'NOT_TRACKED')) > 0
          ),
          counted AS (
            SELECT COUNT(*)::int AS total_count FROM grouped_stores
@@ -815,6 +826,10 @@ export function createCatalogueRouter(pool: StrictPgPool, config: JwtAuthConfig)
           req.auth!.sub
         ]
       );
+      discoveryPublisher.emitMarketplaceDiscoveryInvalidated({
+        storeId: req.storeAccess!.storeId,
+        reason: 'LISTING_CREATED'
+      });
       return res.status(201).json({ success: true, listing: r.rows[0] });
     } catch (e: any) {
       if (e?.code === '23505') {
@@ -869,6 +884,10 @@ export function createCatalogueRouter(pool: StrictPgPool, config: JwtAuthConfig)
       if (!r.rows.length) {
         return res.status(404).json({ error: 'Listing not found.', code: 'LISTING_NOT_FOUND' });
       }
+      discoveryPublisher.emitMarketplaceDiscoveryInvalidated({
+        storeId: req.storeAccess!.storeId,
+        reason: 'LISTING_UPDATED'
+      });
       return res.json({ success: true, listing: r.rows[0] });
     } catch (e) {
       return fail(res, e);
@@ -976,6 +995,10 @@ export function createCatalogueRouter(pool: StrictPgPool, config: JwtAuthConfig)
       if (!product) {
         return res.status(404).json({ error: 'Store product not found.', code: 'STORE_PRODUCT_NOT_FOUND' });
       }
+      discoveryPublisher.emitMarketplaceDiscoveryInvalidated({
+        storeId: req.storeAccess!.storeId,
+        reason: 'STORE_PRODUCT_UPDATED'
+      });
       return res.json({ success: true, product });
     } catch (e: any) {
       if (e?.code === '23505') {
@@ -1259,6 +1282,10 @@ export function createCatalogueRouter(pool: StrictPgPool, config: JwtAuthConfig)
       if (!product) {
         return res.status(404).json({ error: 'Catalogue product not found.', code: 'CATALOGUE_PRODUCT_NOT_FOUND' });
       }
+      discoveryPublisher.emitMarketplaceDiscoveryInvalidated({
+        productId: req.params.productId,
+        reason: 'GLOBAL_PRODUCT_UPDATED'
+      });
       return res.json({ success: true, product });
     } catch (e: any) {
       if (e?.code === '23505') {

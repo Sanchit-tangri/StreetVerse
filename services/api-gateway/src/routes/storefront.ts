@@ -3,6 +3,7 @@ import { StrictPgPool } from '../db/postgres';
 import { GatewayConfig } from '../config/env';
 import { AuthenticatedRequest, requireSellerJwt, requireStoreMembership } from '../middleware/authJwt';
 import { getStorefrontAvailability, updateStorefrontAvailability } from '../services/storefront';
+import { DiscoveryEventPublisher, NOOP_DISCOVERY_PUBLISHER } from '../realtime/discoverySocket';
 
 // =========================================================================
 // Phase 2.12 Workstream B: Owner-Only Storefront Availability Routes
@@ -12,7 +13,8 @@ import { getStorefrontAvailability, updateStorefrontAvailability } from '../serv
 
 export function createStorefrontRouter(
   merchantPool: StrictPgPool,
-  config: GatewayConfig
+  config: GatewayConfig,
+  discoveryPublisher: DiscoveryEventPublisher = NOOP_DISCOVERY_PUBLISHER
 ): Router {
   const router = Router({ mergeParams: true });
 
@@ -58,6 +60,14 @@ export function createStorefrontRouter(
     });
     if (!result.ok) {
       return res.status(result.status).json({ error: result.error, code: result.code });
+    }
+
+    if (result.data.changed) {
+      discoveryPublisher.emitStorefrontAvailabilityChanged({
+        storeId,
+        isOpen: result.data.storefront.isOpen,
+        reason: result.data.storefront.isOpen ? 'STOREFRONT_OPENED' : 'STOREFRONT_PAUSED'
+      });
     }
 
     return res.status(200).json({

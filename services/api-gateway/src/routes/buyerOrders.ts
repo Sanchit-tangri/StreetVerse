@@ -46,6 +46,7 @@ import {
   markAllBuyerNotificationsRead,
   markBuyerNotificationRead
 } from '../services/notificationOutbox';
+import { DiscoveryEventPublisher, NOOP_DISCOVERY_PUBLISHER } from '../realtime/discoverySocket';
 
 function handleOrderError(res: Response, err: unknown) {
   if (err instanceof CartDomainError) {
@@ -104,6 +105,7 @@ export interface BuyerOrderRouterDeps {
   customerPool?: Pick<StrictPgPool, 'query'>;
   razorpayClient?: RazorpayClient;
   redis?: Partial<ManagedRedisClient> | null;
+  discoveryPublisher?: DiscoveryEventPublisher;
 }
 
 export function createBuyerOrderRouter(
@@ -113,6 +115,7 @@ export function createBuyerOrderRouter(
 ): Router {
   const router = Router({ mergeParams: true });
   const razorpayClient = deps.razorpayClient ?? createRazorpayClient(config);
+  const discoveryPublisher = deps.discoveryPublisher ?? NOOP_DISCOVERY_PUBLISHER;
 
   router.use(requireBuyerJwt(config));
 
@@ -244,6 +247,12 @@ export function createBuyerOrderRouter(
         input,
         expiryPolicyConfig: config
       });
+      if (!result.idempotentReplay && result.order?.storeId) {
+        discoveryPublisher.emitStorefrontInventoryChanged({
+          storeId: result.order.storeId,
+          availabilityStatus: 'UPDATED'
+        });
+      }
       return res.status(result.idempotentReplay ? 200 : 201).json({
         success: true,
         ...result
@@ -373,6 +382,12 @@ export function createBuyerOrderRouter(
         orderId: String(req.params.orderId || '').trim(),
         reason: typeof body.reason === 'string' ? body.reason : undefined
       });
+      if (result.order?.storeId) {
+        discoveryPublisher.emitStorefrontInventoryChanged({
+          storeId: result.order.storeId,
+          availabilityStatus: 'UPDATED'
+        });
+      }
       return res.json({ success: true, ...result });
     } catch (err) {
       return handleOrderError(res, err);

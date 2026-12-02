@@ -3,6 +3,7 @@ import { StrictPgPool } from '../db/postgres';
 import { GatewayConfig } from '../config/env';
 import { AuthenticatedRequest, requireSellerJwt, requireStoreMembership } from '../middleware/authJwt';
 import { classifyHttpError } from '../utils/infraErrors';
+import { DiscoveryEventPublisher, NOOP_DISCOVERY_PUBLISHER } from '../realtime/discoverySocket';
 import {
   applyListingInventoryMutation,
   getListingInventoryDetail,
@@ -46,7 +47,11 @@ function handleInventoryError(res: Response, err: unknown) {
   return res.status(mapped.status).json({ error: mapped.message, code: mapped.code });
 }
 
-export function createInventoryRouter(pool: StrictPgPool, config: GatewayConfig): Router {
+export function createInventoryRouter(
+  pool: StrictPgPool,
+  config: GatewayConfig,
+  discoveryPublisher: DiscoveryEventPublisher = NOOP_DISCOVERY_PUBLISHER
+): Router {
   const router = Router({ mergeParams: true });
 
   router.use(requireSellerJwt(config));
@@ -136,10 +141,20 @@ export function createInventoryRouter(pool: StrictPgPool, config: GatewayConfig)
     requireWrite,
     async (req: AuthenticatedRequest, res: Response) => {
       try {
+        const storeId = req.storeAccess!.storeId;
+        const listingId = String(req.params.listingId || '').trim();
         const result = await initializeListingInventory(pool, {
-          storeId: req.storeAccess!.storeId,
-          listingId: String(req.params.listingId || '').trim()
+          storeId,
+          listingId
         });
+        if (result.initialized) {
+          discoveryPublisher.emitStorefrontInventoryChanged({
+            storeId,
+            listingId,
+            availabilityStatus:
+              result.balance?.stock_status === 'IN_STOCK' ? 'AVAILABLE' : 'OUT_OF_STOCK'
+          });
+        }
         return res.status(result.initialized ? 201 : 200).json({ success: true, ...result });
       } catch (err) {
         return handleInventoryError(res, err);
@@ -153,17 +168,27 @@ export function createInventoryRouter(pool: StrictPgPool, config: GatewayConfig)
     forcedMovementType?: InventoryMovementType
   ) {
     try {
+      const storeId = req.storeAccess!.storeId;
+      const listingId = String(req.params.listingId || '').trim();
       const input = parseInventoryMutationInput({
         forcedMovementType,
         body: (req.body || {}) as Record<string, unknown>,
         headerIdempotencyKey: req.headers['idempotency-key']
       });
       const result = await applyListingInventoryMutation(pool, {
-        storeId: req.storeAccess!.storeId,
-        listingId: String(req.params.listingId || '').trim(),
+        storeId,
+        listingId,
         actorSellerAccountId: req.auth!.sub,
         input
       });
+      if (!result.idempotentReplay) {
+        discoveryPublisher.emitStorefrontInventoryChanged({
+          storeId,
+          listingId,
+          availabilityStatus:
+            result.balance?.stock_status === 'IN_STOCK' ? 'AVAILABLE' : 'OUT_OF_STOCK'
+        });
+      }
       return res.status(result.idempotentReplay ? 200 : 201).json({ success: true, ...result });
     } catch (err) {
       return handleInventoryError(res, err);
@@ -208,11 +233,18 @@ export function createInventoryRouter(pool: StrictPgPool, config: GatewayConfig)
         (req.body || {}) as Record<string, unknown>,
         req.headers['idempotency-key']
       );
+      const storeId = req.storeAccess!.storeId;
       const result = await recordSupplierReceipt(pool, {
-        storeId: req.storeAccess!.storeId,
+        storeId,
         actorSellerAccountId: req.auth!.sub,
         input
       });
+      if (!result.idempotentReplay) {
+        discoveryPublisher.emitStorefrontInventoryChanged({
+          storeId,
+          availabilityStatus: 'UPDATED'
+        });
+      }
       return res.status(result.idempotentReplay ? 200 : 201).json({ success: true, ...result });
     } catch (err) {
       return handleInventoryError(res, err);

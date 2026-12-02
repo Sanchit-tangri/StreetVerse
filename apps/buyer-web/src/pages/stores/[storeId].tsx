@@ -23,6 +23,7 @@ import {
   upsertBuyerCartItem
 } from '../../utils/buyerCartOrders';
 import { readSelectedBuyerLocation } from '../../utils/buyerLocation';
+import { connectDiscoverySocket } from '../../utils/discoveryRealtime';
 import { AuthenticatedBuyerUser } from '../../utils/buyerSession';
 
 const STOREFRONT_PAGE_LIMIT = 12;
@@ -207,6 +208,30 @@ export default function BuyerStorefrontPage() {
       cancelled = true;
     };
   }, [router.isReady, storeId, selectedCategory, appliedSearch, offset, retryTick]);
+
+  useEffect(() => {
+    if (!router.isReady || !storeId) return;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+    const conn = connectDiscoverySocket({
+      token: buyerToken,
+      onConnectionStateChange: (_state, didReconnect) => {
+        if (didReconnect) {
+          setRetryTick((t) => t + 1);
+        }
+      },
+      onMarketplaceUpdate: (event) => {
+        if (event.storeId && event.storeId !== storeId) return;
+        if (timer) clearTimeout(timer);
+        timer = setTimeout(() => {
+          setRetryTick((t) => t + 1);
+        }, 80);
+      }
+    });
+    return () => {
+      if (timer) clearTimeout(timer);
+      conn.disconnect();
+    };
+  }, [router.isReady, storeId, buyerToken]);
 
   const currentPage = Math.floor(offset / STOREFRONT_PAGE_LIMIT) + 1;
   const totalPages = Math.max(1, Math.ceil(totalCount / STOREFRONT_PAGE_LIMIT));

@@ -19,6 +19,7 @@ import {
 } from '../services/fulfilment';
 import { createRazorpayClient, RazorpayClient } from '../services/razorpayClient';
 import { classifyHttpError } from '../utils/infraErrors';
+import { DiscoveryEventPublisher, NOOP_DISCOVERY_PUBLISHER } from '../realtime/discoverySocket';
 
 function handleAdminFulfilmentError(res: Response, err: unknown) {
   if (err instanceof FulfilmentDomainError) {
@@ -46,7 +47,8 @@ function handleAdminFulfilmentError(res: Response, err: unknown) {
 export function createAdminFulfilmentRouter(
   pool: StrictPgPool,
   config: GatewayConfig,
-  razorpayClientArg?: RazorpayClient
+  razorpayClientArg?: RazorpayClient,
+  discoveryPublisher: DiscoveryEventPublisher = NOOP_DISCOVERY_PUBLISHER
 ): Router {
   const router = Router();
   const razorpayClient = razorpayClientArg ?? createRazorpayClient(config);
@@ -150,6 +152,12 @@ export function createAdminFulfilmentRouter(
         adminId: actor.actorId,
         reason: (req.body as { reason?: unknown })?.reason
       });
+      if (result.changed && result.order?.storeId) {
+        discoveryPublisher.emitStorefrontInventoryChanged({
+          storeId: result.order.storeId,
+          availabilityStatus: 'UPDATED'
+        });
+      }
       return res.json({ success: true, ...result });
     } catch (err) {
       return handleAdminFulfilmentError(res, err);
