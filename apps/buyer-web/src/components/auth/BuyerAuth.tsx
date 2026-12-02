@@ -1,4 +1,5 @@
 import React, { useEffect, useState } from 'react';
+import { useRouter } from 'next/router';
 import {
   AlertCircle,
   CheckCircle2,
@@ -16,6 +17,7 @@ import {
   resolveBuyerApiUrl,
   saveBuyerAccessToken
 } from '../../utils/buyerSession';
+import { loginAdminAccount } from '../../utils/adminSession';
 import { AuthWorkspace, buildWorkspaceLoginUrl } from '../../utils/portalOrigins';
 
 export interface BuyerAuthProps {
@@ -23,14 +25,20 @@ export interface BuyerAuthProps {
   sessionNotice?: string | null;
   returnTo?: string;
   embedded?: boolean;
+  initialWorkspace?: 'BUYER' | 'ADMIN';
+  onAdminLoginRedirect?: () => void;
 }
 
 export const BuyerAuth: React.FC<BuyerAuthProps> = ({
   onAuthSuccess,
   sessionNotice = null,
   returnTo,
-  embedded = false
+  embedded = false,
+  initialWorkspace = 'BUYER',
+  onAdminLoginRedirect
 }) => {
+  const router = useRouter();
+  const [workspace, setWorkspace] = useState<'BUYER' | 'ADMIN'>(initialWorkspace);
   const [isLogin, setIsLogin] = useState(true);
   const [step, setStep] = useState<'CREDENTIALS' | 'OTP'>('CREDENTIALS');
 
@@ -44,6 +52,11 @@ export const BuyerAuth: React.FC<BuyerAuthProps> = ({
   const [homeAddress, setHomeAddress] = useState('');
   const [otp, setOtp] = useState('');
 
+  // Admin fields
+  const [adminEmail, setAdminEmail] = useState('');
+  const [adminPassword, setAdminPassword] = useState('');
+  const [retryAfterSeconds, setRetryAfterSeconds] = useState<number | null>(null);
+
   // Status state
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(sessionNotice || null);
@@ -51,6 +64,10 @@ export const BuyerAuth: React.FC<BuyerAuthProps> = ({
   const [resendCooldown, setResendCooldown] = useState(0);
 
   const API_URL = resolveBuyerApiUrl();
+
+  useEffect(() => {
+    setWorkspace(initialWorkspace);
+  }, [initialWorkspace]);
 
   useEffect(() => {
     if (sessionNotice) {
@@ -63,7 +80,38 @@ export const BuyerAuth: React.FC<BuyerAuthProps> = ({
     const timer = window.setInterval(() => {
       setResendCooldown((prev) => (prev <= 1 ? 0 : prev - 1));
     }, 1000);
-    return () => window.clearInterval(timer);
+    const handleAdminSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (loading) return;
+    setError(null);
+    setSuccessMsg(null);
+    setRetryAfterSeconds(null);
+    setLoading(true);
+
+    const res = await loginAdminAccount({
+      apiUrl: API_URL,
+      email: adminEmail.trim(),
+      password: adminPassword
+    });
+
+    setLoading(false);
+
+    if (!res.ok || !res.data) {
+      if (res.retryAfterSeconds) {
+        setRetryAfterSeconds(res.retryAfterSeconds);
+      }
+      setError(res.error || 'Administrator authentication failed.');
+      return;
+    }
+
+    if (onAdminLoginRedirect) {
+      onAdminLoginRedirect();
+    } else {
+      void router.push('/admin');
+    }
+  };
+
+  return () => window.clearInterval(timer);
   }, [resendCooldown]);
 
   const defaultHeaders = {
@@ -72,10 +120,18 @@ export const BuyerAuth: React.FC<BuyerAuthProps> = ({
   };
 
   const handleWorkspaceSwitch = (ws: AuthWorkspace) => {
-    if (ws === 'BUYER') return;
-    if (typeof window !== 'undefined') {
-      window.location.assign(buildWorkspaceLoginUrl(ws));
+    if (ws === 'SELLER') {
+      if (typeof window !== 'undefined') {
+        window.location.assign(buildWorkspaceLoginUrl('SELLER'));
+      }
+      return;
     }
+    setWorkspace(ws);
+    setStep('CREDENTIALS');
+    setIsLogin(true);
+    setError(null);
+    setSuccessMsg(null);
+    setRetryAfterSeconds(null);
   };
 
   const handleSubmitCredentials = async (e: React.FormEvent) => {
@@ -207,6 +263,37 @@ export const BuyerAuth: React.FC<BuyerAuthProps> = ({
     }
   };
 
+  const handleAdminSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (loading) return;
+    setError(null);
+    setSuccessMsg(null);
+    setRetryAfterSeconds(null);
+    setLoading(true);
+
+    const res = await loginAdminAccount({
+      apiUrl: API_URL,
+      email: adminEmail.trim(),
+      password: adminPassword
+    });
+
+    setLoading(false);
+
+    if (!res.ok || !res.data) {
+      if (res.retryAfterSeconds) {
+        setRetryAfterSeconds(res.retryAfterSeconds);
+      }
+      setError(res.error || 'Administrator authentication failed.');
+      return;
+    }
+
+    if (onAdminLoginRedirect) {
+      onAdminLoginRedirect();
+    } else {
+      void router.push('/admin');
+    }
+  };
+
   return (
     <div
       className={
@@ -234,9 +321,13 @@ export const BuyerAuth: React.FC<BuyerAuthProps> = ({
         <button
           type="button"
           role="tab"
-          aria-selected="true"
+          aria-selected={workspace === 'BUYER'}
           onClick={() => handleWorkspaceSwitch('BUYER')}
-          className="flex items-center justify-center sm:flex-col gap-2 sm:gap-1 min-h-[44px] px-3 py-2.5 rounded-xl border-2 border-primary bg-primary/10 text-primary text-xs sm:text-[13px] font-semibold text-center"
+          className={`flex items-center justify-center sm:flex-col gap-2 sm:gap-1 min-h-[44px] px-3 py-2.5 rounded-xl text-xs sm:text-[13px] text-center transition-colors ${
+            workspace === 'BUYER'
+              ? 'border-2 border-primary bg-primary/10 text-primary font-semibold'
+              : 'border border-outline-variant bg-surface-container-low hover:bg-surface-container text-on-surface-variant hover:text-on-surface font-medium'
+          }`}
         >
           <ShoppingBag className="w-4 h-4 shrink-0" aria-hidden="true" />
           <span>Shop as a Buyer</span>
@@ -256,9 +347,13 @@ export const BuyerAuth: React.FC<BuyerAuthProps> = ({
         <button
           type="button"
           role="tab"
-          aria-selected="false"
+          aria-selected={workspace === 'ADMIN'}
           onClick={() => handleWorkspaceSwitch('ADMIN')}
-          className="flex items-center justify-center sm:flex-col gap-2 sm:gap-1 min-h-[44px] px-3 py-2.5 rounded-xl border border-outline-variant bg-surface-container-low hover:bg-surface-container text-on-surface-variant hover:text-on-surface text-xs sm:text-[13px] font-medium text-center transition-colors"
+          className={`flex items-center justify-center sm:flex-col gap-2 sm:gap-1 min-h-[44px] px-3 py-2.5 rounded-xl text-xs sm:text-[13px] text-center transition-colors ${
+            workspace === 'ADMIN'
+              ? 'border-2 border-primary bg-primary/10 text-primary font-semibold'
+              : 'border border-outline-variant bg-surface-container-low hover:bg-surface-container text-on-surface-variant hover:text-on-surface font-medium'
+          }`}
         >
           <ShieldCheck className="w-4 h-4 shrink-0" aria-hidden="true" />
           <span>Admin Portal</span>
@@ -266,7 +361,7 @@ export const BuyerAuth: React.FC<BuyerAuthProps> = ({
       </div>
 
       {/* Mode Switch (Sign In vs Create Buyer Account) */}
-      {step === 'CREDENTIALS' && (
+      {workspace === 'BUYER' && step === 'CREDENTIALS' && (
         <div className="flex p-1 rounded-xl bg-surface-container-low border border-outline-variant/60">
           <button
             type="button"
@@ -299,13 +394,26 @@ export const BuyerAuth: React.FC<BuyerAuthProps> = ({
         </div>
       )}
 
+      {workspace === 'ADMIN' && (
+        <div className="rounded-xl bg-surface-container-low border border-outline-variant/70 px-3.5 py-2.5 text-xs text-on-surface-variant">
+          Authorized platform administrators only. Store and Buyer credentials are not valid here.
+        </div>
+      )}
+
       {error && (
         <div
           role="alert"
           className="rounded-xl border border-error/30 bg-error-container px-3.5 py-2.5 text-sm text-on-error-container flex items-start gap-2.5"
         >
           <AlertCircle className="w-4 h-4 shrink-0 mt-0.5" aria-hidden="true" />
-          <span>{error}</span>
+          <div>
+            <p>{error}</p>
+            {retryAfterSeconds !== null && (
+              <p className="text-xs mt-1">
+                Sign-in temporarily limited. Try again in about {retryAfterSeconds}s.
+              </p>
+            )}
+          </div>
         </div>
       )}
 
@@ -316,7 +424,70 @@ export const BuyerAuth: React.FC<BuyerAuthProps> = ({
         </div>
       )}
 
-      {step === 'CREDENTIALS' ? (
+      {workspace === 'ADMIN' ? (
+        <form onSubmit={handleAdminSubmit} className="flex flex-col gap-4">
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor="buyer-unified-admin-email" className="text-sm font-medium text-on-surface">
+              Administrator email
+            </label>
+            <input
+              id="buyer-unified-admin-email"
+              type="email"
+              required
+              autoComplete="username"
+              value={adminEmail}
+              onChange={(e) => setAdminEmail(e.target.value)}
+              placeholder="admin@streetverse.in"
+              className="w-full min-h-[44px] px-3.5 py-2 rounded-xl bg-surface-container-low border border-outline-variant text-sm text-on-surface placeholder:text-outline"
+            />
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <label htmlFor="buyer-unified-admin-password" className="text-sm font-medium text-on-surface">
+              Password
+            </label>
+            <div className="relative">
+              <input
+                id="buyer-unified-admin-password"
+                type={showPassword ? 'text' : 'password'}
+                required
+                autoComplete="current-password"
+                value={adminPassword}
+                onChange={(e) => setAdminPassword(e.target.value)}
+                placeholder="Enter administrator password"
+                className="w-full min-h-[44px] px-3.5 pr-11 py-2 rounded-xl bg-surface-container-low border border-outline-variant text-sm text-on-surface placeholder:text-outline"
+              />
+              <button
+                type="button"
+                onClick={() => setShowPassword((prev) => !prev)}
+                aria-label={showPassword ? 'Hide password' : 'Show password'}
+                className="absolute right-2 top-1/2 -translate-y-1/2 p-2 rounded-lg text-on-surface-variant hover:text-on-surface"
+              >
+                {showPassword ? (
+                  <EyeOff className="w-4 h-4" aria-hidden="true" />
+                ) : (
+                  <Eye className="w-4 h-4" aria-hidden="true" />
+                )}
+              </button>
+            </div>
+          </div>
+
+          <button
+            type="submit"
+            disabled={loading}
+            className="w-full min-h-[44px] px-4 py-2.5 rounded-xl bg-primary text-on-primary text-sm font-semibold hover:opacity-95 disabled:opacity-50 inline-flex items-center justify-center gap-2"
+          >
+            {loading ? (
+              <>
+                <Loader2 className="w-4 h-4 animate-spin" aria-hidden="true" />
+                <span>Verifying access...</span>
+              </>
+            ) : (
+              <span>Sign in to Admin Portal</span>
+            )}
+          </button>
+        </form>
+      ) : step === 'CREDENTIALS' ? (
         <form onSubmit={handleSubmitCredentials} className="flex flex-col gap-4">
           {isLogin ? (
             <>

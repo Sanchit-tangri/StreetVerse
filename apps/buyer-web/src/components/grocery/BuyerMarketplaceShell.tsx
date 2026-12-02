@@ -22,6 +22,7 @@ import {
   hydrateBuyerSession,
   resolveBuyerApiUrl
 } from '../../utils/buyerSession';
+import { buildWorkspaceLoginUrl } from '../../utils/portalOrigins';
 import {
   BUYER_CART_UPDATED_EVENT,
   BUYER_NOTIF_UPDATED_EVENT,
@@ -633,6 +634,12 @@ export const BuyerMarketplaceShell: React.FC<BuyerMarketplaceShellProps> = ({
             </Link>
             <Link href="/account" className="hover:text-primary font-medium">
               Account
+            </Link>
+            <a href={buildWorkspaceLoginUrl('SELLER')} className="hover:text-primary font-medium">
+              Seller Portal
+            </a>
+            <Link href="/admin" className="hover:text-primary font-medium">
+              Admin Portal
             </Link>
           </div>
         </div>

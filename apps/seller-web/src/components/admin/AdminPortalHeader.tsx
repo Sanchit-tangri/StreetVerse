@@ -1,7 +1,8 @@
 import React from 'react';
 import Link from 'next/link';
-import { LogOut, ShieldCheck, Store } from 'lucide-react';
+import { LogOut, ShieldCheck, ShoppingBag, Store } from 'lucide-react';
 import { AdminAccountPublic } from '../../utils/adminSession';
+import { resolveBuyerPortalOrigin } from '../../utils/portalOrigins';
 import { AppearanceToggle } from '../common/AppearanceToggle';
 import { BrandLogo } from '../common/BrandLogo';
 
@@ -34,6 +35,13 @@ export const AdminPortalHeader: React.FC<AdminPortalHeaderProps> = ({
 
         <div className="flex items-center gap-2 shrink-0">
           <AppearanceToggle compact />
+          <a
+            href={resolveBuyerPortalOrigin()}
+            className="hidden md:inline-flex items-center gap-1.5 min-h-[40px] px-3 py-1.5 rounded-lg bg-surface-container-low hover:bg-surface-container border border-outline-variant text-xs font-semibold text-on-surface-variant"
+          >
+            <ShoppingBag className="w-4 h-4 text-primary shrink-0" aria-hidden="true" />
+            <span>Buyer Marketplace</span>
+          </a>
           <Link
             href="/"
             className="hidden sm:inline-flex items-center gap-1.5 min-h-[40px] px-3 py-1.5 rounded-lg bg-surface-container-low hover:bg-surface-container border border-outline-variant text-xs font-semibold text-on-surface-variant"

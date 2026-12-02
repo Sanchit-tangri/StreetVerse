@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import Head from 'next/head';
 import Link from 'next/link';
 import { useRouter } from 'next/router';
-import { ArrowLeft, CheckCircle2, LogOut } from 'lucide-react';
+import { ArrowLeft, CheckCircle2, LogOut, ShieldCheck } from 'lucide-react';
 import { BuyerAuth } from '../components/auth/BuyerAuth';
 import { AppearanceToggle } from '../components/common/AppearanceToggle';
 import { BrandLogo } from '../components/common/BrandLogo';
@@ -11,13 +11,25 @@ import {
   clearBuyerSession,
   hydrateBuyerSession
 } from '../utils/buyerSession';
+import {
+  AdminAccountPublic,
+  clearAdminSession,
+  hydrateAdminSession
+} from '../utils/adminSession';
 import { buildWorkspaceLoginUrl, sanitizeReturnTo } from '../utils/portalOrigins';
 
 export default function UnifiedBuyerLoginPage() {
   const router = useRouter();
   const [checkingSession, setCheckingSession] = useState(true);
   const [signedInUser, setSignedInUser] = useState<AuthenticatedBuyerUser | null>(null);
+  const [adminAcct, setAdminAcct] = useState<AdminAccountPublic | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
+
+  const initialWs: 'BUYER' | 'ADMIN' =
+    typeof router.query.workspace === 'string' &&
+    router.query.workspace.toLowerCase() === 'admin'
+      ? 'ADMIN'
+      : 'BUYER';
 
   const returnTo = sanitizeReturnTo(
     typeof router.query.returnTo === 'string' ? router.query.returnTo : '/',
@@ -28,8 +40,8 @@ export default function UnifiedBuyerLoginPage() {
     if (!router.isReady) return;
     const rawWorkspace =
       typeof router.query.workspace === 'string' ? router.query.workspace.toUpperCase() : '';
-    if (rawWorkspace === 'SELLER' || rawWorkspace === 'ADMIN') {
-      window.location.assign(buildWorkspaceLoginUrl(rawWorkspace));
+    if (rawWorkspace === 'SELLER') {
+      window.location.assign(buildWorkspaceLoginUrl('SELLER'));
       return;
     }
 
@@ -39,12 +51,17 @@ export default function UnifiedBuyerLoginPage() {
     }
 
     let cancelled = false;
-    void hydrateBuyerSession().then((res) => {
+    void Promise.all([hydrateBuyerSession(), hydrateAdminSession({})]).then(([bRes, aRes]) => {
       if (cancelled) return;
-      if (res.status === 'authenticated' && res.user) {
-        setSignedInUser(res.user);
+      if (bRes.status === 'authenticated' && bRes.user) {
+        setSignedInUser(bRes.user);
       } else {
         setSignedInUser(null);
+      }
+      if (aRes.status === 'authenticated' && aRes.admin) {
+        setAdminAcct(aRes.admin);
+      } else {
+        setAdminAcct(null);
       }
       setCheckingSession(false);
     });
@@ -120,19 +137,56 @@ export default function UnifiedBuyerLoginPage() {
               <a href={buildWorkspaceLoginUrl('SELLER')} className="hover:text-primary font-medium">
                 Manage a Store instead
               </a>
-              <a href={buildWorkspaceLoginUrl('ADMIN')} className="hover:text-primary font-medium">
+              <Link href="/admin" className="hover:text-primary font-medium">
                 Open Admin Portal
-              </a>
+              </Link>
             </div>
           </div>
         ) : (
-          <BuyerAuth
-            returnTo={returnTo}
-            sessionNotice={notice}
-            onAuthSuccess={() => {
-              void router.replace(returnTo);
-            }}
-          />
+          <div className="w-full max-w-md flex flex-col gap-5">
+            {adminAcct && (
+              <div className="w-full rounded-2xl border border-outline-variant bg-surface-container-lowest p-4 shadow-sm flex items-center justify-between gap-3">
+                <div className="min-w-0">
+                  <p className="text-sm font-semibold text-on-surface flex items-center gap-1.5">
+                    <ShieldCheck className="w-4 h-4 text-primary shrink-0" aria-hidden="true" />
+                    <span>Admin Portal session active</span>
+                  </p>
+                  <p className="text-xs text-on-surface-variant truncate mt-0.5">{adminAcct.email}</p>
+                </div>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={() => void router.push('/admin')}
+                    className="min-h-[36px] px-3 py-1.5 rounded-lg bg-primary text-on-primary text-xs font-semibold"
+                  >
+                    Open
+                  </button>
+                  <button
+                    type="button"
+                    aria-label="Sign out Admin session"
+                    onClick={() => {
+                      clearAdminSession();
+                      setAdminAcct(null);
+                    }}
+                    className="p-2 rounded-lg text-on-surface-variant hover:text-error"
+                  >
+                    <LogOut className="w-4 h-4" aria-hidden="true" />
+                  </button>
+                </div>
+              </div>
+            )}
+            <BuyerAuth
+              initialWorkspace={initialWs}
+              returnTo={returnTo}
+              sessionNotice={notice}
+              onAuthSuccess={() => {
+                void router.replace(returnTo);
+              }}
+              onAdminLoginRedirect={() => {
+                void router.replace('/admin');
+              }}
+            />
+          </div>
         )}
       </main>
     </div>

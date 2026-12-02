@@ -9,6 +9,18 @@ export function sanitizeReturnTo(raw: unknown, fallback = '/'): string {
   return trimmed;
 }
 
+const DEFAULT_BUYER_PROD_ORIGIN = 'https://street-verse-buyer-web.vercel.app';
+const DEFAULT_SELLER_PROD_ORIGIN = 'https://street-verse-seller-web.vercel.app';
+
+function isLocalHostname(hostname: string): boolean {
+  return (
+    hostname === 'localhost' ||
+    hostname === '127.0.0.1' ||
+    hostname === '::1' ||
+    hostname === '[::1]'
+  );
+}
+
 export function resolveBuyerPortalOrigin(): string {
   const configured = (process.env.NEXT_PUBLIC_BUYER_URL || '').trim().replace(/\/+$/, '');
   if (configured) return configured;
@@ -16,9 +28,12 @@ export function resolveBuyerPortalOrigin(): string {
     if (window.location.port === '3000') {
       return window.location.origin;
     }
-    return `${window.location.protocol}//${window.location.hostname}:3000`;
+    if (isLocalHostname(window.location.hostname)) {
+      return `${window.location.protocol}//${window.location.hostname}:3000`;
+    }
+    return DEFAULT_BUYER_PROD_ORIGIN;
   }
-  return 'http://localhost:3000';
+  return process.env.VERCEL ? DEFAULT_BUYER_PROD_ORIGIN : 'http://localhost:3000';
 }
 
 export function resolveSellerPortalOrigin(): string {
@@ -28,9 +43,12 @@ export function resolveSellerPortalOrigin(): string {
     if (window.location.port === '3001') {
       return window.location.origin;
     }
-    return `${window.location.protocol}//${window.location.hostname}:3001`;
+    if (isLocalHostname(window.location.hostname)) {
+      return `${window.location.protocol}//${window.location.hostname}:3001`;
+    }
+    return DEFAULT_SELLER_PROD_ORIGIN;
   }
-  return 'http://localhost:3001';
+  return process.env.VERCEL ? DEFAULT_SELLER_PROD_ORIGIN : 'http://localhost:3001';
 }
 
 export function buildWorkspaceLoginUrl(workspace: AuthWorkspace, returnTo?: string): string {
