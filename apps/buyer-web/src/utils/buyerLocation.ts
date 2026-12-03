@@ -20,9 +20,13 @@ export type BuyerLocationSource =
   | 'GPS'
   | 'UNSET';
 
+export type BuyerAddressType = 'HOME' | 'WORK' | 'OTHER';
+
 export interface BuyerSelectedLocation {
   id: string;
   label: string;
+  tagLabel?: string | null;
+  addressType?: BuyerAddressType | null;
   searchToken: string | null;
   pincode: string | null;
   latitude: number | null;
@@ -34,7 +38,17 @@ export interface BuyerSelectedLocation {
 export interface BuyerSavedAddress {
   id: string;
   label: string;
+  tagLabel?: string | null;
+  addressType?: BuyerAddressType;
+  customLabel?: string | null;
+  houseFlatFloor?: string | null;
+  buildingSociety?: string | null;
+  landmarkArea?: string | null;
+  locality?: string | null;
+  formattedAddress?: string | null;
   addressLine?: string;
+  city?: string | null;
+  state?: string | null;
   pincode: string | null;
   latitude: number | null;
   longitude: number | null;
@@ -46,12 +60,20 @@ export interface BuyerSavedAddress {
 export interface ServerBuyerAddress {
   id: string;
   label: string | null;
+  addressType?: BuyerAddressType;
+  customLabel?: string | null;
+  houseFlatFloor?: string | null;
+  buildingSociety?: string | null;
+  landmarkArea?: string | null;
+  locality?: string | null;
+  formattedAddress?: string | null;
   addressLine: string;
   city: string | null;
   state: string | null;
   pincode: string | null;
   latitude: number | null;
   longitude: number | null;
+  geocodeProvider?: string | null;
   geocodeStatus: 'RESOLVED' | 'FAILED' | 'PENDING';
   isDefault: boolean;
   updatedAt: string;
@@ -88,6 +110,14 @@ export interface StoreCoverageNotice {
 
 export interface OsmGeocodeCandidate {
   displayName: string;
+  formattedAddress?: string;
+  locality?: string | null;
+  city?: string | null;
+  state?: string | null;
+  pincode?: string | null;
+  provider?: string;
+  precision?: string;
+  fallbackUsed?: boolean;
   latitude: number;
   longitude: number;
 }
@@ -119,10 +149,51 @@ export function isValidCoordinatePair(
   );
 }
 
+export function isValidIndianPincodeClient(raw: string | null | undefined): boolean {
+  if (!raw) return false;
+  return /^[1-9]\d{5}$/.test(raw.trim());
+}
+
 export function extractPincodeFromText(text: string | null | undefined): string | null {
   if (!text) return null;
   const match = text.match(/\b([1-9]\d{5})\b/);
   return match ? match[1] : null;
+}
+
+export function composeStructuredDisplayAddress(parts: {
+  houseFlatFloor?: string | null;
+  buildingSociety?: string | null;
+  landmarkArea?: string | null;
+  locality?: string | null;
+  city?: string | null;
+  state?: string | null;
+  pincode?: string | null;
+  fallbackAddressLine?: string | null;
+}): string {
+  const ordered: string[] = [];
+  const pushUnique = (raw?: string | null) => {
+    const clean = typeof raw === 'string' ? raw.trim().replace(/\s+/g, ' ') : '';
+    if (!clean) return;
+    const lower = clean.toLowerCase();
+    for (const prev of ordered) {
+      if (prev.toLowerCase() === lower || prev.toLowerCase().includes(lower)) return;
+    }
+    ordered.push(clean);
+  };
+  pushUnique(parts.houseFlatFloor);
+  pushUnique(parts.buildingSociety);
+  pushUnique(parts.landmarkArea);
+  if (ordered.length === 0) {
+    pushUnique(parts.fallbackAddressLine);
+  }
+  pushUnique(parts.locality);
+  pushUnique(parts.city);
+  pushUnique(parts.state);
+  const joined = ordered.join(', ');
+  if (parts.pincode && !joined.includes(parts.pincode)) {
+    ordered.push(parts.pincode);
+  }
+  return ordered.join(', ');
 }
 
 export function deriveLocationSearchToken(label: string | null | undefined): string | null {
@@ -487,6 +558,7 @@ export async function geocodeAddressWithOsm(params: {
 
 export async function geocodeBuyerAddress(params: {
   address: string;
+  landmarkArea?: string | null;
   city?: string | null;
   state?: string | null;
   pincode?: string | null;
@@ -523,6 +595,7 @@ export async function geocodeBuyerAddress(params: {
       },
       body: JSON.stringify({
         address: trimmed,
+        ...(params.landmarkArea ? { landmarkArea: params.landmarkArea } : {}),
         ...(params.city ? { city: params.city } : {}),
         ...(params.state ? { state: params.state } : {}),
         ...(params.pincode ? { pincode: params.pincode } : {})
@@ -568,10 +641,22 @@ export function serverAddressToBuyerLocation(
   radiusKm: 2 | 5 = 2
 ): BuyerSelectedLocation {
   const validCoords = isValidCoordinatePair(addr.latitude, addr.longitude);
-  const text = (addr.addressLine || addr.label || '').trim();
+  const text = (addr.addressLine || addr.formattedAddress || addr.label || '').trim();
+  const tagLabel =
+    addr.addressType === 'OTHER'
+      ? addr.customLabel || addr.label || 'Other'
+      : addr.addressType === 'WORK'
+        ? 'Work'
+        : addr.addressType === 'HOME'
+          ? 'Home'
+          : addr.label && addr.label !== text
+            ? addr.label
+            : null;
   return {
     id: addr.id,
     label: text,
+    tagLabel,
+    addressType: addr.addressType ?? null,
     searchToken: deriveLocationSearchToken(text),
     pincode: addr.pincode ?? extractPincodeFromText(text),
     latitude: validCoords ? addr.latitude : null,
@@ -589,13 +674,31 @@ export function mergeBuyerSavedAddresses(
   const seenLabels = new Set<string>();
 
   for (const s of serverAddresses) {
-    const clean = (s.addressLine || '').trim();
+    const clean = (s.addressLine || s.formattedAddress || '').trim();
     if (!clean) continue;
     seenLabels.add(clean.toLowerCase());
+    const tagLabel =
+      s.addressType === 'OTHER'
+        ? s.customLabel || s.label || 'Other'
+        : s.addressType === 'WORK'
+          ? 'Work'
+          : s.addressType === 'HOME'
+            ? 'Home'
+            : s.label || 'Saved';
     merged.push({
       id: s.id,
       label: clean,
+      tagLabel,
+      addressType: s.addressType ?? 'HOME',
+      customLabel: s.customLabel ?? null,
+      houseFlatFloor: s.houseFlatFloor ?? null,
+      buildingSociety: s.buildingSociety ?? null,
+      landmarkArea: s.landmarkArea ?? null,
+      locality: s.locality ?? null,
+      formattedAddress: s.formattedAddress ?? clean,
       addressLine: clean,
+      city: s.city ?? null,
+      state: s.state ?? null,
       pincode: s.pincode ?? extractPincodeFromText(clean),
       latitude: isValidCoordinatePair(s.latitude, s.longitude) ? s.latitude : null,
       longitude: isValidCoordinatePair(s.latitude, s.longitude) ? s.longitude : null,
@@ -615,11 +718,30 @@ export function mergeBuyerSavedAddresses(
   return merged;
 }
 
+export interface ServerAddressMutationPayload {
+  label?: string | null;
+  addressType?: BuyerAddressType;
+  customLabel?: string | null;
+  houseFlatFloor?: string | null;
+  buildingSociety?: string | null;
+  landmarkArea?: string | null;
+  locality?: string | null;
+  formattedAddress?: string | null;
+  addressLine?: string;
+  city?: string | null;
+  state?: string | null;
+  pincode?: string | null;
+  latitude?: number | null;
+  longitude?: number | null;
+  isDefault?: boolean;
+  structured?: boolean;
+}
+
 export async function fetchBuyerAddressesFromServer(params: {
   token: string;
   apiUrl?: string;
   fetchImpl?: typeof fetch;
-}): Promise<{ ok: true; addresses: ServerBuyerAddress[] } | { ok: false; error: string }> {
+}): Promise<{ ok: true; addresses: ServerBuyerAddress[]; legacyHomeAddress?: string | null } | { ok: false; error: string }> {
   const fetchImpl = params.fetchImpl || (typeof fetch !== 'undefined' ? fetch : null);
   if (!fetchImpl || !params.token) {
     return { ok: false, error: 'Authentication or network client missing.' };
@@ -639,7 +761,8 @@ export async function fetchBuyerAddressesFromServer(params: {
     }
     return {
       ok: true,
-      addresses: Array.isArray(data?.addresses) ? data.addresses : []
+      addresses: Array.isArray(data?.addresses) ? data.addresses : [],
+      legacyHomeAddress: typeof data?.legacyHomeAddress === 'string' ? data.legacyHomeAddress : null
     };
   } catch {
     return { ok: false, error: 'Network error while fetching saved addresses.' };
@@ -648,16 +771,7 @@ export async function fetchBuyerAddressesFromServer(params: {
 
 export async function createBuyerAddressOnServer(params: {
   token: string;
-  payload: {
-    label?: string | null;
-    addressLine: string;
-    city?: string | null;
-    state?: string | null;
-    pincode?: string | null;
-    latitude?: number | null;
-    longitude?: number | null;
-    isDefault?: boolean;
-  };
+  payload: ServerAddressMutationPayload;
   apiUrl?: string;
   fetchImpl?: typeof fetch;
 }): Promise<{ ok: true; address: ServerBuyerAddress } | { ok: false; code?: string; error: string }> {
@@ -689,18 +803,13 @@ export async function createBuyerAddressOnServer(params: {
   }
 }
 
-export async function selectDefaultBuyerAddressOnServer(params: {
+export async function updateBuyerAddressOnServer(params: {
   token: string;
   addressId: string;
-  payload?: {
-    addressLine?: string;
-    latitude?: number | null;
-    longitude?: number | null;
-    isDefault?: boolean;
-  };
+  payload: ServerAddressMutationPayload;
   apiUrl?: string;
   fetchImpl?: typeof fetch;
-}): Promise<{ ok: true; address: ServerBuyerAddress } | { ok: false; error: string }> {
+}): Promise<{ ok: true; address: ServerBuyerAddress } | { ok: false; code?: string; error: string }> {
   const fetchImpl = params.fetchImpl || (typeof fetch !== 'undefined' ? fetch : null);
   if (!fetchImpl || !params.token) {
     return { ok: false, error: 'Authentication or network client missing.' };
@@ -713,19 +822,38 @@ export async function selectDefaultBuyerAddressOnServer(params: {
         ...buildBuyerAuthHeaders(params.token),
         'Content-Type': 'application/json'
       },
-      body: JSON.stringify({ ...(params.payload || {}), isDefault: true })
+      body: JSON.stringify(params.payload)
     });
     const data = await res.json().catch(() => null);
     if (!res.ok || !data?.address) {
       return {
         ok: false,
-        error: typeof data?.error === 'string' ? data.error : 'Could not select delivery address.'
+        code: typeof data?.code === 'string' ? data.code : 'UPDATE_ADDRESS_FAILED',
+        error: typeof data?.error === 'string' ? data.error : 'Could not update delivery address.'
       };
     }
     return { ok: true, address: data.address };
   } catch {
-    return { ok: false, error: 'Network error while selecting delivery address.' };
+    return { ok: false, error: 'Network error while updating delivery address.' };
   }
+}
+
+export async function selectDefaultBuyerAddressOnServer(params: {
+  token: string;
+  addressId: string;
+  payload?: ServerAddressMutationPayload;
+  apiUrl?: string;
+  fetchImpl?: typeof fetch;
+}): Promise<{ ok: true; address: ServerBuyerAddress } | { ok: false; error: string }> {
+  const res = await updateBuyerAddressOnServer({
+    token: params.token,
+    addressId: params.addressId,
+    payload: { ...(params.payload || {}), isDefault: true },
+    apiUrl: params.apiUrl,
+    fetchImpl: params.fetchImpl
+  });
+  if (!res.ok) return { ok: false, error: res.error };
+  return res;
 }
 
 export async function deleteBuyerAddressOnServer(params: {
@@ -733,7 +861,10 @@ export async function deleteBuyerAddressOnServer(params: {
   addressId: string;
   apiUrl?: string;
   fetchImpl?: typeof fetch;
-}): Promise<{ ok: boolean; error?: string }> {
+}): Promise<
+  | { ok: true; deletedId?: string; promotedDefaultAddress?: ServerBuyerAddress | null }
+  | { ok: false; error: string }
+> {
   const fetchImpl = params.fetchImpl || (typeof fetch !== 'undefined' ? fetch : null);
   if (!fetchImpl || !params.token) {
     return { ok: false, error: 'Authentication or network client missing.' };
@@ -751,7 +882,11 @@ export async function deleteBuyerAddressOnServer(params: {
         error: typeof data?.error === 'string' ? data.error : 'Could not delete saved address.'
       };
     }
-    return { ok: true };
+    return {
+      ok: true,
+      deletedId: typeof data?.deletedId === 'string' ? data.deletedId : undefined,
+      promotedDefaultAddress: data?.promotedDefaultAddress ?? null
+    };
   } catch {
     return { ok: false, error: 'Network error while deleting saved address.' };
   }

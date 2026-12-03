@@ -17,13 +17,19 @@ const CUSTOMER_MIGRATION_002_PATH = path.resolve(
   '002_buyer_addresses.sql'
 );
 
+const CUSTOMER_MIGRATION_003_PATH = path.resolve(
+  __dirname, '..', '..', '..', '..', '..',
+  'packages', 'database-schemas', 'customer-db', 'migrations',
+  '003_structured_buyer_addresses.sql'
+);
+
 export interface CustomerMigrationRunResult {
   applied: true;
   buyerAddressesReady: boolean;
 }
 
 /**
- * Executes idempotent Customer DB migrations (001..002) under a session advisory lock.
+ * Executes idempotent Customer DB migrations (001..003) under a session advisory lock.
  */
 export async function runCustomerMigrations(
   customerPool: StrictPgPool
@@ -55,8 +61,10 @@ export async function runCustomerMigrations(
 
     const sql001 = fs.readFileSync(CUSTOMER_MIGRATION_001_PATH, 'utf8');
     const sql002 = fs.readFileSync(CUSTOMER_MIGRATION_002_PATH, 'utf8');
+    const sql003 = fs.readFileSync(CUSTOMER_MIGRATION_003_PATH, 'utf8');
     await customerPool.query(sql001);
     await customerPool.query(sql002);
+    await customerPool.query(sql003);
 
     const addrCheck = await customerPool.query(`SELECT to_regclass('public.buyer_addresses') AS addr_tbl`);
     return {

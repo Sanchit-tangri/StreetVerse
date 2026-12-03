@@ -21,8 +21,10 @@ import {
   buildStoreCoverageNotice,
   BuyerSavedAddress,
   BuyerSelectedLocation,
+  createManualBuyerLocation,
   createUnsetLocation,
   fetchBuyerAddressesFromServer,
+  geocodeBuyerAddress,
   isValidCoordinatePair,
   mergeBuyerSavedAddresses,
   normalizeDiscoveryRadiusKm,
@@ -64,6 +66,7 @@ export default function BuyerGroceryHomePage() {
   const storeRequestSeqRef = useRef<number>(0);
   const storesLoadedOnceRef = useRef<boolean>(false);
   const lastManualFetchKeyRef = useRef<string>('');
+  const attemptedLegacyGeocodeRef = useRef<string | null>(null);
   const selectedLocationRef = useRef<BuyerSelectedLocation>(selectedLocation);
   selectedLocationRef.current = selectedLocation;
 
@@ -108,22 +111,59 @@ export default function BuyerGroceryHomePage() {
       const merged = mergeBuyerSavedAddresses(res.addresses, localList);
       setSavedAddresses(merged);
 
+      const current = selectedLocationRef.current;
       const defaultAddr = res.addresses.find((a) => a.isDefault) ?? res.addresses[0] ?? null;
-      if (
-        defaultAddr &&
-        isValidCoordinatePair(defaultAddr.latitude, defaultAddr.longitude)
-      ) {
-        const current = selectedLocationRef.current;
+      const currentStillExistsInServer = res.addresses.some((a) => a.id === current.id);
+
+      if (!defaultAddr) {
+        const freshLegacyAddress =
+          res.legacyHomeAddress !== undefined ? res.legacyHomeAddress : (user?.address ?? null);
+        if (current.source === 'SAVED_ADDRESS' || current.source === 'SERVER_ADDRESS') {
+          const cleared = createUnsetLocation(freshLegacyAddress);
+          setSelectedLocation(cleared);
+          saveSelectedBuyerLocation(cleared);
+          setSelectedRadiusKm(2);
+          setStoresOffset(0);
+        } else if (freshLegacyAddress && !isValidCoordinatePair(current.latitude, current.longitude)) {
+          const legacyText = freshLegacyAddress.trim();
+          if (legacyText && attemptedLegacyGeocodeRef.current !== legacyText) {
+            attemptedLegacyGeocodeRef.current = legacyText;
+            const geo = await geocodeBuyerAddress({ address: legacyText });
+            if (geo.ok) {
+              const resolvedLegacy = createManualBuyerLocation(legacyText, {
+                latitude: geo.best.latitude,
+                longitude: geo.best.longitude,
+                radiusKm: 2,
+                source: 'PROFILE_ADDRESS'
+              });
+              setSelectedLocation(resolvedLegacy);
+              saveSelectedBuyerLocation(resolvedLegacy);
+              setSelectedRadiusKm(2);
+              setStoresOffset(0);
+            }
+          }
+        }
+        return;
+      }
+
+      if (isValidCoordinatePair(defaultAddr.latitude, defaultAddr.longitude)) {
         const shouldAdopt =
           adoptServerDefault ||
           current.source === 'UNSET' ||
           current.source === 'PROFILE_ADDRESS' ||
-          current.id === defaultAddr.id;
+          current.id === defaultAddr.id ||
+          ((current.source === 'SAVED_ADDRESS' || current.source === 'SERVER_ADDRESS') &&
+            !currentStillExistsInServer);
         if (shouldAdopt) {
           const nextLoc = serverAddressToBuyerLocation(defaultAddr, 2);
           setSelectedLocation(nextLoc);
           saveSelectedBuyerLocation(nextLoc);
-          if (current.id !== nextLoc.id || current.latitude !== nextLoc.latitude || current.longitude !== nextLoc.longitude) {
+          if (
+            current.id !== nextLoc.id ||
+            current.latitude !== nextLoc.latitude ||
+            current.longitude !== nextLoc.longitude ||
+            current.label !== nextLoc.label
+          ) {
             setSelectedRadiusKm(2);
             setStoresOffset(0);
           }

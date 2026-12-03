@@ -240,17 +240,27 @@ async function main() {
 
     const jwtSecret = `p213-secret-${runId}`;
 
-    // Deterministic Nominatim mock fetcher covering known landmarks + explicit geocode failure
+    // Deterministic Nominatim mock fetcher covering known landmarks, hierarchical flat stripping, + explicit geocode failure
     const mockGeocodeFetcher: GeocodeFetcher = async (url) => {
       const q = decodeURIComponent(url.toLowerCase());
       if (q.includes('unlocatable') || q.includes('mars colony')) {
         return { ok: true, status: 200, json: async () => [] };
       }
-      if (q.includes('baner')) {
+      if (q.includes('flat 302') || q.includes('sai darshan') || q.includes('near karve')) {
+        return { ok: true, status: 200, json: async () => [] };
+      }
+      if (q.includes('baner') || q.includes('411045')) {
         return {
           ok: true,
           status: 200,
-          json: async () => [{ display_name: 'Baner Road, Pune, 411045', lat: '18.5590', lon: '73.7868' }]
+          json: async () => [
+            {
+              display_name: 'Baner Road, Pune, 411045',
+              lat: '18.5590',
+              lon: '73.7868',
+              address: { suburb: 'Baner', city: 'Pune', state: 'Maharashtra', postcode: '411045' }
+            }
+          ]
         };
       }
       if (q.includes('empty pocket')) {
@@ -263,7 +273,14 @@ async function main() {
       return {
         ok: true,
         status: 200,
-        json: async () => [{ display_name: 'Kothrud Depot, Pune, 411038', lat: '18.5074', lon: '73.8077' }]
+        json: async () => [
+          {
+            display_name: 'Kothrud Depot, Pune, 411038',
+            lat: '18.5074',
+            lon: '73.8077',
+            address: { neighbourhood: 'Mayur Colony', suburb: 'Kothrud', city: 'Pune', state: 'Maharashtra', postcode: '411038' }
+          }
+        ]
       };
     };
 
@@ -775,6 +792,163 @@ async function main() {
       guestSock2.close();
       buyerASock2.close();
       buyerBSock1.close();
+    });
+
+    // =========================================================================
+    // CASE 4: Structured Buyer Addresses, Stale-Coord Prevention, Default Promotion & Storefront Discoverability Parity
+    // =========================================================================
+    await runCase('4. Structured Indian addresses (hierarchical fallback, PIN check, edit re-geocode, last-delete clear) & storefront parity', async () => {
+      // Missing houseFlatFloor in structured submission -> 400
+      const missingFlat = await httpRequest({
+        port: apiPort1,
+        method: 'POST',
+        path: '/api/user/addresses',
+        headers: { Authorization: `Bearer ${buyerBTok}` },
+        body: {
+          structured: true,
+          buildingSociety: 'Sai Darshan CHS',
+          landmarkArea: 'Mayur Colony, Kothrud',
+          city: 'Pune',
+          pincode: '411038'
+        }
+      });
+      assert.equal(missingFlat.statusCode, 400);
+      assert.equal(missingFlat.json.code, 'INVALID_HOUSE_FLAT_FLOOR');
+
+      // Malformed PIN -> 400
+      const badPin = await httpRequest({
+        port: apiPort1,
+        method: 'POST',
+        path: '/api/user/addresses',
+        headers: { Authorization: `Bearer ${buyerBTok}` },
+        body: {
+          structured: true,
+          houseFlatFloor: 'Flat 302',
+          pincode: '011038'
+        }
+      });
+      assert.equal(badPin.statusCode, 400);
+      assert.equal(badPin.json.code, 'INVALID_PINCODE');
+
+      // Hierarchical geocode resolves full flat+society+landmark Indian address cleanly
+      const structuredCreate = await httpRequest({
+        port: apiPort1,
+        method: 'POST',
+        path: '/api/user/addresses',
+        headers: { Authorization: `Bearer ${buyerBTok}` },
+        body: {
+          structured: true,
+          addressType: 'OTHER',
+          customLabel: 'Friends Place',
+          houseFlatFloor: 'Flat 302, Wing B',
+          buildingSociety: 'Sai Darshan CHS',
+          landmarkArea: 'Near Karve Statue, Kothrud',
+          city: 'Pune',
+          state: 'Maharashtra',
+          pincode: '411038',
+          isDefault: true
+        }
+      });
+      assert.equal(structuredCreate.statusCode, 201);
+      const bAddr = structuredCreate.json.address;
+      assert.equal(bAddr.addressType, 'OTHER');
+      assert.equal(bAddr.label, 'Friends Place');
+      assert.equal(bAddr.houseFlatFloor, 'Flat 302, Wing B');
+      assert.equal(bAddr.buildingSociety, 'Sai Darshan CHS');
+      assert.equal(bAddr.pincode, '411038');
+      assert.equal(bAddr.latitude, 18.5074);
+      assert.equal(bAddr.longitude, 73.8077);
+
+      // Edit ONLY landmarkArea & pincode WITHOUT passing coords -> prevents stale coords by re-geocoding!
+      const edited = await httpRequest({
+        port: apiPort1,
+        method: 'PATCH',
+        path: `/api/user/addresses/${bAddr.id}`,
+        headers: { Authorization: `Bearer ${buyerBTok}` },
+        body: {
+          landmarkArea: 'Baner Road',
+          pincode: '411045',
+          addressType: 'WORK'
+        }
+      });
+      assert.equal(edited.statusCode, 200);
+      assert.equal(edited.json.address.pincode, '411045');
+      assert.equal(edited.json.address.latitude, 18.559, 'Editing pincode/area must re-geocode rather than keep stale 411038 coords');
+      assert.equal(edited.json.address.longitude, 73.7868);
+
+      // Place order using saved address snapshot -> verify deleting address later preserves order snapshot cleanly
+      await httpRequest({
+        port: apiPort1,
+        method: 'PUT',
+        path: `/api/v1/buyer/stores/${ids.s19}/cart/items/${listingIds.s19}`,
+        headers: { Authorization: `Bearer ${buyerBTok}` },
+        body: { quantity: 1 }
+      });
+      const bOrder = await httpRequest({
+        port: apiPort1,
+        method: 'POST',
+        path: `/api/v1/buyer/stores/${ids.s19}/orders`,
+        headers: { Authorization: `Bearer ${buyerBTok}` },
+        body: {
+          paymentMethod: 'COD',
+          fulfilmentOption: 'PRIORITY_DELIVERY',
+          addressSnapshot: {
+            line1: edited.json.address.addressLine,
+            pincode: edited.json.address.pincode
+          }
+        }
+      });
+      assert.equal(bOrder.statusCode, 201);
+
+      // Delete last remaining address for Buyer B -> clears users.home_address = NULL cleanly, while order snapshot stays intact!
+      const delLast = await httpRequest({
+        port: apiPort1,
+        method: 'DELETE',
+        path: `/api/user/addresses/${bAddr.id}`,
+        headers: { Authorization: `Bearer ${buyerBTok}` }
+      });
+      assert.equal(delLast.statusCode, 200);
+      assert.equal(delLast.json.promotedDefaultAddress, null);
+      const userCheck = await custPool.query(`SELECT home_address FROM users WHERE id = $1`, [buyerBId]);
+      assert.equal(userCheck.rows[0].home_address, null);
+      const orderSnapCheck = await httpRequest({
+        port: apiPort1,
+        method: 'GET',
+        path: `/api/v1/buyer/orders/${bOrder.json.order.id}`,
+        headers: { Authorization: `Bearer ${buyerBTok}` }
+      });
+      assert.equal(orderSnapCheck.statusCode, 200);
+      assert.equal(orderSnapCheck.json.order.addressSnapshot.pincode, '411045');
+
+      // Seller storefront discoverability parity: OUT_OF_STOCK-only store reports discoverable=false; NOT_TRACKED reports discoverable=true
+      const sfOos = await httpRequest({
+        port: apiPort1,
+        method: 'GET',
+        path: `/api/v1/seller/stores/${ids.sOos}/storefront`,
+        headers: { Authorization: `Bearer ${sellerTok}` }
+      });
+      assert.equal(sfOos.statusCode, 200);
+      assert.equal(sfOos.json.storefront.discoverableInBuyerCatalogue, false);
+      assert.equal(sfOos.json.storefront.eligibleDiscoverableListingsCount, 0);
+
+      // Delete inventory tracking row for sOos -> becomes NOT_TRACKED (eligible in Buyer catalogue + storefront)
+      await merchPool.query(`DELETE FROM store_listing_inventory WHERE merchant_id = $1`, [ids.sOos]);
+      const sfNotTracked = await httpRequest({
+        port: apiPort1,
+        method: 'GET',
+        path: `/api/v1/seller/stores/${ids.sOos}/storefront`,
+        headers: { Authorization: `Bearer ${sellerTok}` }
+      });
+      assert.equal(sfNotTracked.statusCode, 200);
+      assert.equal(sfNotTracked.json.storefront.discoverableInBuyerCatalogue, true);
+      assert.equal(sfNotTracked.json.storefront.eligibleDiscoverableListingsCount, 1);
+
+      const catCheck = await httpRequest({
+        port: apiPort1,
+        method: 'GET',
+        path: '/api/v1/catalogue/stores?lat=18.5074&lng=73.8077'
+      });
+      assert.ok(catCheck.json.stores.some((s: any) => s.id === ids.sOos));
     });
   } finally {
     for (const fn of cleanups.reverse()) await fn().catch(() => {});

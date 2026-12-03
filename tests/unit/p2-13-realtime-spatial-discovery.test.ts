@@ -7,14 +7,22 @@ import {
   parsePublicCatalogueStoresQuery
 } from '../../services/api-gateway/src/services/catalogueValidation';
 import {
+  buildGeocodeQueryStages,
   extractIndianPincode,
   geocodeAddressWithNominatim,
   GeocodeFetcher,
-  isValidGeocodeCoordinates
+  isValidGeocodeCoordinates,
+  isValidIndianPincode,
+  stripIndianUnitAndLandmarkTokens
 } from '../../services/api-gateway/src/services/geocoding';
 import {
+  composeStructuredAddressLine
+} from '../../services/api-gateway/src/services/buyerAddresses';
+import {
   buildStoreCoverageNotice,
+  composeStructuredDisplayAddress,
   geocodeBuyerAddress,
+  isValidIndianPincodeClient,
   normalizeDiscoveryRadiusKm
 } from '../../apps/buyer-web/src/utils/buyerLocation';
 import { fetchPublicEligibleStores } from '../../apps/buyer-web/src/utils/buyerCatalogue';
@@ -206,6 +214,132 @@ test('4. Buyer frontend helpers normalize strictly to 2 km / 5 km and handle geo
   });
   assert.equal(empty2kmNotice.tone, 'warning');
   assert.ok(empty2kmNotice.detail.includes('No stores found within 2 km of your selected address'));
+});
+
+test('5. Hierarchical Indian geocoding strips flat/society/landmark prefixes, preserves explicit PIN, and supports state_district city fallback', async () => {
+  // Valid vs invalid Indian PIN codes
+  assert.equal(isValidIndianPincode('411038'), true);
+  assert.equal(isValidIndianPincode('395010'), true);
+  assert.equal(isValidIndianPincode('011038'), false);
+  assert.equal(isValidIndianPincode('4110'), false);
+  assert.equal(isValidIndianPincode('abc123'), false);
+  assert.equal(isValidIndianPincodeClient('411038'), true);
+  assert.equal(isValidIndianPincodeClient('011038'), false);
+
+  const stripped = stripIndianUnitAndLandmarkTokens(
+    'Flat 302, Wing B, Sai Darshan Society, Near Karve Statue, Mayur Colony, Kothrud, Pune 411038'
+  );
+  assert.ok(!stripped.toLowerCase().includes('flat 302'));
+  assert.ok(!stripped.toLowerCase().includes('near karve'));
+  assert.ok(stripped.toLowerCase().includes('kothrud'));
+
+  const stages = buildGeocodeQueryStages({
+    addressLine: 'Flat 302, Mayur Colony, Near Karve Statue, Kothrud, Pune 411038',
+    landmarkArea: 'Mayur Colony',
+    city: 'Pune',
+    state: 'Maharashtra',
+    pincode: '411038'
+  });
+  assert.ok(stages.length >= 2);
+
+  // Full Indian address with flat prefix fails on full string ([]), succeeds on stripped area + PIN stage,
+  // and keeps user's explicit 411038 over Nominatim's neighbouring 411051!
+  const calls: string[] = [];
+  const hierarchicalFetcher: GeocodeFetcher = async (url) => {
+    const q = decodeURIComponent(url.toLowerCase());
+    calls.push(q);
+    if (q.includes('flat 302') || q.includes('near karve')) {
+      return { ok: true, status: 200, json: async () => [] };
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => [
+        {
+          display_name: 'Mayur Colony, Kothrud, Pune, Maharashtra, 411051, India',
+          lat: '18.504106',
+          lon: '73.816408',
+          address: {
+            neighbourhood: 'Mayur Colony',
+            suburb: 'Kothrud',
+            state_district: 'Pune District',
+            state: 'Maharashtra',
+            postcode: '411051'
+          }
+        }
+      ]
+    };
+  };
+
+  const puneRes = await geocodeAddressWithNominatim({
+    addressLine: 'Flat 302, Mayur Colony, Near Karve Statue, Kothrud, Pune 411038',
+    landmarkArea: 'Near Karve Statue, Mayur Colony',
+    city: 'Pune',
+    state: 'Maharashtra',
+    pincode: '411038',
+    geocodeFetcher: hierarchicalFetcher
+  });
+  assert.equal(puneRes.ok, true);
+  if (puneRes.ok) {
+    assert.ok(calls.length >= 2, 'Should retry with cleaner hierarchical stages after full query returns []');
+    assert.equal(puneRes.best.latitude, 18.504106);
+    assert.equal(puneRes.best.city, 'Pune');
+    assert.equal(puneRes.best.locality, 'Mayur Colony');
+    assert.equal(puneRes.best.fallbackUsed, true);
+  }
+
+  // Surat missing `city` field -> extracted from `state_district` cleanly
+  const suratFetcher: GeocodeFetcher = async () => ({
+    ok: true,
+    status: 200,
+    json: async () => [
+      {
+        display_name: 'Parvat Patiya, Surat, Gujarat, 395010, India',
+        lat: '21.179589',
+        lon: '72.866238',
+        address: {
+          suburb: 'Parvat Patiya',
+          state_district: 'Surat',
+          state: 'Gujarat',
+          postcode: '395010'
+        }
+      }
+    ]
+  });
+  const suratRes = await geocodeAddressWithNominatim({
+    addressLine: 'C-403, Abhishek Residency, Parvat Patiya, Surat 395010',
+    geocodeFetcher: suratFetcher
+  });
+  assert.equal(suratRes.ok, true);
+  if (suratRes.ok) {
+    assert.equal(suratRes.best.city, 'Surat');
+    assert.equal(suratRes.best.pincode, '395010');
+  }
+
+  // Structured display & backend composition avoid duplicates
+  const composedServer = composeStructuredAddressLine({
+    houseFlatFloor: 'Flat 302, Wing B',
+    buildingSociety: 'Sai Darshan CHS',
+    landmarkArea: 'Near Karve Statue',
+    addressLine: 'Flat 302, Wing B, Sai Darshan CHS, Near Karve Statue, Mayur Colony, Pune, Maharashtra, 411038',
+    city: 'Pune',
+    state: 'Maharashtra',
+    pincode: '411038'
+  });
+  assert.equal(
+    composedServer,
+    'Flat 302, Wing B, Sai Darshan CHS, Near Karve Statue, Mayur Colony, Pune, Maharashtra, 411038'
+  );
+
+  const composedClient = composeStructuredDisplayAddress({
+    houseFlatFloor: 'Flat 302',
+    buildingSociety: 'Sai Darshan CHS',
+    landmarkArea: 'Mayur Colony',
+    city: 'Pune',
+    state: 'Maharashtra',
+    pincode: '411038'
+  });
+  assert.equal(composedClient, 'Flat 302, Sai Darshan CHS, Mayur Colony, Pune, Maharashtra, 411038');
 });
 
 async function run() {

@@ -172,7 +172,7 @@ async function computeStorefrontView(
   const countsRes = await client.query(
     `SELECT
        COUNT(*)::int AS active_listings_count,
-       COUNT(*) FILTER (WHERE COALESCE(inv.available_quantity, 0) > 0)::int AS in_stock_listings_count
+       COUNT(*) FILTER (WHERE inv.listing_id IS NULL OR inv.available_quantity > 0)::int AS in_stock_listings_count
      FROM store_product_listings l
      LEFT JOIN catalogue_products p ON p.id = l.catalogue_product_id
      LEFT JOIN catalogue_product_variants cv ON cv.id = l.catalogue_variant_id
@@ -216,7 +216,7 @@ async function computeStorefrontView(
         : 'CLOSED_ELIGIBLE';
 
   const discoverableInBuyerCatalogue =
-    isOpen && kycStatus === 'APPROVED' && isVerified && activeListingsCount > 0;
+    isOpen && kycStatus === 'APPROVED' && isVerified && eligibleDiscoverableListingsCount > 0;
   const noListingsWarning =
     isOpen && elig.canOpen && eligibleDiscoverableListingsCount === 0
       ? NO_ELIGIBLE_LISTINGS_WARNING

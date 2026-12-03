@@ -291,10 +291,13 @@ async function main() {
     const buyerBaseUrl = `http://127.0.0.1:${buyerPort}`;
     const jwtSecret = `e2e213-secret-${runId}`;
 
-    // Deterministic mock geocoder mapping Baner Road, Pashan Pocket, and failure
+    // Deterministic mock geocoder mapping Baner Road, Kothrud Mayur Colony, Pashan Pocket, and failure
     const mockGeocodeFetcher: GeocodeFetcher = async (url) => {
       const q = decodeURIComponent(url.toLowerCase());
       if (q.includes('unlocatable') || q.includes('mars colony')) {
+        return { ok: true, status: 200, json: async () => [] };
+      }
+      if (q.includes('flat 302') || q.includes('sai darshan') || q.includes('near karve')) {
         return { ok: true, status: 200, json: async () => [] };
       }
       if (q.includes('pashan pocket')) {
@@ -305,10 +308,42 @@ async function main() {
           json: async () => [{ display_name: 'Pashan Pocket, Pune, 411021', lat: '18.5896', lon: '73.8165' }]
         };
       }
+      if (q.includes('kothrud') || q.includes('mayur colony') || q.includes('411038')) {
+        return {
+          ok: true,
+          status: 200,
+          json: async () => [
+            {
+              display_name: 'Mayur Colony, Kothrud, Pune, Maharashtra, 411038',
+              lat: '18.504106',
+              lon: '73.816408',
+              address: {
+                neighbourhood: 'Mayur Colony',
+                suburb: 'Kothrud',
+                city: 'Pune',
+                state: 'Maharashtra',
+                postcode: '411038'
+              }
+            }
+          ]
+        };
+      }
       return {
         ok: true,
         status: 200,
-        json: async () => [{ display_name: 'Baner Road, Pune, 411045', lat: '18.5590', lon: '73.7868' }]
+        json: async () => [
+          {
+            display_name: 'Baner Road, Pune, Maharashtra, 411045',
+            lat: '18.5590',
+            lon: '73.7868',
+            address: {
+              suburb: 'Baner',
+              city: 'Pune',
+              state: 'Maharashtra',
+              postcode: '411045'
+            }
+          }
+        ]
       };
     };
 
@@ -569,6 +604,65 @@ async function main() {
       const overflowPx = await page.evaluate('document.documentElement.scrollWidth - window.innerWidth');
       assert.ok(Number(overflowPx) <= 2, `Mobile horizontal overflow detected: ${overflowPx}px`);
       await page.screenshot({ path: path.join(ARTIFACT_DIR, 'p2-13-buyer-mobile.png'), fullPage: true });
+      await page.setViewportSize({ width: 1366, height: 900 });
+    });
+
+    await runCase('E2E 3. Zepto-inspired Guided Address Flow (/account Create -> Edit w/ re-geocode -> Confirm Delete) & Discovery Sync', async () => {
+      await page.goto(`${buyerBaseUrl}/account`, { waitUntil: 'networkidle', timeout: 60000 });
+      await page.getByRole('button', { name: 'Add New Address' }).waitFor({ timeout: 15000 });
+
+      // Step 1: Open guided modal & locate Mayur Colony / Kothrud 411038
+      await page.getByRole('button', { name: 'Add New Address' }).click();
+      await page.locator('#structured-area-search').fill('Mayur Colony, Kothrud, Pune 411038');
+      await page.getByRole('button', { name: 'Find Area' }).click();
+      await page.getByText(/Area located:/i).waitFor({ timeout: 10000 });
+      await page.getByRole('button', { name: /Confirm & Enter House Details/i }).click();
+
+      // Step 2: Structured Indian details with OTHER + custom label
+      await page.locator('#addr-house-flat').fill('Flat 302, Wing B');
+      await page.locator('#addr-building-society').fill('Sai Darshan CHS');
+      await page.locator('#addr-landmark-area').fill('Near Karve Statue');
+      await page.locator('#addr-city').fill('Pune');
+      await page.locator('#addr-state').fill('Maharashtra');
+      await page.locator('#addr-pincode').fill('411038');
+      await page.getByRole('button', { name: 'Other', exact: true }).click();
+      await page.locator('#addr-custom-label').fill('Friends Place');
+      await page.getByRole('button', { name: /Save Address & Discover/i }).click();
+
+      await page.getByText('Friends Place').first().waitFor({ timeout: 15000 });
+      await page.getByText(/Flat 302, Wing B/).first().waitFor({ timeout: 10000 });
+      await page.screenshot({ path: path.join(ARTIFACT_DIR, 'p2-13-buyer-account-addresses.png'), fullPage: true });
+
+      // Edit the newly created structured address -> change Landmark & PIN from 411038 -> Baner 411045 (tests auto re-geocode / zero stale coords!)
+      await page.getByRole('button', { name: /Edit Friends Place/i }).first().click();
+      await page.locator('#addr-landmark-area').fill('Baner Road');
+      await page.locator('#addr-pincode').fill('411045');
+      await page.getByRole('button', { name: 'Work', exact: true }).click();
+      await page.getByRole('button', { name: 'Update Address' }).click();
+      await page.getByText(/Delivery address updated and coordinates refreshed/i).waitFor({ timeout: 15000 });
+
+      // Navigate back to homepage -> edited Baner Work address automatically shows Near Kirana 0.8km!
+      await page.goto(`${buyerBaseUrl}/`, { waitUntil: 'networkidle', timeout: 60000 });
+      await page.getByText('Work').first().waitFor({ timeout: 15000 });
+      await page.getByRole('heading', { name: 'Near Kirana 0.8km' }).waitFor({ timeout: 15000 });
+
+      // Seller opens a previously closed store live + Buyer still on homepage sees it appear!
+      const reopenClosed = await httpRequest({
+        port: apiPort,
+        method: 'PUT',
+        path: `/api/v1/seller/stores/${closedStoreId}/storefront`,
+        headers: { Authorization: `Bearer ${sellerTok}` },
+        body: { isOpen: true }
+      });
+      assert.equal(reopenClosed.statusCode, 200);
+      await page.getByRole('heading', { name: 'Closed Shop 0.3km' }).waitFor({ timeout: 15000 });
+
+      // Test Delete Confirmation dialog on /account
+      await page.goto(`${buyerBaseUrl}/account`, { waitUntil: 'networkidle', timeout: 60000 });
+      await page.getByRole('button', { name: /Delete Work/i }).first().click();
+      await page.getByText('Delete delivery address?').waitFor({ timeout: 10000 });
+      await page.getByRole('button', { name: 'Confirm Delete' }).click();
+      await page.getByText('Delivery address deleted.').waitFor({ timeout: 15000 });
     });
 
     assert.equal(pageErrors.length, 0, `Unexpected browser runtime pageerrors: ${pageErrors.join(' | ')}`);
