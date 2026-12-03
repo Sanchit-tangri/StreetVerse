@@ -22,7 +22,7 @@ This document defines the production branch policy, automatic deployment pipelin
 
 - **Production schema initialization (safe, schema-only):**
   - Executed automatically by `deploy.yml` via `npm --prefix services/api-gateway run db:init-schemas:prod` ([`initSchemas.ts`](../services/api-gateway/src/scripts/initSchemas.ts)).
-  - Applies `packages/database-schemas/customer-db/schema.sql`, applies `packages/database-schemas/merchant-db/schema.sql` only on an empty Merchant DB (`to_regclass('public.merchants')` is null), and runs idempotent Merchant migrations `001`–`014` under advisory lock `73210007`.
+  - Applies `packages/database-schemas/customer-db/schema.sql`, runs idempotent Customer migrations `001`–`003` (`buyer_addresses` & structured address fields), applies `packages/database-schemas/merchant-db/schema.sql` only on an empty Merchant DB (`to_regclass('public.merchants')` is null), and runs idempotent Merchant migrations `001`–`014` under advisory lock `73210007`.
   - **Never** creates demo users/merchants, **never** uses `Password123!`, and **never** overwrites existing accounts.
 - **Local demo provisioning (dev/demo only):**
   - Use `npm run demo:setup` / `npm run demo:reset` ([`demoSetup.ts`](../services/api-gateway/src/scripts/demoSetup.ts)). Hard-blocked when `NODE_ENV=production`.
@@ -67,6 +67,10 @@ Configure these values on the production server host (never commit them; see [`s
 - `SMTP_HOST`, `SMTP_PORT`, `SMTP_SECURE`, `SMTP_USER`, `SMTP_PASS`, `SMTP_FROM`
 - `RAZORPAY_MODE`, `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, `RAZORPAY_SUBSCRIPTION_WEBHOOK_SECRET`, `RAZORPAY_PAYMENT_WEBHOOK_SECRET` (where Razorpay billing/payments are enabled)
 - `DELIVERY_SIMULATION_ENABLED=false` (defaults to `false` when `NODE_ENV=production`)
+- **Geocoding (optional paid fallback; OpenStreetMap Nominatim runs by default without any API key):**
+  - `GEOCODING_PROVIDER=nominatim` (`nominatim` | `google` | `mapbox`)
+  - `GOOGLE_MAPS_API_KEY` (only needed when `GEOCODING_PROVIDER=google`)
+  - `MAPBOX_ACCESS_TOKEN` (only needed when `GEOCODING_PROVIDER=mapbox`)
 
 ---
 

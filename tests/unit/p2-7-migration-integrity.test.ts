@@ -153,6 +153,10 @@ function run(): void {
       path.join(repoRoot, 'packages/database-schemas/customer-db/migrations/002_buyer_addresses.sql'),
       'utf8'
     );
+    const custMig003 = fs.readFileSync(
+      path.join(repoRoot, 'packages/database-schemas/customer-db/migrations/003_structured_buyer_addresses.sql'),
+      'utf8'
+    );
     for (const token of [
       'conversations',
       'conversation_participants',
@@ -170,6 +174,19 @@ function run(): void {
       'idx_buyer_addresses_one_default'
     ]) {
       assert.ok(custMig002.includes(token), `customer migration 002 missing ${token}`);
+      assert.ok(custSchema.includes(token), `customer schema.sql missing ${token}`);
+    }
+    for (const token of [
+      'house_flat_floor',
+      'building_society',
+      'landmark_area',
+      'locality',
+      'formatted_address',
+      'address_type',
+      'custom_label',
+      'chk_buyer_addresses_type'
+    ]) {
+      assert.ok(custMig003.includes(token), `customer migration 003 missing ${token}`);
       assert.ok(custSchema.includes(token), `customer schema.sql missing ${token}`);
     }
     passed.push('customer-schema-migration-parity');

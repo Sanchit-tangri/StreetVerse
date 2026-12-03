@@ -312,13 +312,18 @@ export function createUserRouter(
       if (!result.ok) {
         return res.status(result.status).json({ success: false, code: result.code, error: result.error });
       }
+      const promoted = result.data.promotedDefaultAddress;
       discoveryPublisher.emitBuyerAddressChanged(userId, {
-        addressId: result.data.deletedId,
-        isDefault: false,
-        hasCoordinates: false,
+        addressId: promoted ? promoted.id : result.data.deletedId,
+        isDefault: Boolean(promoted),
+        hasCoordinates: Boolean(promoted && promoted.latitude !== null && promoted.longitude !== null),
         action: 'DELETED'
       });
-      return res.status(200).json({ success: true, deletedId: result.data.deletedId });
+      return res.status(200).json({
+        success: true,
+        deletedId: result.data.deletedId,
+        promotedDefaultAddress: promoted
+      });
     } catch (err: any) {
       return handleUserRouteError(res, 'Delete Buyer Address', err);
     }

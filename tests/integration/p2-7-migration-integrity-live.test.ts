@@ -144,13 +144,25 @@ async function waitForPostgresReady(containerName: string, user: string, db: str
   const deadline = Date.now() + 45000;
   while (Date.now() < deadline) {
     try {
-      await runDocker(['exec', containerName, 'pg_isready', '-U', user, '-d', db]);
+      await runDocker(['exec', containerName, 'pg_isready', '-h', '127.0.0.1', '-U', user, '-d', db]);
       return;
     } catch {
       await delay(300);
     }
   }
   throw new Error(`Postgres container ${containerName} failed readiness check`);
+}
+
+async function waitForPoolReady(pool: StrictPgPool, label: string): Promise<void> {
+  for (let i = 0; i < 40; i++) {
+    try {
+      await pool.query('SELECT 1');
+      return;
+    } catch {
+      await delay(250);
+    }
+  }
+  throw new Error(`Postgres TCP pool ${label} failed readiness check`);
 }
 
 interface CatalogSnapshot {
@@ -307,6 +319,11 @@ async function main(): Promise<void> {
     const adminMerchPool = createStrictPgPool(`postgresql://${pgUser}:${pgPass}@127.0.0.1:${merchPort}/sv_merch_schema`, 'merchant');
     pools.push(adminCustPool, adminMerchPool);
 
+    await Promise.all([
+      waitForPoolReady(adminCustPool, 'customer'),
+      waitForPoolReady(adminMerchPool, 'merchant')
+    ]);
+
     for (const dbName of ['sv_merch_migrated', 'sv_merch_upgrade', 'sv_merch_empty']) {
       await adminMerchPool.query(`CREATE DATABASE ${dbName}`);
     }
@@ -328,10 +345,31 @@ async function main(): Promise<void> {
         path.join(repoRoot, 'packages/database-schemas/customer-db/migrations/002_buyer_addresses.sql'),
         'utf8'
       );
+      const custMig003Sql = fs.readFileSync(
+        path.join(repoRoot, 'packages/database-schemas/customer-db/migrations/003_structured_buyer_addresses.sql'),
+        'utf8'
+      );
       await adminCustPool.query(custSchemaSql);
       await adminCustPool.query(custMig001Sql);
       await adminCustPool.query(custMig002Sql);
-      await adminCustPool.query(custMig002Sql);
+      await adminCustPool.query(custMig003Sql);
+      await adminCustPool.query(custMig003Sql);
+
+      const custColRes = await adminCustPool.query(
+        `SELECT column_name FROM information_schema.columns WHERE table_schema = 'public' AND table_name = 'buyer_addresses' ORDER BY column_name`
+      );
+      const custCols = custColRes.rows.map((r: any) => String(r.column_name));
+      for (const expectedCol of [
+        'house_flat_floor',
+        'building_society',
+        'landmark_area',
+        'locality',
+        'formatted_address',
+        'address_type',
+        'custom_label'
+      ]) {
+        assert.ok(custCols.includes(expectedCol), `Missing buyer_addresses column: ${expectedCol}`);
+      }
 
       const custTblRes = await adminCustPool.query(
         `SELECT table_name FROM information_schema.tables WHERE table_schema = 'public' AND table_type = 'BASE TABLE' ORDER BY table_name`

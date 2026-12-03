@@ -1,11 +1,14 @@
 import React, { useEffect, useState } from 'react';
 import {
   Bookmark,
+  Briefcase,
   ChevronDown,
   ChevronUp,
   Home,
   LocateFixed,
   MapPin,
+  Pencil,
+  Plus,
   Search,
   Trash2,
   X
@@ -29,6 +32,7 @@ import {
   StoreCoverageNotice
 } from '../../utils/buyerLocation';
 import type { DiscoverySocketState } from '../../utils/discoveryRealtime';
+import { BuyerAddressModal } from './BuyerAddressModal';
 
 interface BuyerLocationBarProps {
   selectedLocation: BuyerSelectedLocation;
@@ -66,6 +70,12 @@ export const BuyerLocationBar: React.FC<BuyerLocationBarProps> = ({
   onAddressesSynced
 }) => {
   const [isModalOpen, setIsModalOpen] = useState(false);
+  const [structuredModalState, setStructuredModalState] = useState<{
+    open: boolean;
+    mode: 'create' | 'edit';
+    address: BuyerSavedAddress | null;
+  }>({ open: false, mode: 'create', address: null });
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
   const [showAdvancedMap, setShowAdvancedMap] = useState(false);
 
   const [manualInput, setManualInput] = useState('');
@@ -256,7 +266,13 @@ export const BuyerLocationBar: React.FC<BuyerLocationBarProps> = ({
 
     if (!isValidCoordinatePair(resolvedLat, resolvedLng)) {
       setOsmLoading(true);
-      const geo = await geocodeBuyerAddress({ address: addr.label });
+      const geo = await geocodeBuyerAddress({
+        address: addr.label,
+        landmarkArea: addr.landmarkArea ?? null,
+        city: addr.city ?? null,
+        state: addr.state ?? null,
+        pincode: addr.pincode ?? null
+      });
       setOsmLoading(false);
       if (!geo.ok) {
         setManualInput(addr.label);
@@ -306,15 +322,27 @@ export const BuyerLocationBar: React.FC<BuyerLocationBarProps> = ({
   };
 
   const handleRemoveSaved = async (addr: BuyerSavedAddress) => {
+    setLocationError(null);
     if (buyerToken && addr.source === 'SERVER_ADDRESS') {
       const delRes = await deleteBuyerAddressOnServer({ token: buyerToken, addressId: addr.id });
       if (!delRes.ok) {
         setLocationError(delRes.error || 'Could not remove saved address.');
         return;
       }
+      setConfirmDeleteId(null);
       const nextSaved = savedAddresses.filter((item) => item.id !== addr.id);
       if (selectedLocation.id === addr.id) {
-        onSelectLocation(createUnsetLocation(null), nextSaved);
+        if (
+          delRes.promotedDefaultAddress &&
+          isValidCoordinatePair(
+            delRes.promotedDefaultAddress.latitude,
+            delRes.promotedDefaultAddress.longitude
+          )
+        ) {
+          onSelectLocation(serverAddressToBuyerLocation(delRes.promotedDefaultAddress, 2), nextSaved);
+        } else {
+          onSelectLocation(createUnsetLocation(nextSaved.length > 0 ? profileAddress : null), nextSaved);
+        }
       } else {
         onSelectLocation(selectedLocation, nextSaved);
       }
@@ -322,6 +350,7 @@ export const BuyerLocationBar: React.FC<BuyerLocationBarProps> = ({
       return;
     }
 
+    setConfirmDeleteId(null);
     const nextSaved = removeSavedBuyerAddress(addr.id, profileAddress);
     if (selectedLocation.id === addr.id) {
       onSelectLocation(createUnsetLocation(profileAddress), nextSaved);
@@ -350,6 +379,11 @@ export const BuyerLocationBar: React.FC<BuyerLocationBarProps> = ({
           </div>
           <div className="min-w-0">
             <div className="flex flex-wrap items-center gap-2">
+              {selectedLocation.source !== 'UNSET' && selectedLocation.tagLabel && (
+                <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-primary/15 text-primary text-[11px] font-bold uppercase tracking-wide shrink-0">
+                  {selectedLocation.tagLabel}
+                </span>
+              )}
               <p className="text-sm font-semibold text-on-surface truncate">
                 {selectedLocation.source === 'UNSET'
                   ? 'Delivering to: Select delivery address'
@@ -530,44 +564,135 @@ export const BuyerLocationBar: React.FC<BuyerLocationBarProps> = ({
                 {/* Saved Addresses */}
                 {savedAddresses.length > 0 && (
                   <div className="flex flex-col gap-2 pt-2 border-t border-outline-variant/60">
-                    <span className="text-xs font-semibold text-on-surface-variant">Saved addresses</span>
-                    <div className="flex flex-col gap-1.5 max-h-40 overflow-y-auto">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-xs font-semibold text-on-surface-variant">Saved addresses</span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setIsModalOpen(false);
+                          setStructuredModalState({ open: true, mode: 'create', address: null });
+                        }}
+                        className="inline-flex items-center gap-1 text-xs font-semibold text-primary hover:underline"
+                      >
+                        <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                        <span>Add complete address</span>
+                      </button>
+                    </div>
+                    <div className="flex flex-col gap-1.5 max-h-48 overflow-y-auto">
                       {savedAddresses.map((addr) => {
-                        const isSelected = selectedLocation.label === addr.label;
+                        const isSelected =
+                          selectedLocation.id === addr.id || selectedLocation.label === addr.label;
+                        const isConfirming = confirmDeleteId === addr.id;
+                        const IconComponent =
+                          addr.addressType === 'WORK'
+                            ? Briefcase
+                            : addr.source === 'PROFILE_ADDRESS' || addr.addressType === 'HOME'
+                              ? Home
+                              : Bookmark;
                         return (
                           <div
                             key={addr.id}
-                            className={`flex items-center justify-between gap-2 px-3 py-2 rounded-xl border text-sm ${isSelected
-                              ? 'bg-primary/10 border-primary text-on-surface font-semibold'
-                              : 'bg-surface-container-low border-outline-variant text-on-surface-variant'
-                              }`}
+                            className={`flex flex-col gap-1.5 px-3 py-2 rounded-xl border text-sm ${
+                              isSelected
+                                ? 'bg-primary/10 border-primary text-on-surface font-semibold'
+                                : 'bg-surface-container-low border-outline-variant text-on-surface-variant'
+                            }`}
                           >
-                            <button
-                              type="button"
-                              onClick={() => handleSelectSaved(addr)}
-                              className="flex-1 text-left flex items-center gap-2 truncate min-h-[32px]"
-                            >
-                              {addr.source === 'PROFILE_ADDRESS' ? (
-                                <Home className="w-4 h-4 text-primary shrink-0" aria-hidden="true" />
-                              ) : (
-                                <Bookmark className="w-4 h-4 text-primary shrink-0" aria-hidden="true" />
-                              )}
-                              <span className="truncate">{addr.label}</span>
-                            </button>
-                            {(addr.source === 'SAVED_ADDRESS' || addr.source === 'SERVER_ADDRESS') && (
-                              <button
-                                type="button"
-                                onClick={() => void handleRemoveSaved(addr)}
-                                aria-label={`Remove ${addr.label}`}
-                                className="p-1.5 text-on-surface-variant hover:text-error"
-                              >
-                                <Trash2 className="w-4 h-4" aria-hidden="true" />
-                              </button>
+                            <div className="flex items-center justify-between gap-2">
+                              <div className="flex items-center gap-2 min-w-0 flex-1">
+                                <IconComponent className="w-4 h-4 text-primary shrink-0" aria-hidden="true" />
+                                <div className="min-w-0 flex-1">
+                                  {(addr.tagLabel || addr.isDefault) && (
+                                    <div className="flex items-center gap-1.5 mb-0.5">
+                                      {addr.tagLabel && (
+                                        <span className="text-[10px] font-bold uppercase tracking-wide text-primary">
+                                          {addr.tagLabel}
+                                        </span>
+                                      )}
+                                      {addr.isDefault && (
+                                        <span className="text-[10px] font-semibold px-1.5 py-0.2 rounded bg-primary/15 text-primary">
+                                          Default
+                                        </span>
+                                      )}
+                                    </div>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={() => handleSelectSaved(addr)}
+                                    className="w-full text-left truncate font-normal text-on-surface min-h-[28px] block"
+                                  >
+                                    {addr.label}
+                                  </button>
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-1 shrink-0">
+                                {(addr.source === 'SAVED_ADDRESS' || addr.source === 'SERVER_ADDRESS') && (
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      setIsModalOpen(false);
+                                      setStructuredModalState({ open: true, mode: 'edit', address: addr });
+                                    }}
+                                    aria-label={`Edit ${addr.label}`}
+                                    className="p-1.5 text-on-surface-variant hover:text-primary"
+                                  >
+                                    <Pencil className="w-4 h-4" aria-hidden="true" />
+                                  </button>
+                                )}
+                                {(addr.source === 'SAVED_ADDRESS' || addr.source === 'SERVER_ADDRESS') && (
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteId(isConfirming ? null : addr.id)}
+                                    aria-label={`Remove ${addr.label}`}
+                                    className="p-1.5 text-on-surface-variant hover:text-error"
+                                  >
+                                    <Trash2 className="w-4 h-4" aria-hidden="true" />
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                            {isConfirming && (
+                              <div className="flex items-center justify-between gap-2 pt-1.5 border-t border-outline-variant/60 text-xs">
+                                <span className="text-on-surface-variant">Delete this address?</span>
+                                <div className="flex items-center gap-1.5">
+                                  <button
+                                    type="button"
+                                    onClick={() => setConfirmDeleteId(null)}
+                                    className="px-2 py-1 rounded-md border border-outline-variant bg-surface-container-lowest text-on-surface"
+                                  >
+                                    Cancel
+                                  </button>
+                                  <button
+                                    type="button"
+                                    onClick={() => void handleRemoveSaved(addr)}
+                                    className="px-2.5 py-1 rounded-md bg-error text-on-error font-semibold"
+                                  >
+                                    Confirm Delete
+                                  </button>
+                                </div>
+                              </div>
                             )}
                           </div>
                         );
                       })}
                     </div>
+                  </div>
+                )}
+
+                {savedAddresses.length === 0 && (
+                  <div className="flex items-center justify-between gap-2 pt-2 border-t border-outline-variant/60">
+                    <span className="text-xs text-on-surface-variant">Need flat, building, or Home/Work labels?</span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsModalOpen(false);
+                        setStructuredModalState({ open: true, mode: 'create', address: null });
+                      }}
+                      className="inline-flex items-center gap-1 text-xs font-semibold text-primary hover:underline shrink-0"
+                    >
+                      <Plus className="w-3.5 h-3.5" aria-hidden="true" />
+                      <span>Add complete address</span>
+                    </button>
                   </div>
                 )}
 
@@ -680,6 +805,28 @@ export const BuyerLocationBar: React.FC<BuyerLocationBarProps> = ({
           </div>
         </div>
       )}
+
+      <BuyerAddressModal
+        isOpen={structuredModalState.open}
+        mode={structuredModalState.mode}
+        editingAddress={structuredModalState.address}
+        buyerToken={buyerToken}
+        profileAddress={profileAddress}
+        onClose={() => setStructuredModalState({ open: false, mode: 'create', address: null })}
+        onSaved={(result) => {
+          setLatInput(result.selectedLocation.latitude !== null ? String(result.selectedLocation.latitude) : '');
+          setLngInput(result.selectedLocation.longitude !== null ? String(result.selectedLocation.longitude) : '');
+          if (result.serverAddress) {
+            const nextSaved = mergeBuyerSavedAddresses([result.serverAddress], savedAddresses);
+            onSelectLocation(result.selectedLocation, nextSaved);
+            onAddressesSynced?.();
+          } else if (result.localSavedAddresses) {
+            onSelectLocation(result.selectedLocation, result.localSavedAddresses);
+          } else {
+            onSelectLocation(result.selectedLocation);
+          }
+        }}
+      />
     </>
   );
 };

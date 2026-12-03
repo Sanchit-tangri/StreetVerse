@@ -23,12 +23,14 @@ export function createLocationRouter(options: LocationRouterOptions = {}): Route
             ? body.query
             : '';
 
+    const landmarkArea = typeof body.landmarkArea === 'string' ? body.landmarkArea : null;
     const city = typeof body.city === 'string' ? body.city : null;
     const state = typeof body.state === 'string' ? body.state : null;
     const pincode = typeof body.pincode === 'string' ? body.pincode : null;
 
     const result = await geocodeAddressWithNominatim({
       addressLine: rawAddress,
+      landmarkArea,
       city,
       state,
       pincode,

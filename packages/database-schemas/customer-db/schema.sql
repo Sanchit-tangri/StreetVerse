@@ -106,23 +106,31 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_messages_client_idempotency
 CREATE INDEX IF NOT EXISTS idx_messages_conversation_history
     ON messages (conversation_id, created_at DESC, id DESC);
 
--- 7. Buyer Saved Delivery Addresses & Geocoded Coordinates (Migration 002)
+-- 7. Buyer Saved Delivery Addresses & Geocoded Coordinates (Migrations 002..003)
 CREATE TABLE IF NOT EXISTS buyer_addresses (
-    id               UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
-    user_id          UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-    label            VARCHAR(80) NOT NULL DEFAULT 'Delivery Address',
-    address_line     TEXT NOT NULL,
-    city             VARCHAR(100) NULL,
-    state            VARCHAR(100) NULL,
-    pincode          VARCHAR(10) NULL,
-    latitude         DOUBLE PRECISION NULL,
-    longitude        DOUBLE PRECISION NULL,
-    geocode_provider VARCHAR(40) NULL,
-    geocode_status   VARCHAR(24) NOT NULL DEFAULT 'PENDING'
-                     CHECK (geocode_status IN ('RESOLVED', 'FAILED', 'PENDING')),
-    is_default       BOOLEAN NOT NULL DEFAULT false,
-    created_at       TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    updated_at       TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+    id                UUID PRIMARY KEY DEFAULT uuid_generate_v4(),
+    user_id           UUID NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+    label             VARCHAR(80) NOT NULL DEFAULT 'Delivery Address',
+    house_flat_floor  VARCHAR(120) NULL,
+    building_society  VARCHAR(160) NULL,
+    landmark_area     VARCHAR(160) NULL,
+    locality          VARCHAR(160) NULL,
+    formatted_address TEXT NULL,
+    address_type      VARCHAR(16) NOT NULL DEFAULT 'HOME'
+                      CONSTRAINT chk_buyer_addresses_type CHECK (address_type IN ('HOME', 'WORK', 'OTHER')),
+    custom_label      VARCHAR(60) NULL,
+    address_line      TEXT NOT NULL,
+    city              VARCHAR(100) NULL,
+    state             VARCHAR(100) NULL,
+    pincode           VARCHAR(10) NULL,
+    latitude          DOUBLE PRECISION NULL,
+    longitude         DOUBLE PRECISION NULL,
+    geocode_provider  VARCHAR(40) NULL,
+    geocode_status    VARCHAR(24) NOT NULL DEFAULT 'PENDING'
+                      CHECK (geocode_status IN ('RESOLVED', 'FAILED', 'PENDING')),
+    is_default        BOOLEAN NOT NULL DEFAULT false,
+    created_at        TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at        TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
 
 CREATE INDEX IF NOT EXISTS idx_buyer_addresses_user_lookup
