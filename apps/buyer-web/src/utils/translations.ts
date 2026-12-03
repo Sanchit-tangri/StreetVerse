@@ -14,19 +14,19 @@ export const DICTIONARY: Translations = {
     mr: 'डिलिव्हरी पत्ता'
   },
   searchPlaceholder: {
-    en: 'Search biryani, kirana, salon stylists, box cricket...',
-    hi: 'बिरयानी, किराना, सैलून स्टाइलिस्ट, बॉक्स क्रिकेट खोजें...',
-    mr: 'बिर्याणी, किराणा, सलून, बॉक्स क्रिकेट शोधा...'
+    en: 'Search kirana staples, dairy, beverages, household essentials...',
+    hi: 'किराना, डेयरी, पेय पदार्थ, घरेलू सामान खोजें...',
+    mr: 'किराणा, डेअरी, पेये, घरगुती वस्तू शोधा...'
   },
   voiceListening: {
-    en: 'Listening... Speak your order or venue now',
-    hi: 'सुन रहे हैं... अपना ऑर्डर या दुकान का नाम बोलें',
-    mr: 'ऐकत आहोत... तुमची ऑर्डर किंवा नाव बोला'
+    en: 'Listening... Speak the grocery item or store name now',
+    hi: 'सुन रहे हैं... किराना सामान या दुकान का नाम बोलें',
+    mr: 'ऐकत आहोत... किराणा वस्तू किंवा दुकानाचे नाव बोला'
   },
   exploreHub: {
-    en: 'Explore Hub',
-    hi: 'खोजें',
-    mr: 'शोधा'
+    en: 'Explore Storefronts',
+    hi: 'दुकानें खोजें',
+    mr: 'दुकाने पहा'
   },
   searching: {
     en: 'Searching...',
@@ -34,51 +34,36 @@ export const DICTIONARY: Translations = {
     mr: 'शोधत आहे...'
   },
   allHubs: {
-    en: 'Explore All India Hubs',
-    hi: 'सभी सेवाएं',
-    mr: 'सर्व सेवा'
-  },
-  catDining: {
-    en: 'Dining & Street Food',
-    hi: 'खान-पान और स्ट्रीट फूड',
-    mr: 'खान-पान आणि स्ट्रीट फूड'
+    en: 'All Local Kirana Stores',
+    hi: 'सभी स्थानीय किराना स्टोर',
+    mr: 'सर्व स्थानिक किराणा दुकाने'
   },
   catGrocery: {
-    en: 'Daily Kirana & Mandi',
-    hi: 'दैनिक किराना और मंडी',
-    mr: 'दैनिक किराणा आणि भाजीपाला'
-  },
-  catWellness: {
-    en: 'Salons & Parlours',
-    hi: 'सैलून और ब्यूटी',
-    mr: 'सलून आणि ब्युटी'
-  },
-  catTurf: {
-    en: 'Box Cricket & Turfs',
-    hi: 'बॉक्स क्रिकेट और टर्फ',
-    mr: 'बॉक्स क्रिकेट आणि टर्फ'
+    en: 'Daily Kirana & Staples',
+    hi: 'दैनिक किराना और अनाज',
+    mr: 'दैनिक किराणा आणि धान्य'
   },
 
   // Main Hero & Lifelines
   lifelinesHeader: {
-    en: 'Neighborhood Lifelines',
-    hi: 'पड़ोस की प्रमुख सेवाएं',
-    mr: 'परिसरातील प्रमुख सेवा'
+    en: 'Neighborhood Kirana Essentials',
+    hi: 'पड़ोस के किराना स्टोर',
+    mr: 'परिसरातील किराणा दुकाने'
   },
   lifelinesSub: {
-    en: 'Instant booking, fresh local groceries, authentic dining & sports arenas nearby.',
-    hi: 'स्थानीय दुकानों से ताज़ा सामान, लज़ीज़ खाना और तुरंत स्लॉट बुकिंग।',
-    mr: 'स्थानिक दुकानांतून ताज्या वस्तू, स्वादिष्ट जेवण आणि त्वरित स्लॉट बुकिंग.'
+    en: 'Hyperlocal grocery, dairy, beverages, pantry staples & household care from verified stores near you.',
+    hi: 'सत्यापित नजदीकी किराना दुकानों से डेयरी, पेय पदार्थ और दैनिक ज़रूरत का सामान।',
+    mr: 'पडताळणी केलेल्या जवळच्या किराणा दुकानांतून डेअरी, पेये आणि रोजच्या गरजेच्या वस्तू.'
   },
   trendingDeals: {
-    en: 'Trending Deals & Ready-To-Book Nearby',
-    hi: 'नजदीकी लोकप्रिय डील्स और तुरंत बुकिंग',
-    mr: 'जवळपासच्या लोकप्रिय डील्स आणि त्वरित बुकिंग'
+    en: 'Essentials Nearby',
+    hi: 'नजदीकी आवश्यक सामान',
+    mr: 'जवळपासच्या आवश्यक वस्तू'
   },
   trendingDealsSub: {
-    en: 'Fresh mandi vegetables, chef specials, salon stylists & box cricket slots',
-    hi: 'ताज़ी मंडी सब्जियां, शेफ स्पेशल, सैलून स्टाइलिस्ट और बॉक्स क्रिकेट स्लॉट्स',
-    mr: 'ताजा भाजीपाला, शेफ स्पेशल, सलून स्टायलिस्ट आणि बॉक्स क्रिकेट स्लॉट्स'
+    en: 'Staples, dairy & refrigerated, beverages, pantry & personal care from open local stores',
+    hi: 'खुले स्थानीय स्टोर से अनाज, डेयरी, पेय पदार्थ, पैंट्री और पर्सनल केयर',
+    mr: 'उघड्या स्थानिक दुकानांतून धान्य, डेअरी, पेये, पॅन्ट्री आणि वैयक्तिक काळजी'
   },
   allOffers: {
     en: 'All Offers',
@@ -91,11 +76,6 @@ export const DICTIONARY: Translations = {
     en: 'Quick Order',
     hi: 'अभी ऑर्डर करें',
     mr: 'आताच ऑर्डर करा'
-  },
-  bookSlot: {
-    en: 'Instant Book',
-    hi: 'स्लॉट बुक करें',
-    mr: 'स्लॉट बुक करा'
   },
   addToTray: {
     en: 'Add to Tray',
@@ -143,46 +123,15 @@ export const DICTIONARY: Translations = {
     mr: 'आत्ता उपलब्ध'
   },
 
-  // 4 Lifeline Cards
-  diningTitle: {
-    en: 'Dining & Street Gourmet',
-    hi: 'खान-पान और लज़ीज़ स्ट्रीट फूड',
-    mr: 'खान-पान आणि स्ट्रीट फूड'
-  },
-  diningDesc: {
-    en: 'Authentic Hyderabadi dum biryani, woodfired paneer pizzas, street chaat, and live table reservation locks.',
-    hi: 'हैदराबादी दम बिरयानी, तंदूरी पनीर पिज़्ज़ा, चाट और रेस्टोरेंट टेबल बुकिंग।',
-    mr: 'हैदराबादी दम बिर्याणी, तंदुरी पनीर पिझ्झा, चाट आणि रेस्टॉरंट टेबल बुकिंग.'
-  },
   groceryTitle: {
-    en: 'Kirana, Mandi & Daily Dairy',
-    hi: 'किराना, मंडी और ताज़ा डेयरी',
-    mr: 'किराणा, भाजीपाला आणि ताजी डेअरी'
+    en: 'Kirana, Dairy & Daily Staples',
+    hi: 'किराना, डेयरी और दैनिक सामान',
+    mr: 'किराणा, डेअरी आणि रोजच्या वस्तू'
   },
   groceryDesc: {
-    en: 'Fresh mandi vegetables, A2 Gir cow milk, chakki fresh atta, pulses, and same-hour kirana replenishment.',
-    hi: 'ताज़ी मंडी सब्जियां, A2 गाय का दूध, चक्की का ताज़ा आटा, दालें और त्वरित डिलीवरी।',
-    mr: 'ताजा भाजीपाला, A2 गाईचे दूध, चक्कीचे ताजे पीठ आणि त्वरित डिलिव्हरी.'
-  },
-  wellnessTitle: {
-    en: 'Salons, Grooming & Spa',
-    hi: 'सैलून, ग्रूमिंग और ब्यूटी पार्लर',
-    mr: 'सलून, ग्रूमिंग आणि ब्युटी पार्लर'
-  },
-  wellnessDesc: {
-    en: 'Precision fade cuts, royal beard sculpting, bridal facials, and guaranteed zero-wait appointment tokens.',
-    hi: 'स्टाइलिश हेयरकट, दाढ़ी ट्रिम, फेशियल और बिना इंतज़ार के गारंटीकृत टोकन।',
-    mr: 'स्टायलिश हेअरकट, दाढी ट्रिम, फेशिअल आणि विना प्रतीक्षा टोकन.'
-  },
-  turfTitle: {
-    en: 'Box Cricket & Sports Turfs',
-    hi: 'बॉक्स क्रिकेट और स्पोर्ट्स टर्फ',
-    mr: 'बॉक्स क्रिकेट आणि स्पोर्ट्स टर्फ'
-  },
-  turfDesc: {
-    en: 'Floodlit artificial turf pitches, box cricket arenas, wooden badminton courts with 5-minute atomic holding locks.',
-    hi: 'फ्लडलाइट बॉक्स क्रिकेट ग्राउंड, फुटबॉल टर्फ, बैडमिंटन कोर्ट और तुरंत स्लॉट बुकिंग।',
-    mr: 'फ्लडलाइट बॉक्स क्रिकेट ग्राउंड, फुटबॉल टर्फ आणि त्वरित स्लॉट बुकिंग.'
+    en: 'Chakki atta, pulses, A2 milk, beverages, pantry cooking staples & household essentials from nearby kiranas.',
+    hi: 'नजदीकी किराना दुकानों से आटा, दालें, दूध, पेय पदार्थ, पैंट्री और घरेलू सामान।',
+    mr: 'जवळच्या किराणा दुकानांतून पीठ, डाळी, दूध, पेये आणि घरगुती वस्तू.'
   },
 
   // Badges & Details

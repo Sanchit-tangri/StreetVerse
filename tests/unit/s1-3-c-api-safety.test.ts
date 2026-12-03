@@ -636,7 +636,7 @@ export async function runS13CApiSafetyTests(): Promise<CaseResult[]> {
         throw Object.assign(new Error('relation "missing_items" does not exist'), { code: '42P01' });
       }
       if (dbMode === 'rows') {
-        if (sql.includes('FROM inventory_items i') && !sql.includes('UNION ALL')) {
+        if (sql.includes('FROM inventory_items i') && !sql.includes('earth_distance')) {
           return {
             rows: [
               {

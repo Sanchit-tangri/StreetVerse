@@ -245,7 +245,117 @@ function testFrontendPhase212CopyAndWiring() {
 
   const schemaSql = readRepoFile('packages/database-schemas/merchant-db/schema.sql');
   assert.ok(schemaSql.includes('demo_order_payment_approvals'));
+  assert.ok(schemaSql.includes('demo_order_payment_events'));
   assert.ok(schemaSql.includes('DEMO_PAID_AWAITING_APPROVAL'));
+
+  assert.ok(reviewPanel.includes('Demo Cash Collected'));
+  assert.ok(reviewPanel.includes('Demo UPI Payment Confirmed'));
+  assert.ok(reviewPanel.includes('Reverse Demo Payment'));
+  assert.ok(reviewPanel.includes('Reject Demo Payment'));
+  assert.ok(reviewPanel.includes('Initiate Demo Delivery'));
+  assert.ok(reviewPanel.includes('Mark Ready for Collection'));
+}
+
+function testCapstoneDemoModeSafetyGuardsAndCodSupport() {
+  const safeCapstone = parseGatewayConfig({
+    NODE_ENV: 'production',
+    JWT_SECRET: 'prod_very_strong_random_jwt_secret_key_for_phase_2_12_tests_only_123456',
+    ALLOWED_ORIGINS: 'https://seller.streetverse.example',
+    CAPSTONE_DEMO_MODE: 'true',
+    DELIVERY_SIMULATION_ENABLED: 'true',
+    RAZORPAY_MODE: 'test',
+    RAZORPAY_ROUTE_ENABLED: 'false',
+    PLATFORM_COMMISSION_ENABLED: 'false'
+  });
+  assert.equal(safeCapstone.capstoneDemoMode, true);
+  assert.equal(safeCapstone.deliverySimulationEnabled, true);
+  assert.equal(isDemoPaymentModeEnabled(safeCapstone), true);
+
+  // Blocked if Razorpay live mode is active
+  assert.throws(
+    () =>
+      parseGatewayConfig({
+        NODE_ENV: 'production',
+        JWT_SECRET: 'prod_very_strong_random_jwt_secret_key_for_phase_2_12_tests_only_123456',
+        ALLOWED_ORIGINS: 'https://seller.streetverse.example',
+        CAPSTONE_DEMO_MODE: 'true',
+        RAZORPAY_MODE: 'live'
+      }),
+    /RAZORPAY_MODE.*live/i
+  );
+
+  // Blocked if Razorpay Route is enabled
+  assert.throws(
+    () =>
+      parseGatewayConfig({
+        NODE_ENV: 'development',
+        JWT_SECRET: 'dev_very_strong_random_jwt_secret_key_for_phase_2_12_tests_only_123456',
+        CAPSTONE_DEMO_MODE: 'true',
+        RAZORPAY_ROUTE_ENABLED: 'true'
+      }),
+    /RAZORPAY_ROUTE_ENABLED/i
+  );
+
+  // Blocked if platform commission is enabled
+  assert.throws(
+    () =>
+      parseGatewayConfig({
+        NODE_ENV: 'development',
+        JWT_SECRET: 'dev_very_strong_random_jwt_secret_key_for_phase_2_12_tests_only_123456',
+        CAPSTONE_DEMO_MODE: 'true',
+        PLATFORM_COMMISSION_ENABLED: 'true'
+      }),
+    /PLATFORM_COMMISSION_ENABLED/i
+  );
+
+  // COD Demo Cash Collected permitted only when CAPSTONE_DEMO_MODE + demoPaymentMethod='DEMO_CASH'
+  const codDemoCash = evaluateDemoPaymentEligibility({
+    nodeEnv: 'production',
+    demoManualPaymentApprovalEnabled: false,
+    capstoneDemoMode: true,
+    demoPaymentMethod: 'DEMO_CASH',
+    orderStatus: 'ACCEPTED',
+    paymentMethod: 'COD',
+    paymentStatus: 'PENDING',
+    paymentExpiredAt: null,
+    deliveryFeeStatus: 'CONFIGURED',
+    deliveryFeeMinor: 1900,
+    subtotalMinor: 10000,
+    totalMinor: 11900,
+    fulfilmentApprovalStatus: 'NOT_APPLICABLE',
+    fulfilmentStage: 'AWAITING_PAYMENT',
+    lateCaptureReconciliationRequired: false,
+    hasCapturedRazorpayAttempt: false,
+    hasExistingDemoApproval: false,
+    reservationStatus: 'RESERVED',
+    reservedUnits: 2,
+    expectedUnits: 2
+  });
+  assert.equal(codDemoCash.eligible, true);
+
+  const prodWithoutCapstone = evaluateDemoPaymentEligibility({
+    nodeEnv: 'production',
+    demoManualPaymentApprovalEnabled: false,
+    capstoneDemoMode: false,
+    demoPaymentMethod: 'DEMO_CASH',
+    orderStatus: 'ACCEPTED',
+    paymentMethod: 'COD',
+    paymentStatus: 'PENDING',
+    paymentExpiredAt: null,
+    deliveryFeeStatus: 'CONFIGURED',
+    deliveryFeeMinor: 1900,
+    subtotalMinor: 10000,
+    totalMinor: 11900,
+    fulfilmentApprovalStatus: 'NOT_APPLICABLE',
+    fulfilmentStage: 'AWAITING_PAYMENT',
+    lateCaptureReconciliationRequired: false,
+    hasCapturedRazorpayAttempt: false,
+    hasExistingDemoApproval: false,
+    reservationStatus: 'RESERVED',
+    reservedUnits: 2,
+    expectedUnits: 2
+  });
+  assert.equal(prodWithoutCapstone.code, 'DEMO_PAYMENT_DISABLED_IN_PRODUCTION');
 }
 
 function run() {
@@ -253,7 +363,8 @@ function run() {
   testDemoPaymentAndFulfilmentEligibility();
   testStorefrontEligibilityAndInputParsing();
   testFrontendPhase212CopyAndWiring();
-  console.log('ALL 4 PHASE 2.12 UNIT TEST GROUPS PASSED: env-guard, demo-payment-and-fulfilment, storefront-rbac-and-validation, frontend-phase212-copy');
+  testCapstoneDemoModeSafetyGuardsAndCodSupport();
+  console.log('ALL 5 PHASE 2.12 UNIT TEST GROUPS PASSED: env-guard, demo-payment-and-fulfilment, storefront-rbac-and-validation, frontend-phase212-copy, capstone-demo-mode');
 }
 
 run();

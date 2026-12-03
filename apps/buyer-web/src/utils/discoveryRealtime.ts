@@ -24,6 +24,18 @@ export interface BuyerAddressRealtimeEvent {
   emittedAt?: string;
 }
 
+export interface OrderUpdatedRealtimeEvent {
+  orderId: string;
+  storeId?: string;
+  action: string;
+  orderStatus?: string;
+  fulfilmentStage?: string;
+  deliveryStatus?: string;
+  demoPaymentStatus?: string;
+  reason?: string;
+  emittedAt?: string;
+}
+
 export type DiscoverySocketState = 'connected' | 'reconnecting' | 'disconnected';
 
 export interface ConnectDiscoverySocketParams {
@@ -31,6 +43,7 @@ export interface ConnectDiscoverySocketParams {
   token?: string | null;
   onMarketplaceUpdate?: (event: MarketplaceRealtimeEvent) => void;
   onBuyerAddressUpdate?: (event: BuyerAddressRealtimeEvent) => void;
+  onOrderUpdate?: (event: OrderUpdatedRealtimeEvent) => void;
   onConnectionStateChange?: (state: DiscoverySocketState, didReconnect: boolean) => void;
 }
 
@@ -131,6 +144,23 @@ export function connectDiscoverySocket(params: ConnectDiscoverySocketParams): {
         payload.action === 'DELETED'
           ? payload.action
           : 'UPDATED',
+      emittedAt: typeof payload.emittedAt === 'string' ? payload.emittedAt : undefined
+    });
+  });
+
+  socket.on('order.updated', (payload: Record<string, unknown>) => {
+    if (disconnected || !payload || typeof payload !== 'object') return;
+    const orderId = typeof payload.orderId === 'string' ? payload.orderId : '';
+    if (!orderId) return;
+    params.onOrderUpdate?.({
+      orderId,
+      storeId: typeof payload.storeId === 'string' ? payload.storeId : undefined,
+      action: typeof payload.action === 'string' ? payload.action : 'UPDATED',
+      orderStatus: typeof payload.orderStatus === 'string' ? payload.orderStatus : undefined,
+      fulfilmentStage: typeof payload.fulfilmentStage === 'string' ? payload.fulfilmentStage : undefined,
+      deliveryStatus: typeof payload.deliveryStatus === 'string' ? payload.deliveryStatus : undefined,
+      demoPaymentStatus: typeof payload.demoPaymentStatus === 'string' ? payload.demoPaymentStatus : undefined,
+      reason: typeof payload.reason === 'string' ? payload.reason : undefined,
       emittedAt: typeof payload.emittedAt === 'string' ? payload.emittedAt : undefined
     });
   });

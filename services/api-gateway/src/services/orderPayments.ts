@@ -4,7 +4,7 @@ import { GatewayConfig } from '../config/env';
 import { parseCartUuid } from './cart';
 import { getOrderDetail, Order } from './orders';
 import { sanitizeErrorForLog } from '../utils/infraErrors';
-import { appendOrderFulfilmentAudit } from './fulfilment';
+import { appendOrderFulfilmentAudit, hasActiveDemoPaymentRecord } from './fulfilment';
 import {
   getOrderRefundSummaries,
   MarketplaceRefundSummaryRecord,
@@ -694,13 +694,8 @@ export async function createOrderPaymentAttempt(
   for (let pass = 0; pass < 3; pass++) {
     const decision = await withPgTransaction(pool, async (client): Promise<CreateDecision> => {
       const orderRow = await lockOrderForPayment(client, { buyerId, orderId });
-      const demoRes = await client.query(
-        `SELECT id FROM demo_order_payment_approvals
-         WHERE order_id = $1 AND approval_mode = 'DEMO_MANUAL' AND is_demo = true AND status = 'APPROVED'
-         LIMIT 1`,
-        [orderId]
-      );
-      if (demoRes.rows.length > 0) {
+      const hasDemoActive = await hasActiveDemoPaymentRecord(client, orderId);
+      if (hasDemoActive) {
         throw new OrderPaymentDomainError(
           'DEMO_PAYMENT_ALREADY_APPROVED',
           409,
@@ -1132,13 +1127,7 @@ export async function verifyOrderPayment(
     throw new OrderPaymentDomainError('ORDER_ALREADY_PAID', 409, 'This order has already been paid.');
   }
 
-  const demoApprovalPrecheck = await pool.query(
-    `SELECT id FROM demo_order_payment_approvals
-     WHERE order_id = $1 AND approval_mode = 'DEMO_MANUAL' AND is_demo = true AND status = 'APPROVED'
-     LIMIT 1`,
-    [orderId]
-  );
-  if (demoApprovalPrecheck.rows.length > 0) {
+  if (await hasActiveDemoPaymentRecord(pool, orderId)) {
     throw new OrderPaymentDomainError(
       'DEMO_PAYMENT_ALREADY_APPROVED',
       409,
@@ -1269,13 +1258,7 @@ export async function verifyOrderPayment(
          FOR UPDATE`,
         [orderId, buyerId]
       );
-      const lockedDemoRes = await client.query(
-        `SELECT id FROM demo_order_payment_approvals
-         WHERE order_id = $1 AND approval_mode = 'DEMO_MANUAL' AND is_demo = true AND status = 'APPROVED'
-         LIMIT 1`,
-        [orderId]
-      );
-      if (lockedDemoRes.rows.length > 0) {
+      if (await hasActiveDemoPaymentRecord(client, orderId)) {
         throw new OrderPaymentDomainError(
           'DEMO_PAYMENT_ALREADY_APPROVED',
           409,
@@ -1554,15 +1537,32 @@ export async function getOrderPaymentStatus(
   }
 
   const latestAttemptRow = await loadLatestAttempt(pool, orderId);
-  const demoApprovalRes = await pool.query(
-    `SELECT approval_mode, is_demo, status, reason, approved_at
-     FROM demo_order_payment_approvals
-     WHERE order_id = $1 AND approval_mode = 'DEMO_MANUAL' AND is_demo = true AND status = 'APPROVED'
-     LIMIT 1`,
-    [orderId]
-  );
-  const demoRow = demoApprovalRes.rows[0] ?? null;
-  const demoPaymentApproved = Boolean(demoRow);
+  const demoPaymentApproved = await hasActiveDemoPaymentRecord(pool, orderId);
+  const demoApprovalRes = demoPaymentApproved
+    ? await pool.query(
+        `SELECT 'DEMO_MANUAL'::text AS approval_mode,
+                e.is_demo,
+                'APPROVED'::text AS status,
+                e.reason,
+                e.created_at AS approved_at
+         FROM demo_order_payment_events e
+         WHERE e.order_id = $1 AND e.is_demo = true
+         ORDER BY e.created_at DESC, e.id DESC
+         LIMIT 1`,
+        [orderId]
+      )
+    : { rows: [] as any[] };
+  const legacyDemoRes =
+    demoPaymentApproved && demoApprovalRes.rows.length === 0
+      ? await pool.query(
+          `SELECT approval_mode, is_demo, status, reason, approved_at
+           FROM demo_order_payment_approvals
+           WHERE order_id = $1 AND approval_mode = 'DEMO_MANUAL' AND is_demo = true AND status = 'APPROVED'
+           LIMIT 1`,
+          [orderId]
+        )
+      : demoApprovalRes;
+  const demoRow = legacyDemoRes.rows[0] ?? null;
   const eligibility = evaluateOrderPaymentEligibility({
     orderStatus: String(order.status),
     paymentMethod: String(order.payment_method),

@@ -181,7 +181,9 @@ export function createGatewayApp(config: GatewayConfig, deps: GatewayAppDeps = {
     emitMarketplaceDiscoveryInvalidated: (payload) =>
       (discoveryPublisher ?? NOOP_DISCOVERY_PUBLISHER).emitMarketplaceDiscoveryInvalidated(payload),
     emitBuyerAddressChanged: (buyerUserId, payload) =>
-      (discoveryPublisher ?? NOOP_DISCOVERY_PUBLISHER).emitBuyerAddressChanged(buyerUserId, payload)
+      (discoveryPublisher ?? NOOP_DISCOVERY_PUBLISHER).emitBuyerAddressChanged(buyerUserId, payload),
+    emitOrderUpdated: (targets, payload) =>
+      (discoveryPublisher ?? NOOP_DISCOVERY_PUBLISHER).emitOrderUpdated(targets, payload)
   };
 
   // Mount StreetVerse Authentication Router (Buyer & Seller)
@@ -238,7 +240,10 @@ export function createGatewayApp(config: GatewayConfig, deps: GatewayAppDeps = {
 
   // Mount Phase 2.4C: Admin Delivery Operations (simulated only).
   // Registered before the general admin router so its scoped routes are matched first.
-  app.use('/api/v1/admin/deliveries', createAdminDeliveryRouter(merchantPool, config));
+  app.use(
+    '/api/v1/admin/deliveries',
+    createAdminDeliveryRouter(merchantPool, config, lazyDiscoveryPublisher)
+  );
 
   // Mount MO-B1 / MO-B2 / MO-B3 / MO-B4 / 2.4A: Protected Admin Identity, Review, Compliance, Outbox & Billing Routes
   app.use(
@@ -501,6 +506,7 @@ export function createGatewayApp(config: GatewayConfig, deps: GatewayAppDeps = {
       io,
       config,
       customerPool,
+      merchantPool,
       isFanoutReady: chatHub.isFanoutReady,
       enableRedisAdapter
     });

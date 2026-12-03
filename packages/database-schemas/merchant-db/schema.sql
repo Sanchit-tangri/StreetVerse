@@ -5,7 +5,7 @@
 --          slots, vendor UPI VPAs, and sales data.
 -- SECURITY: Zero customer PII stored here.
 --
--- Fresh-install schema: synchronised with migrations up to 014, 015 (Marketplace Route & Ledger), 016 (Phase 2.11 Fulfilment Control), and 017 (Phase 2.12 Demo Payment Approval).
+-- Fresh-install schema: synchronised with migrations up to 014, 015 (Marketplace Route & Ledger), 016 (Phase 2.11 Fulfilment Control), 017 (Phase 2.12 Demo Payment Approval), 018 (KYC Verified Backfill), and 019 (Admin Demo Ops & Global Catalogue Images).
 -- ========================================================
 
 CREATE EXTENSION IF NOT EXISTS "uuid-ossp";
@@ -699,6 +699,9 @@ CREATE TABLE IF NOT EXISTS owner_notification_events (
                                              'ORDER_PAYMENT_REMINDER',
                                              'ORDER_PAYMENT_EXPIRED',
                                              'DEMO_PAYMENT_APPROVED',
+                                             'DEMO_CASH_COLLECTED',
+                                             'DEMO_PAYMENT_REJECTED',
+                                             'DEMO_PAYMENT_REVERSED',
                                              'ORDER_FULFILMENT_APPROVED',
                                              'ORDER_FULFILMENT_REJECTED',
                                              'ORDER_PACKING_STARTED',
@@ -847,6 +850,14 @@ CREATE TABLE IF NOT EXISTS catalogue_products (
     category        VARCHAR(80)  NOT NULL,
     description     TEXT,
     barcode         VARCHAR(80),
+    image_url       TEXT         NULL,
+    CONSTRAINT chk_catalogue_products_image_url_https CHECK (
+        image_url IS NULL OR (
+            char_length(btrim(image_url)) >= 10
+            AND char_length(image_url) <= 1000
+            AND image_url ~* '^https://[^[:space:]]+$'
+        )
+    ),
     attributes      JSONB        NOT NULL DEFAULT '{}'::jsonb,
     status          VARCHAR(20)  NOT NULL DEFAULT 'ACTIVE'
                     CHECK (status IN ('ACTIVE', 'ARCHIVED', 'MERGED')),
@@ -868,6 +879,14 @@ CREATE TABLE IF NOT EXISTS catalogue_product_variants (
     name            VARCHAR(160) NOT NULL,
     normalized_name VARCHAR(160) NOT NULL,
     barcode         VARCHAR(80),
+    image_url       TEXT         NULL,
+    CONSTRAINT chk_catalogue_products_image_url_https CHECK (
+        image_url IS NULL OR (
+            char_length(btrim(image_url)) >= 10
+            AND char_length(image_url) <= 1000
+            AND image_url ~* '^https://[^[:space:]]+$'
+        )
+    ),
     attributes      JSONB        NOT NULL DEFAULT '{}'::jsonb,
     status          VARCHAR(20)  NOT NULL DEFAULT 'ACTIVE'
                     CHECK (status IN ('ACTIVE', 'ARCHIVED')),
@@ -2377,3 +2396,65 @@ DROP TRIGGER IF EXISTS trg_demo_order_payment_approvals_immutable ON demo_order_
 CREATE TRIGGER trg_demo_order_payment_approvals_immutable
     BEFORE UPDATE OR DELETE ON demo_order_payment_approvals
     FOR EACH ROW EXECUTE FUNCTION guard_demo_order_payment_approvals_immutable();
+
+-- ========================================================
+-- Phase 2.14: Admin Demo Payment Events Ledger (Migration 019)
+-- ========================================================
+
+CREATE TABLE IF NOT EXISTS demo_order_payment_events (
+    id                    UUID         PRIMARY KEY DEFAULT uuid_generate_v4(),
+    order_id              UUID         NOT NULL REFERENCES buyer_orders(id) ON DELETE RESTRICT,
+    event_type            VARCHAR(32)  NOT NULL,
+    demo_payment_method   VARCHAR(16)  NOT NULL,
+    amount_minor          INT          NOT NULL CHECK (amount_minor >= 0),
+    currency              VARCHAR(8)   NOT NULL DEFAULT 'INR',
+    previous_demo_status  VARCHAR(32)  NOT NULL,
+    new_demo_status       VARCHAR(32)  NOT NULL,
+    is_demo               BOOLEAN      NOT NULL DEFAULT true,
+    recorded_by_admin_id  UUID         NOT NULL REFERENCES admin_accounts(id) ON DELETE RESTRICT,
+    reason                TEXT         NOT NULL,
+    metadata              JSONB        NOT NULL DEFAULT '{}'::jsonb,
+    created_at            TIMESTAMPTZ  NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    CONSTRAINT chk_demo_order_payment_events_type CHECK (
+        event_type IN (
+            'DEMO_CASH_COLLECTED',
+            'DEMO_UPI_CONFIRMED',
+            'DEMO_PAYMENT_REJECTED',
+            'DEMO_PAYMENT_REVERSED'
+        )
+    ),
+    CONSTRAINT chk_demo_order_payment_events_method CHECK (
+        demo_payment_method IN ('DEMO_CASH', 'DEMO_UPI')
+    ),
+    CONSTRAINT chk_demo_order_payment_events_new_status CHECK (
+        new_demo_status IN (
+            'DEMO_CASH_COLLECTED',
+            'DEMO_UPI_CONFIRMED',
+            'DEMO_PAYMENT_REJECTED',
+            'DEMO_PAYMENT_REVERSED'
+        )
+    ),
+    CONSTRAINT chk_demo_order_payment_events_is_demo CHECK (is_demo = true),
+    CONSTRAINT chk_demo_order_payment_events_reason CHECK (
+        char_length(btrim(reason)) >= 3 AND char_length(btrim(reason)) <= 500
+    )
+);
+
+CREATE INDEX IF NOT EXISTS idx_demo_order_payment_events_order
+    ON demo_order_payment_events (order_id, created_at ASC, id ASC);
+
+CREATE INDEX IF NOT EXISTS idx_demo_order_payment_events_admin
+    ON demo_order_payment_events (recorded_by_admin_id, created_at DESC);
+
+CREATE OR REPLACE FUNCTION guard_demo_order_payment_events_immutable()
+RETURNS TRIGGER AS $$
+BEGIN
+    RAISE EXCEPTION 'Demo order payment event ledger records are append-only and immutable.'
+        USING ERRCODE = '23514';
+END;
+$$ LANGUAGE plpgsql;
+
+DROP TRIGGER IF EXISTS trg_demo_order_payment_events_immutable ON demo_order_payment_events;
+CREATE TRIGGER trg_demo_order_payment_events_immutable
+    BEFORE UPDATE OR DELETE ON demo_order_payment_events
+    FOR EACH ROW EXECUTE FUNCTION guard_demo_order_payment_events_immutable();

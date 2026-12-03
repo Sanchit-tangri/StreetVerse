@@ -58,7 +58,8 @@ export const SellerOrderDetailPanel: React.FC<SellerOrderDetailPanelProps> = ({
   const paymentMeta = getSellerPaymentStatusMeta(
     order.paymentMethod,
     order.paymentStatus,
-    order.isDemoPaymentApproved
+    order.isDemoPaymentApproved,
+    order.effectiveDemoPaymentMethod
   );
   const buyerInfo = extractFulfilmentBuyerSummary(order);
   const isActionable = order.status === 'PENDING';

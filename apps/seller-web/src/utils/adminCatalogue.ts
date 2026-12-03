@@ -35,6 +35,7 @@ export interface AdminCatalogueProduct {
   category: string;
   description: string | null;
   barcode: string | null;
+  image_url?: string | null;
   attributes: Record<string, unknown>;
   status: GlobalCatalogueProductStatus;
   created_by_type: 'ADMIN' | 'SELLER' | string;
@@ -176,6 +177,7 @@ export async function createAdminCatalogueProduct(params: {
   description?: string | null;
   category: string;
   barcode?: string | null;
+  imageUrl?: string | null;
   attributes: Record<string, unknown>;
   fetchImpl?: typeof fetch;
 }): Promise<AdminApiResult<{ success: true; product: AdminCatalogueProduct }>> {
@@ -196,6 +198,7 @@ export async function createAdminCatalogueProduct(params: {
       ...(params.description?.trim() ? { description: params.description.trim() } : {}),
       category: params.category,
       ...(params.barcode?.trim() ? { barcode: params.barcode.trim() } : {}),
+      ...(params.imageUrl !== undefined ? { imageUrl: params.imageUrl?.trim() || null } : {}),
       attributes: params.attributes
     },
     fetchImpl: params.fetchImpl
@@ -212,6 +215,7 @@ export async function updateAdminCatalogueProduct(params: {
   description?: string | null;
   category?: string;
   barcode?: string | null;
+  imageUrl?: string | null;
   attributes?: Record<string, unknown>;
   archive?: boolean;
   fetchImpl?: typeof fetch;
@@ -231,6 +235,9 @@ export async function updateAdminCatalogueProduct(params: {
   if (params.category !== undefined) body.category = params.category;
   if (params.barcode !== undefined && params.barcode !== null && params.barcode.trim()) {
     body.barcode = params.barcode.trim();
+  }
+  if (params.imageUrl !== undefined) {
+    body.imageUrl = params.imageUrl?.trim() || null;
   }
   if (params.attributes !== undefined) body.attributes = params.attributes;
   if (params.archive === true) body.archive = true;

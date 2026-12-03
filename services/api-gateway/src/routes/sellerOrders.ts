@@ -122,6 +122,16 @@ export function createSellerOrderRouter(
           orderId: String(req.params.orderId || '').trim(),
           actorSellerAccountId: req.auth!.sub
         });
+        discoveryPublisher.emitOrderUpdated(
+          { storeId: req.storeAccess!.storeId },
+          {
+            orderId: String(req.params.orderId || '').trim(),
+            storeId: req.storeAccess!.storeId,
+            action: 'SELLER_READY_FOR_PICKUP',
+            fulfilmentStage: result.orderStage,
+            deliveryStatus: result.delivery?.status ?? null
+          }
+        );
         return res.status(result.created ? 201 : 200).json({ success: true, ...result });
       } catch (err) {
         return handleSellerOrderError(res, err);
@@ -140,6 +150,17 @@ export function createSellerOrderRouter(
           orderId: String(req.params.orderId || '').trim(),
           actorSellerAccountId: req.auth!.sub
         }, config);
+        if (result.changed) {
+          discoveryPublisher.emitOrderUpdated(
+            { storeId: req.storeAccess!.storeId },
+            {
+              orderId: result.orderId,
+              storeId: req.storeAccess!.storeId,
+              action: 'SELLER_PACKING_STARTED',
+              fulfilmentStage: result.fulfilmentStage
+            }
+          );
+        }
         return res.json({ success: true, ...result });
       } catch (err) {
         return handleSellerOrderError(res, err);
@@ -159,6 +180,17 @@ export function createSellerOrderRouter(
           actorSellerAccountId: req.auth!.sub,
           note: (req.body as { note?: unknown })?.note
         }, config);
+        if (result.changed) {
+          discoveryPublisher.emitOrderUpdated(
+            { storeId: req.storeAccess!.storeId },
+            {
+              orderId: result.orderId,
+              storeId: req.storeAccess!.storeId,
+              action: 'STORE_PICKUP_COLLECTED',
+              fulfilmentStage: result.fulfilmentStage
+            }
+          );
+        }
         return res.json({ success: true, ...result });
       } catch (err) {
         return handleSellerOrderError(res, err);
@@ -175,6 +207,16 @@ export function createSellerOrderRouter(
         actorSellerAccountId: req.auth!.sub,
         paymentExpiryMinutes: config.orderPaymentExpiryMinutes
       });
+      discoveryPublisher.emitOrderUpdated(
+        { buyerId: result.order.buyerId, storeId: req.storeAccess!.storeId },
+        {
+          orderId: result.order.id,
+          storeId: req.storeAccess!.storeId,
+          action: 'SELLER_ORDER_ACCEPTED',
+          orderStatus: result.order.status,
+          fulfilmentStage: result.order.fulfilmentStage
+        }
+      );
       return res.json({ success: true, ...result });
     } catch (err) {
       return handleSellerOrderError(res, err);
@@ -195,6 +237,16 @@ export function createSellerOrderRouter(
         storeId,
         availabilityStatus: 'UPDATED'
       });
+      discoveryPublisher.emitOrderUpdated(
+        { buyerId: result.order.buyerId, storeId },
+        {
+          orderId: result.order.id,
+          storeId,
+          action: 'SELLER_ORDER_REJECTED',
+          orderStatus: result.order.status,
+          fulfilmentStage: result.order.fulfilmentStage
+        }
+      );
       return res.json({ success: true, ...result });
     } catch (err) {
       return handleSellerOrderError(res, err);

@@ -14,9 +14,11 @@ import {
   formatAttributesSummary,
   getCatalogueStatusMeta,
   getGroceryCategoryLabel,
-  GROCERY_CATEGORY_OPTIONS
+  GROCERY_CATEGORY_OPTIONS,
+  validateCatalogueImageUrlClient
 } from '../../utils/catalogueConstants';
 import { AdminCatalogueAttributesFields } from './AdminCatalogueAttributesFields';
+import { ProductImageWithFallback } from '../grocery/ProductImageWithFallback';
 
 export interface AdminCatalogueProductDetailDrawerProps {
   apiUrl: string;
@@ -47,6 +49,7 @@ export const AdminCatalogueProductDetailDrawer: React.FC<AdminCatalogueProductDe
   const [description, setDescription] = useState(product.description || '');
   const [category, setCategory] = useState(product.category);
   const [barcode, setBarcode] = useState(product.barcode || '');
+  const [imageUrl, setImageUrl] = useState(product.image_url || '');
   const [attrDraft, setAttrDraft] = useState<AttributeDraftState>(() =>
     createAttributeDraft(product.category, product.attributes)
   );
@@ -81,6 +84,7 @@ export const AdminCatalogueProductDetailDrawer: React.FC<AdminCatalogueProductDe
     setDescription(product.description || '');
     setCategory(product.category);
     setBarcode(product.barcode || '');
+    setImageUrl(product.image_url || '');
     setAttrDraft(createAttributeDraft(product.category, product.attributes));
     setNewVariantDraft(createAttributeDraft(product.category, product.attributes));
     setConfirmArchiveProduct(false);
@@ -99,6 +103,12 @@ export const AdminCatalogueProductDetailDrawer: React.FC<AdminCatalogueProductDe
     setErrorMsg(null);
     setSuccessMsg(null);
 
+    const imgCheck = validateCatalogueImageUrlClient(imageUrl);
+    if (!imgCheck.ok) {
+      setErrorMsg(imgCheck.error);
+      return;
+    }
+
     const built = buildAttributesPayloadFromDraft(category, attrDraft);
     if (!built.ok) {
       setErrorMsg(built.error);
@@ -116,6 +126,7 @@ export const AdminCatalogueProductDetailDrawer: React.FC<AdminCatalogueProductDe
       description,
       category,
       barcode,
+      imageUrl: imgCheck.value,
       attributes: built.attributes
     });
     setSavingProduct(false);
@@ -415,6 +426,33 @@ export const AdminCatalogueProductDetailDrawer: React.FC<AdminCatalogueProductDe
                 onChange={(e) => setBarcode(e.target.value)}
                 placeholder="Optional unique barcode"
                 className="bg-surface-container-lowest border border-surface-container rounded-lg px-2.5 py-2 text-xs font-mono disabled:opacity-60"
+              />
+            </div>
+          </div>
+
+          <div className="flex flex-col gap-1">
+            <label htmlFor="detail-prod-image-url" className="text-[11px] font-bold">
+              Product Image URL (HTTPS, optional)
+            </label>
+            <div className="flex items-center gap-3">
+              <div className="w-12 h-12 rounded-xl bg-surface-container-lowest border border-surface-container flex items-center justify-center overflow-hidden shrink-0">
+                <ProductImageWithFallback
+                  src={imageUrl.trim().startsWith('https://') ? imageUrl.trim() : null}
+                  alt={name || product.name}
+                  fallbackIcon="image"
+                  iconClassName="text-lg"
+                />
+              </div>
+              <input
+                id="detail-prod-image-url"
+                data-testid="detail-prod-image-url"
+                type="url"
+                maxLength={1000}
+                disabled={!isProductActive || !canCurate || savingProduct}
+                value={imageUrl}
+                onChange={(e) => setImageUrl(e.target.value)}
+                placeholder="https://cdn.example.com/products/amul-milk.png"
+                className="flex-1 bg-surface-container-lowest border border-surface-container rounded-lg px-2.5 py-2 text-xs font-mono disabled:opacity-60"
               />
             </div>
           </div>

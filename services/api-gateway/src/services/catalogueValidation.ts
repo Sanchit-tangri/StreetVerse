@@ -1,16 +1,55 @@
-export const GROCERY_CATEGORIES = new Set(['GROCERY', 'BEVERAGES', 'SNACKS', 'PANTRY', 'DAIRY', 'FRESH_PRODUCE', 'HOUSEHOLD', 'PERSONAL_CARE']);
+export const GROCERY_CATEGORIES = new Set([
+  'GROCERY',
+  'BEVERAGES',
+  'PANTRY',
+  'DAIRY',
+  'HOUSEHOLD',
+  'PERSONAL_CARE'
+]);
 
 type Rule = { required?: boolean; type: 'string' | 'number' | 'boolean'; values?: readonly string[] };
 const RULES: Record<string, Record<string, Rule>> = {
   GROCERY: { unit: { required: true, type: 'string', values: ['PCS', 'G', 'KG', 'ML', 'L', 'BOX'] }, quantity: { type: 'number' }, itemsPerBox: { type: 'number' }, vegetarian: { type: 'boolean' } },
   BEVERAGES: { unit: { required: true, type: 'string', values: ['ML', 'L', 'BOX'] }, quantity: { type: 'number' }, itemsPerBox: { type: 'number' }, flavour: { type: 'string' } },
-  SNACKS: { unit: { required: true, type: 'string', values: ['PCS', 'G', 'KG', 'BOX'] }, quantity: { type: 'number' }, itemsPerBox: { type: 'number' }, vegetarian: { type: 'boolean' } },
   PANTRY: { unit: { required: true, type: 'string', values: ['G', 'KG', 'ML', 'L', 'BOX'] }, quantity: { type: 'number' }, itemsPerBox: { type: 'number' }, vegetarian: { type: 'boolean' } },
   DAIRY: { unit: { required: true, type: 'string', values: ['G', 'KG', 'ML', 'L', 'BOX'] }, quantity: { type: 'number' }, itemsPerBox: { type: 'number' }, vegetarian: { type: 'boolean' } },
-  FRESH_PRODUCE: { unit: { required: true, type: 'string', values: ['PCS', 'G', 'KG', 'BOX'] }, quantity: { type: 'number' }, itemsPerBox: { type: 'number' }, organic: { type: 'boolean' } },
   HOUSEHOLD: { unit: { required: true, type: 'string', values: ['PCS', 'ML', 'L', 'BOX'] }, quantity: { type: 'number' }, itemsPerBox: { type: 'number' }, packSize: { type: 'number' } },
   PERSONAL_CARE: { unit: { required: true, type: 'string', values: ['PCS', 'ML', 'L', 'BOX'] }, quantity: { type: 'number' }, itemsPerBox: { type: 'number' }, skinType: { type: 'string' } }
 };
+
+export function validateCatalogueImageUrl(
+  raw: unknown
+): { ok: true; value: string | null } | { ok: false; error: string } {
+  if (raw === undefined || raw === null) {
+    return { ok: true, value: null };
+  }
+  if (typeof raw !== 'string') {
+    return { ok: false, error: 'Image URL must be a string.' };
+  }
+  const trimmed = raw.trim();
+  if (!trimmed) {
+    return { ok: true, value: null };
+  }
+  if (trimmed.length > 1000) {
+    return { ok: false, error: 'Image URL must not exceed 1000 characters.' };
+  }
+  if (/\s/.test(trimmed)) {
+    return { ok: false, error: 'Image URL must not contain spaces.' };
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return { ok: false, error: 'Image URL must be a valid https:// URL.' };
+  }
+  if (parsed.protocol !== 'https:' || !parsed.hostname) {
+    return { ok: false, error: 'Image URL must use https:// with a valid host.' };
+  }
+  if (parsed.username || parsed.password) {
+    return { ok: false, error: 'Image URL must not include embedded credentials.' };
+  }
+  return { ok: true, value: trimmed };
+}
 
 export const ADMIN_CATALOGUE_STATUSES = new Set(['ACTIVE', 'ARCHIVED', 'MERGED']);
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;

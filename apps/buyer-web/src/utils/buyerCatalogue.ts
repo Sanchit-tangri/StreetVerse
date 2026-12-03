@@ -10,10 +10,8 @@ export interface GroceryCategoryNavItem {
 export const BUYER_GROCERY_CATEGORIES: ReadonlyArray<GroceryCategoryNavItem> = [
   { value: 'ALL', label: 'All Groceries', shortLabel: 'All' },
   { value: 'GROCERY', label: 'Grocery & Staples', shortLabel: 'Staples' },
-  { value: 'FRESH_PRODUCE', label: 'Fresh Produce', shortLabel: 'Produce' },
   { value: 'DAIRY', label: 'Dairy & Refrigerated', shortLabel: 'Dairy' },
   { value: 'BEVERAGES', label: 'Beverages', shortLabel: 'Beverages' },
-  { value: 'SNACKS', label: 'Snacks & Bakery', shortLabel: 'Snacks' },
   { value: 'PANTRY', label: 'Pantry & Cooking', shortLabel: 'Pantry' },
   { value: 'HOUSEHOLD', label: 'Household Care', shortLabel: 'Household' },
   { value: 'PERSONAL_CARE', label: 'Personal Care', shortLabel: 'Personal Care' }
@@ -30,6 +28,8 @@ export interface PublicStoreSampleListing {
   title: string;
   price: number;
   images?: string[] | null;
+  product_images?: string[] | null;
+  global_image_url?: string | null;
   is_available: boolean;
   availability_status?: BuyerAvailabilityStatus;
   category: string;
@@ -122,6 +122,7 @@ export interface PublicStoreListing {
   product_description?: string | null;
   attributes?: Record<string, unknown> | null;
   product_images?: string[];
+  global_image_url?: string | null;
 }
 
 export interface PublicGlobalVariant {
@@ -138,6 +139,7 @@ export interface PublicGlobalProduct {
   category: string;
   description: string | null;
   barcode: string | null;
+  image_url?: string | null;
   attributes: Record<string, unknown>;
   created_at: string;
   variants: PublicGlobalVariant[];

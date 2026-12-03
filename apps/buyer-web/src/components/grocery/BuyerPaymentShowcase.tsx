@@ -154,7 +154,13 @@ export function BuyerPaymentShowcase({
           </div>
           <div className="rounded-xl bg-surface-container-low border border-surface-container p-3">
             <p className="text-[11px] text-on-surface-variant">Approval Mode</p>
-            <p className="font-bold text-indigo-700 dark:text-indigo-300 mt-0.5">DEMO_MANUAL</p>
+            <p className="font-bold text-indigo-700 dark:text-indigo-300 mt-0.5">
+              {order.effectiveDemoPaymentMethod === 'DEMO_CASH'
+                ? 'DEMO CASH COLLECTED (DEMO_MANUAL)'
+                : order.effectiveDemoPaymentMethod === 'DEMO_UPI'
+                  ? 'DEMO UPI CONFIRMED (DEMO_MANUAL)'
+                  : 'DEMO_MANUAL'}
+            </p>
           </div>
           <div className="rounded-xl bg-surface-container-low border border-surface-container p-3">
             <p className="text-[11px] text-on-surface-variant">Order Total (Simulated)</p>

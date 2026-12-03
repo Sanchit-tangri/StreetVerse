@@ -30,6 +30,7 @@ export interface GlobalCatalogueProductPublic {
   category: string;
   description: string | null;
   barcode: string | null;
+  image_url?: string | null;
   attributes: Record<string, unknown>;
   created_at: string;
   variants: GlobalCatalogueVariantPublic[];
@@ -73,6 +74,8 @@ export interface StoreProductListing {
   description_override: string | null;
   price: number;
   images: string[];
+  product_images?: string[];
+  global_image_url?: string | null;
   is_available: boolean;
   status: 'ACTIVE' | 'ARCHIVED';
   created_at: string;

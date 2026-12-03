@@ -122,8 +122,11 @@ export interface Order {
   fulfilmentRejectionReason: string | null;
   lateCaptureReconciliationRequired: boolean;
   isDemoPaymentApproved?: boolean;
+  effectiveDemoPaymentStatus?: 'NONE' | 'DEMO_CASH_COLLECTED' | 'DEMO_UPI_CONFIRMED' | 'DEMO_PAYMENT_REJECTED' | 'DEMO_PAYMENT_REVERSED';
+  effectiveDemoPaymentMethod?: 'DEMO_CASH' | 'DEMO_UPI' | null;
   demoPaymentApproval?: {
     approvalMode: 'DEMO_MANUAL';
+    demoPaymentMethod?: 'DEMO_CASH' | 'DEMO_UPI';
     isDemo: true;
     status: 'APPROVED';
     reason: string;
@@ -422,17 +425,34 @@ function mapOrderRowWithoutItems(o: any): Omit<Order, 'items'> {
     fulfilmentRejectedAt: toIsoNullable(o.fulfilment_rejected_at),
     fulfilmentRejectionReason: o.fulfilment_rejection_reason ?? null,
     lateCaptureReconciliationRequired: Boolean(o.late_capture_reconciliation_required),
-    isDemoPaymentApproved: Boolean(o.demo_approval_id && o.demo_approval_status === 'APPROVED'),
-    demoPaymentApproval:
-      o.demo_approval_id && o.demo_approval_status === 'APPROVED'
-        ? {
-            approvalMode: 'DEMO_MANUAL',
-            isDemo: true,
-            status: 'APPROVED',
-            reason: String(o.demo_approval_reason || ''),
-            approvedAt: toIsoRequired(o.demo_approved_at)
-          }
-        : null,
+    ...(() => {
+      const latestStatus = o.demo_latest_status ? String(o.demo_latest_status) : null;
+      const latestMethod = o.demo_latest_method ? String(o.demo_latest_method) : null;
+      const hasLegacy = Boolean(o.demo_approval_id && o.demo_approval_status === 'APPROVED');
+      const isApproved = latestStatus
+        ? latestStatus === 'DEMO_CASH_COLLECTED' || latestStatus === 'DEMO_UPI_CONFIRMED'
+        : hasLegacy;
+      const effMethod = latestMethod === 'DEMO_CASH' || latestMethod === 'DEMO_UPI'
+        ? (latestMethod as 'DEMO_CASH' | 'DEMO_UPI')
+        : hasLegacy
+          ? ('DEMO_UPI' as const)
+          : null;
+      return {
+        isDemoPaymentApproved: isApproved,
+        effectiveDemoPaymentStatus: (latestStatus ?? (hasLegacy ? 'DEMO_UPI_CONFIRMED' : 'NONE')) as any,
+        effectiveDemoPaymentMethod: effMethod,
+        demoPaymentApproval: isApproved
+          ? {
+              approvalMode: 'DEMO_MANUAL' as const,
+              demoPaymentMethod: effMethod ?? ('DEMO_UPI' as const),
+              isDemo: true as const,
+              status: 'APPROVED' as const,
+              reason: String(o.demo_latest_reason || o.demo_approval_reason || ''),
+              approvedAt: toIsoRequired(o.demo_latest_recorded_at ?? o.demo_approved_at)
+            }
+          : null
+      };
+    })(),
     ...(o.item_count !== undefined ? { itemCount: Number(o.item_count) } : {}),
     ...(o.total_units !== undefined ? { totalUnits: Number(o.total_units) } : {}),
     placedAt: toIsoRequired(o.placed_at),
@@ -533,10 +553,21 @@ async function fetchOrderWithItems(
   const orderRes = await client.query(
     `SELECT o.*, m.business_name AS store_name, m.address AS store_address, m.pincode AS store_pincode,
             dpa.id AS demo_approval_id, dpa.status AS demo_approval_status,
-            dpa.reason AS demo_approval_reason, dpa.approved_at AS demo_approved_at
+            dpa.reason AS demo_approval_reason, dpa.approved_at AS demo_approved_at,
+            dpe_latest.new_demo_status AS demo_latest_status,
+            dpe_latest.demo_payment_method AS demo_latest_method,
+            dpe_latest.reason AS demo_latest_reason,
+            dpe_latest.created_at AS demo_latest_recorded_at
      FROM buyer_orders o
      JOIN merchants m ON m.id = o.store_id
      LEFT JOIN demo_order_payment_approvals dpa ON dpa.order_id = o.id AND dpa.is_demo = true
+     LEFT JOIN LATERAL (
+       SELECT new_demo_status, demo_payment_method, reason, created_at
+       FROM demo_order_payment_events
+       WHERE order_id = o.id AND is_demo = true
+       ORDER BY created_at DESC, id DESC
+       LIMIT 1
+     ) dpe_latest ON true
      WHERE o.id = $1`,
     [orderId]
   );
@@ -824,7 +855,14 @@ export async function placeOrder(
               spl.status,
               spl.is_available,
               spl.images AS listing_images,
-              COALESCE(ssp.images, '[]'::jsonb) AS product_images,
+              COALESCE(
+                NULLIF(ssp.images, '[]'::jsonb),
+                CASE
+                  WHEN p.image_url IS NOT NULL AND btrim(p.image_url) <> ''
+                    THEN jsonb_build_array(p.image_url)
+                  ELSE '[]'::jsonb
+                END
+              ) AS product_images,
               spl.catalogue_product_id,
               spl.catalogue_variant_id,
               spl.store_specific_product_id,
@@ -1132,10 +1170,21 @@ export async function listBuyerOrders(
   const ordersRes = await pool.query(
     `SELECT o.*, m.business_name AS store_name, m.address AS store_address, m.pincode AS store_pincode,
             dpa.id AS demo_approval_id, dpa.status AS demo_approval_status,
-            dpa.reason AS demo_approval_reason, dpa.approved_at AS demo_approved_at
+            dpa.reason AS demo_approval_reason, dpa.approved_at AS demo_approved_at,
+            dpe_latest.new_demo_status AS demo_latest_status,
+            dpe_latest.demo_payment_method AS demo_latest_method,
+            dpe_latest.reason AS demo_latest_reason,
+            dpe_latest.created_at AS demo_latest_recorded_at
      FROM buyer_orders o
      JOIN merchants m ON m.id = o.store_id
      LEFT JOIN demo_order_payment_approvals dpa ON dpa.order_id = o.id AND dpa.is_demo = true
+     LEFT JOIN LATERAL (
+       SELECT new_demo_status, demo_payment_method, reason, created_at
+       FROM demo_order_payment_events
+       WHERE order_id = o.id AND is_demo = true
+       ORDER BY created_at DESC, id DESC
+       LIMIT 1
+     ) dpe_latest ON true
      WHERE ${where}
      ORDER BY o.placed_at DESC, o.id DESC
      LIMIT $${idx++} OFFSET $${idx}`,
@@ -1287,11 +1336,22 @@ export async function listSellerOrders(
     `SELECT o.*, m.business_name AS store_name, m.address AS store_address, m.pincode AS store_pincode,
             dpa.id AS demo_approval_id, dpa.status AS demo_approval_status,
             dpa.reason AS demo_approval_reason, dpa.approved_at AS demo_approved_at,
+            dpe_latest.new_demo_status AS demo_latest_status,
+            dpe_latest.demo_payment_method AS demo_latest_method,
+            dpe_latest.reason AS demo_latest_reason,
+            dpe_latest.created_at AS demo_latest_recorded_at,
             COALESCE((SELECT COUNT(*)::int FROM buyer_order_items i WHERE i.order_id = o.id), 0) AS item_count,
             COALESCE((SELECT SUM(i.quantity)::int FROM buyer_order_items i WHERE i.order_id = o.id), 0) AS total_units
      FROM buyer_orders o
      JOIN merchants m ON m.id = o.store_id
      LEFT JOIN demo_order_payment_approvals dpa ON dpa.order_id = o.id AND dpa.is_demo = true
+     LEFT JOIN LATERAL (
+       SELECT new_demo_status, demo_payment_method, reason, created_at
+       FROM demo_order_payment_events
+       WHERE order_id = o.id AND is_demo = true
+       ORDER BY created_at DESC, id DESC
+       LIMIT 1
+     ) dpe_latest ON true
      WHERE ${where}
      ORDER BY o.placed_at DESC, o.id DESC
      LIMIT $${idx++} OFFSET $${idx}`,

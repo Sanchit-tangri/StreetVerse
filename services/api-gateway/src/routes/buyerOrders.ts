@@ -252,6 +252,16 @@ export function createBuyerOrderRouter(
           storeId: result.order.storeId,
           availabilityStatus: 'UPDATED'
         });
+        discoveryPublisher.emitOrderUpdated(
+          { buyerId: result.order.buyerId, storeId: result.order.storeId },
+          {
+            orderId: result.order.id,
+            storeId: result.order.storeId,
+            action: 'ORDER_PLACED',
+            orderStatus: result.order.status,
+            fulfilmentStage: result.order.fulfilmentStage
+          }
+        );
       }
       return res.status(result.idempotentReplay ? 200 : 201).json({
         success: true,
@@ -387,6 +397,16 @@ export function createBuyerOrderRouter(
           storeId: result.order.storeId,
           availabilityStatus: 'UPDATED'
         });
+        discoveryPublisher.emitOrderUpdated(
+          { buyerId: result.order.buyerId, storeId: result.order.storeId },
+          {
+            orderId: result.order.id,
+            storeId: result.order.storeId,
+            action: 'BUYER_ORDER_CANCELLED',
+            orderStatus: result.order.status,
+            fulfilmentStage: result.order.fulfilmentStage
+          }
+        );
       }
       return res.json({ success: true, ...result });
     } catch (err) {

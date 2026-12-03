@@ -177,10 +177,12 @@ export default function BuyerStoreProductDetailPage() {
   const displayImages = useMemo(() => {
     const imgs = [
       ...(activeStoreListing?.images || []),
-      ...(activeStoreListing?.product_images || [])
+      ...(activeStoreListing?.product_images || []),
+      ...(activeStoreListing?.global_image_url ? [activeStoreListing.global_image_url] : []),
+      ...(globalProduct?.image_url ? [globalProduct.image_url] : [])
     ].filter((u, idx, arr) => typeof u === 'string' && u.trim() && arr.indexOf(u) === idx);
     return imgs;
-  }, [activeStoreListing]);
+  }, [activeStoreListing, globalProduct?.image_url]);
 
   const displayAttributes = useMemo(() => {
     const raw =

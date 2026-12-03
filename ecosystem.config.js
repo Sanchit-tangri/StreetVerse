@@ -18,6 +18,8 @@ const apps = [
     env: {
       NODE_ENV: 'production',
       PORT: 5000,
+      CAPSTONE_DEMO_MODE: 'true',
+      DELIVERY_SIMULATION_ENABLED: 'true',
     },
   },
   {

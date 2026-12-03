@@ -29,7 +29,7 @@ function run(): void {
   // 1. Authoritative lists uniqueness and expected counts
   {
     assert.equal(new Set(OWNER_NOTIFICATION_EVENT_TYPES).size, OWNER_NOTIFICATION_EVENT_TYPES.length);
-    assert.equal(OWNER_NOTIFICATION_EVENT_TYPES.length, 40);
+    assert.equal(OWNER_NOTIFICATION_EVENT_TYPES.length, 43);
     for (const delEv of [
       'DELIVERY_READY_FOR_PICKUP',
       'DELIVERY_PARTNER_ASSIGNED',
@@ -125,7 +125,8 @@ function run(): void {
       '013_order_payments.sql',
       '014_delivery_simulations.sql',
       '016_phase211_fulfilment_control.sql',
-      '017_phase212_demo_payment_approval.sql'
+      '017_phase212_demo_payment_approval.sql',
+      '019_admin_demo_ops_and_global_catalogue_images.sql'
     ]) {
       const sql = fs.readFileSync(
         path.join(repoRoot, 'packages/database-schemas/merchant-db/migrations', file),

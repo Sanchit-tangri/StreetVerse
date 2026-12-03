@@ -25,6 +25,7 @@ import {
 import { AdminCatalogueAttributesFields } from '../admin/AdminCatalogueAttributesFields';
 import { ListingModalTarget, SellerListingModal } from './SellerListingModal';
 import { SellerStoreProductDrawer } from './SellerStoreProductDrawer';
+import { ProductImageWithFallback } from '../common/ProductImageWithFallback';
 
 export interface SellerCatalogueWorkspaceProps {
   apiUrl: string;
@@ -598,23 +599,24 @@ export const SellerCatalogueWorkspace: React.FC<SellerCatalogueWorkspaceProps> =
                       const isActive = l.status === 'ACTIVE';
                       const busy = togglingListingId === l.id;
                       const isConfirmArch = confirmArchiveListingId === l.id;
-                      const firstImg = Array.isArray(l.images) && l.images.length > 0 ? l.images[0] : null;
+                      const firstImg =
+                        (Array.isArray(l.images) && l.images.length > 0 && l.images[0]) ||
+                        (Array.isArray(l.product_images) && l.product_images.length > 0 && l.product_images[0]) ||
+                        l.global_image_url ||
+                        null;
 
                       return (
                         <tr key={l.id} className="hover:bg-surface-container-low/50">
                           <td className="py-3 px-3">
                             <div className="flex items-center gap-2.5">
-                              {firstImg ? (
-                                <img
+                              <div className="w-9 h-9 rounded-lg bg-surface-container flex items-center justify-center overflow-hidden border border-surface-container shrink-0">
+                                <ProductImageWithFallback
                                   src={firstImg}
                                   alt={l.title}
-                                  className="w-9 h-9 rounded-lg object-cover border border-surface-container shrink-0"
+                                  fallbackIcon="local_mall"
+                                  iconClassName="text-base"
                                 />
-                              ) : (
-                                <div className="w-9 h-9 rounded-lg bg-surface-container flex items-center justify-center shrink-0">
-                                  <span className="material-symbols-outlined text-base text-outline">local_mall</span>
-                                </div>
-                              )}
+                              </div>
                               <div>
                                 <div className="font-bold text-on-surface">{l.title}</div>
                                 <div className="text-[11px] text-on-surface-variant">
@@ -875,25 +877,35 @@ export const SellerCatalogueWorkspace: React.FC<SellerCatalogueWorkspaceProps> =
                     key={gp.id}
                     className="p-4 rounded-xl bg-surface-container-low border border-surface-container flex flex-col justify-between gap-3"
                   >
-                    <div>
-                      <div className="flex items-start justify-between gap-2">
-                        <span className="font-bold text-sm text-on-surface">{gp.name}</span>
-                        <span className="px-2 py-0.5 rounded-full bg-surface-container text-[10px] font-bold shrink-0">
-                          {getGroceryCategoryLabel(gp.category)}
-                        </span>
+                    <div className="flex items-start gap-3">
+                      <div className="w-12 h-12 rounded-xl bg-surface-container border border-surface-container flex items-center justify-center overflow-hidden shrink-0">
+                        <ProductImageWithFallback
+                          src={gp.image_url}
+                          alt={gp.name}
+                          fallbackIcon="shopping_basket"
+                          iconClassName="text-xl"
+                        />
                       </div>
-                      <p className="text-[11px] text-on-surface-variant mt-1">
-                        {gp.brand ? `Brand: ${gp.brand} • ` : ''}
-                        {formatAttributesSummary(gp.attributes)}
-                      </p>
-                      {gp.barcode && (
-                        <p className="text-[10px] font-mono text-outline mt-0.5">Barcode: {gp.barcode}</p>
-                      )}
-                      {gp.variants.length > 0 && (
-                        <p className="text-[11px] text-primary font-semibold mt-1">
-                          {gp.variants.length} variant(s): {gp.variants.map((v) => v.name).join(', ')}
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-start justify-between gap-2">
+                          <span className="font-bold text-sm text-on-surface">{gp.name}</span>
+                          <span className="px-2 py-0.5 rounded-full bg-surface-container text-[10px] font-bold shrink-0">
+                            {getGroceryCategoryLabel(gp.category)}
+                          </span>
+                        </div>
+                        <p className="text-[11px] text-on-surface-variant mt-1">
+                          {gp.brand ? `Brand: ${gp.brand} • ` : ''}
+                          {formatAttributesSummary(gp.attributes)}
                         </p>
-                      )}
+                        {gp.barcode && (
+                          <p className="text-[10px] font-mono text-outline mt-0.5">Barcode: {gp.barcode}</p>
+                        )}
+                        {gp.variants.length > 0 && (
+                          <p className="text-[11px] text-primary font-semibold mt-1">
+                            {gp.variants.length} variant(s): {gp.variants.map((v) => v.name).join(', ')}
+                          </p>
+                        )}
+                      </div>
                     </div>
                     <div className="flex items-center justify-between gap-2 pt-2 border-t border-surface-container">
                       <button
@@ -932,11 +944,21 @@ export const SellerCatalogueWorkspace: React.FC<SellerCatalogueWorkspaceProps> =
                   ) : previewGlobalProduct ? (
                     <>
                       <div className="flex items-start justify-between gap-2 border-b border-surface-container pb-3">
-                        <div>
-                          <h3 className="font-headline-sm text-lg font-bold">{previewGlobalProduct.name}</h3>
-                          <p className="text-xs text-on-surface-variant">
-                            {previewGlobalProduct.brand || 'Unbranded'} • {getGroceryCategoryLabel(previewGlobalProduct.category)}
-                          </p>
+                        <div className="flex items-center gap-3 min-w-0">
+                          <div className="w-12 h-12 rounded-xl bg-surface-container-low border border-surface-container flex items-center justify-center overflow-hidden shrink-0">
+                            <ProductImageWithFallback
+                              src={previewGlobalProduct.image_url}
+                              alt={previewGlobalProduct.name}
+                              fallbackIcon="shopping_basket"
+                              iconClassName="text-xl"
+                            />
+                          </div>
+                          <div className="min-w-0">
+                            <h3 className="font-headline-sm text-lg font-bold truncate">{previewGlobalProduct.name}</h3>
+                            <p className="text-xs text-on-surface-variant">
+                              {previewGlobalProduct.brand || 'Unbranded'} • {getGroceryCategoryLabel(previewGlobalProduct.category)}
+                            </p>
+                          </div>
                         </div>
                         <button
                           type="button"

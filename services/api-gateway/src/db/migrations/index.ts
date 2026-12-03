@@ -46,6 +46,10 @@ import {
   Phase212bKycVerifiedMigrationResult
 } from './phase212bKycVerifiedMigration';
 import {
+  applyPhase214DemoAndCatalogueMigration,
+  Phase214DemoAndCatalogueMigrationResult
+} from './phase214DemoAndCatalogueMigration';
+import {
   ensureAuthoritativeNotificationConstraints,
   NotificationConstraintSyncResult
 } from './notificationConstraints';
@@ -66,6 +70,7 @@ export interface MerchantMigrationRunOptions {
   phase211FulfilmentSql?: string;
   phase212DemoPaymentSql?: string;
   phase212bKycVerifiedSql?: string;
+  phase214DemoAndCatalogueSql?: string;
 }
 
 export interface MerchantMigrationRunResult {
@@ -87,6 +92,7 @@ export interface MerchantMigrationRunResult {
   phase211Fulfilment016: Phase211FulfilmentMigrationResult;
   phase212DemoPayment017: Phase212DemoPaymentMigrationResult;
   phase212bKycVerified018: Phase212bKycVerifiedMigrationResult;
+  phase214DemoCatalogue019: Phase214DemoAndCatalogueMigrationResult;
   notificationConstraints: NotificationConstraintSyncResult;
 }
 
@@ -170,6 +176,9 @@ export async function runMerchantMigrations(
     const phase212bKycVerified018 = await applyPhase212bKycVerifiedMigration(merchantPool, {
       migrationSql: options.phase212bKycVerifiedSql
     });
+    const phase214DemoCatalogue019 = await applyPhase214DemoAndCatalogueMigration(merchantPool, {
+      migrationSql: options.phase214DemoAndCatalogueSql
+    });
     const notificationConstraints = await ensureAuthoritativeNotificationConstraints(merchantPool);
 
     return {
@@ -191,6 +200,7 @@ export async function runMerchantMigrations(
       phase211Fulfilment016,
       phase212DemoPayment017,
       phase212bKycVerified018,
+      phase214DemoCatalogue019,
       notificationConstraints
     };
   } finally {

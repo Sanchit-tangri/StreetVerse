@@ -9,7 +9,8 @@ import {
   parsePublicCatalogueProductsQuery,
   parsePublicCatalogueStoresQuery,
   parsePublicStoreListingsQuery,
-  validateCatalogueAttributes
+  validateCatalogueAttributes,
+  validateCatalogueImageUrl
 } from '../../services/api-gateway/src/services/catalogueValidation';
 
 type TestFn = () => void | Promise<void>;
@@ -33,7 +34,7 @@ test('GROCERY accepts required unit and optional vegetarian flag', () => {
 });
 
 test('missing required unit is rejected', () => {
-  const result = validateCatalogueAttributes('SNACKS', { vegetarian: false });
+  const result = validateCatalogueAttributes('GROCERY', { vegetarian: false });
   assert(!result.ok, 'missing unit must fail');
   if (!result.ok) assert(result.error.includes('unit'), result.error);
 });
@@ -61,23 +62,26 @@ test('attributes must be a plain object', () => {
   }
 });
 
-test('PERSONAL_CARE and FRESH_PRODUCE accept their optional fields', () => {
+test('PERSONAL_CARE accepts optional skinType and deprecated categories FRESH_PRODUCE / SNACKS are rejected', () => {
   const care = validateCatalogueAttributes('PERSONAL_CARE', { unit: 'ML', skinType: 'dry' });
-  const produce = validateCatalogueAttributes('FRESH_PRODUCE', { unit: 'PCS', organic: false });
-  assert(care.ok && produce.ok, 'optional category fields accepted');
+  assert(care.ok, 'optional PERSONAL_CARE field accepted');
+  const deprecatedProduce = validateCatalogueAttributes('FRESH_PRODUCE', { unit: 'PCS', organic: false });
+  const deprecatedSnacks = validateCatalogueAttributes('SNACKS', { unit: 'G', vegetarian: true });
+  assert(!deprecatedProduce.ok, 'FRESH_PRODUCE must be rejected after marketplace cleanup');
+  assert(!deprecatedSnacks.ok, 'SNACKS must be rejected after marketplace cleanup');
 });
 
 test('quantity and BOX itemsPerBox rules support milk volumes and protein bar boxes', () => {
   const milk500 = validateCatalogueAttributes('DAIRY', { unit: 'ML', quantity: 500, vegetarian: true });
   assert(milk500.ok, '500 ML DAIRY must be accepted');
 
-  const proteinBox = validateCatalogueAttributes('SNACKS', { unit: 'BOX', quantity: 1, itemsPerBox: 10 });
+  const proteinBox = validateCatalogueAttributes('GROCERY', { unit: 'BOX', quantity: 1, itemsPerBox: 10 });
   assert(proteinBox.ok, '1 BOX with 10 itemsPerBox must be accepted');
 
   const badQty = validateCatalogueAttributes('DAIRY', { unit: 'ML', quantity: 0 });
   assert(!badQty.ok, 'non-positive quantity must be rejected');
 
-  const strayBoxCount = validateCatalogueAttributes('SNACKS', { unit: 'PCS', quantity: 1, itemsPerBox: 10 });
+  const strayBoxCount = validateCatalogueAttributes('PANTRY', { unit: 'PCS', quantity: 1, itemsPerBox: 10 });
   assert(!strayBoxCount.ok, 'itemsPerBox without unit=BOX must be rejected');
 });
 
@@ -180,6 +184,25 @@ test('parsePublicCatalogueProductsQuery validates category, search escaping, and
   );
   assert(!parsePublicCatalogueProductsQuery({ limit: '51' }).ok, 'limit > 50 rejected');
   assert(!parsePublicCatalogueProductsQuery({ offset: '-1' }).ok, 'negative offset rejected');
+  assert(!parsePublicCatalogueProductsQuery({ category: 'FRESH_PRODUCE' }).ok, 'FRESH_PRODUCE query rejected');
+  assert(!parsePublicCatalogueProductsQuery({ category: 'SNACKS' }).ok, 'SNACKS query rejected');
+});
+
+test('validateCatalogueImageUrl enforces HTTPS-only URLs without credentials or excessive length', () => {
+  const okEmpty = validateCatalogueImageUrl('');
+  assert(okEmpty.ok && okEmpty.value === null, 'blank image URL clears to null');
+  const okHttps = validateCatalogueImageUrl('https://cdn.streetverse.example/products/amul-milk.jpg?w=400');
+  assert(okHttps.ok && okHttps.value?.startsWith('https://'), 'HTTPS URL accepted');
+  const httpRejected = validateCatalogueImageUrl('http://cdn.streetverse.example/img.jpg');
+  assert(!httpRejected.ok, 'plain http URL must be rejected');
+  const jsRejected = validateCatalogueImageUrl('javascript:alert(1)');
+  assert(!jsRejected.ok, 'javascript URI must be rejected');
+  const credsRejected = validateCatalogueImageUrl('https://user:pass@cdn.streetverse.example/img.jpg');
+  assert(!credsRejected.ok, 'embedded URL credentials must be rejected');
+  const spaceRejected = validateCatalogueImageUrl('https://cdn.streetverse.example/my img.jpg');
+  assert(!spaceRejected.ok, 'spaces in URL must be rejected');
+  const longRejected = validateCatalogueImageUrl(`https://cdn.streetverse.example/${'a'.repeat(1000)}.jpg`);
+  assert(!longRejected.ok, 'URL > 1000 chars must be rejected');
 });
 
 async function run() {

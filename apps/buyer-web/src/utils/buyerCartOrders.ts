@@ -182,8 +182,11 @@ export interface BuyerOrder {
   fulfilmentRejectionReason?: string | null;
   lateCaptureReconciliationRequired?: boolean;
   isDemoPaymentApproved?: boolean;
+  effectiveDemoPaymentStatus?: string;
+  effectiveDemoPaymentMethod?: 'DEMO_CASH' | 'DEMO_UPI' | null;
   demoPaymentApproval?: {
     approvalMode: 'DEMO_MANUAL';
+    demoPaymentMethod?: 'DEMO_CASH' | 'DEMO_UPI';
     isDemo: true;
     status: 'APPROVED';
     reason: string;
@@ -563,7 +566,8 @@ export function formatBuyerFulfilmentStageMeta(order: {
 export function formatPaymentStatusMeta(
   paymentStatus: PaymentStatus,
   paymentMethod: PaymentMethod,
-  isDemoPaymentApproved?: boolean
+  isDemoPaymentApproved?: boolean,
+  effectiveDemoPaymentMethod?: 'DEMO_CASH' | 'DEMO_UPI' | null
 ): {
   label: string;
   honestNotice: string;
@@ -577,8 +581,14 @@ export function formatPaymentStatusMeta(
     };
   }
   if (isDemoPaymentApproved) {
+    const modePrefix =
+      effectiveDemoPaymentMethod === 'DEMO_CASH'
+        ? 'Demo Cash Collected · '
+        : effectiveDemoPaymentMethod === 'DEMO_UPI'
+          ? 'Demo UPI Confirmed · '
+          : '';
     return {
-      label: 'DEMO PAYMENT APPROVED — NO REAL TRANSACTION',
+      label: `${modePrefix}DEMO PAYMENT APPROVED — NO REAL TRANSACTION`,
       honestNotice:
         'Demo Payment Approval was recorded by Admin for demonstration. Actual Payment Status remains PENDING and no real money has been collected or transferred.',
       badgeClass: 'bg-indigo-500/15 text-indigo-800 dark:text-indigo-200 border border-indigo-500/30'
