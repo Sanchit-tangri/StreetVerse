@@ -3,6 +3,7 @@ import Link from 'next/link';
 import { useRouter } from 'next/router';
 import { BuyerMarketplaceShell } from '../../components/grocery/BuyerMarketplaceShell';
 import { BuyerProductComparisonPanel } from '../../components/grocery/BuyerProductComparisonPanel';
+import { ProductImageWithFallback } from '../../components/grocery/ProductImageWithFallback';
 import {
   fetchPublicGlobalProductDetail,
   formatAttributeEntries,
@@ -108,20 +109,30 @@ export default function BuyerGlobalProductComparisonPage() {
                 </span>
               </div>
 
-              <div>
-                {product.brand && (
-                  <p className="text-xs font-bold uppercase tracking-wider text-secondary">
-                    {product.brand}
-                  </p>
-                )}
-                <h1 className="font-headline-lg text-headline-lg font-bold text-on-surface mt-0.5">
-                  {product.name}
-                </h1>
-                {product.description && (
-                  <p className="text-sm text-on-surface-variant mt-2 max-w-3xl">
-                    {product.description}
-                  </p>
-                )}
+              <div className="flex items-start gap-4">
+                <div className="w-20 h-20 rounded-2xl bg-surface-container-low border border-surface-container flex items-center justify-center overflow-hidden shrink-0">
+                  <ProductImageWithFallback
+                    src={product.image_url}
+                    alt={product.name}
+                    fallbackIcon="shopping_basket"
+                    iconClassName="text-3xl text-primary"
+                  />
+                </div>
+                <div className="min-w-0 flex-1">
+                  {product.brand && (
+                    <p className="text-xs font-bold uppercase tracking-wider text-secondary">
+                      {product.brand}
+                    </p>
+                  )}
+                  <h1 className="font-headline-lg text-headline-lg font-bold text-on-surface mt-0.5">
+                    {product.name}
+                  </h1>
+                  {product.description && (
+                    <p className="text-sm text-on-surface-variant mt-2 max-w-3xl">
+                      {product.description}
+                    </p>
+                  )}
+                </div>
               </div>
 
               {product.variants && product.variants.length > 0 && (

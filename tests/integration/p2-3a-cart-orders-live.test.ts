@@ -351,7 +351,7 @@ async function main() {
       method: 'POST',
       path: '/api/v1/admin/catalogue/products',
       headers: { Authorization: `Bearer ${adminTok}` },
-      body: { name: 'Organic Tomatoes', brand: 'FarmFresh', category: 'FRESH_PRODUCE', attributes: { unit: 'KG', organic: true } }
+      body: { name: 'Organic Tomatoes', brand: 'FarmFresh', category: 'GROCERY', attributes: { unit: 'KG', vegetarian: true } }
     });
     assert(prodRes.statusCode === 201, `Created global catalogue product (got ${prodRes.statusCode}: ${JSON.stringify(prodRes.json)})`);
     const globalProdId = String(prodRes.json.product.id);
@@ -361,7 +361,7 @@ async function main() {
       method: 'POST',
       path: '/api/v1/admin/catalogue/products',
       headers: { Authorization: `Bearer ${adminTok}` },
-      body: { name: 'Untracked Coriander', brand: 'FarmFresh', category: 'FRESH_PRODUCE', attributes: { unit: 'PCS', organic: false } }
+      body: { name: 'Untracked Coriander', brand: 'FarmFresh', category: 'GROCERY', attributes: { unit: 'PCS', vegetarian: true } }
     });
     assert(prod2Res.statusCode === 201, `Created second catalogue product (got ${prod2Res.statusCode}: ${JSON.stringify(prod2Res.json)})`);
     const globalProd2Id = String(prod2Res.json.product.id);

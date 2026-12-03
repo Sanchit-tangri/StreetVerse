@@ -527,6 +527,7 @@ export default function BuyerStorefrontPage() {
               const imageUrl =
                 (Array.isArray(item.images) && item.images[0]) ||
                 (Array.isArray(item.product_images) && item.product_images[0]) ||
+                item.global_image_url ||
                 null;
               const attrs = formatAttributeEntries(item.attributes).slice(0, 2);
               const availMeta = resolveBuyerAvailabilityMeta({

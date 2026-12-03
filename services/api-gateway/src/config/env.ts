@@ -67,6 +67,12 @@ export interface GatewayConfig {
   deliverySimulationEnabled?: boolean;
   demoManualPaymentApprovalEnabled?: boolean;
   /**
+   * Explicit Capstone Demonstration Operations mode. Enables simulated demo payments
+   * and simulated delivery operations safely ONLY when Razorpay is in test mode and
+   * Razorpay Route & platform commission remain strictly disabled.
+   */
+  capstoneDemoMode?: boolean;
+  /**
    * Phase 2.11 payment expiry, reminder, and soft unpaid policy configuration.
    */
   orderPaymentExpiryMinutes?: number;
@@ -383,10 +389,24 @@ export function parseGatewayConfig(env: NodeJS.ProcessEnv): GatewayConfig {
     ? rawSubWorker !== 'false' && rawSubWorker !== '0'
     : nodeEnv !== 'test';
 
+  const rawCapstoneDemoMode = (env.CAPSTONE_DEMO_MODE ?? '').trim().toLowerCase();
+  const capstoneDemoMode = rawCapstoneDemoMode === 'true' || rawCapstoneDemoMode === '1';
+
+  if (capstoneDemoMode && razorpayMode === 'live') {
+    throw new Error(
+      'Configuration error: CAPSTONE_DEMO_MODE must never be enabled when RAZORPAY_MODE=live.'
+    );
+  }
+  if (capstoneDemoMode && (razorpayRouteEnabled || platformCommissionEnabled)) {
+    throw new Error(
+      'Configuration error: CAPSTONE_DEMO_MODE requires RAZORPAY_ROUTE_ENABLED=false and PLATFORM_COMMISSION_ENABLED=false.'
+    );
+  }
+
   const rawDeliverySimulation = (env.DELIVERY_SIMULATION_ENABLED ?? '').trim().toLowerCase();
   const deliverySimulationEnabled = rawDeliverySimulation
     ? rawDeliverySimulation !== 'false' && rawDeliverySimulation !== '0'
-    : nodeEnv !== 'production';
+    : capstoneDemoMode || nodeEnv !== 'production';
 
   const rawOrderPayWorker = (env.ORDER_PAYMENT_WORKER_ENABLED ?? '').trim().toLowerCase();
   const orderPaymentWorkerEnabled = rawOrderPayWorker
@@ -417,11 +437,17 @@ export function parseGatewayConfig(env: NodeJS.ProcessEnv): GatewayConfig {
   const unpaidOrderSoftRestrictionEnabled =
     rawUnpaidRestriction === 'true' || rawUnpaidRestriction === '1';
   const rawDemoManualPayment = (env.DEMO_MANUAL_PAYMENT_APPROVAL_ENABLED ?? '').trim().toLowerCase();
-  const demoManualPaymentApprovalEnabled =
+  const explicitDemoManualPayment =
     rawDemoManualPayment === 'true' || rawDemoManualPayment === '1';
-  if (nodeEnv === 'production' && demoManualPaymentApprovalEnabled) {
+  if (nodeEnv === 'production' && explicitDemoManualPayment && !capstoneDemoMode) {
     throw new Error(
       'Configuration error: DEMO_MANUAL_PAYMENT_APPROVAL_ENABLED must never be enabled when NODE_ENV=production.'
+    );
+  }
+  const demoManualPaymentApprovalEnabled = capstoneDemoMode || explicitDemoManualPayment;
+  if (demoManualPaymentApprovalEnabled && razorpayMode === 'live') {
+    throw new Error(
+      'Configuration error: Demo manual payment approval must never be enabled when RAZORPAY_MODE=live.'
     );
   }
   const unpaidOrderSoftRestrictionThreshold = parsePositiveIntOrDefault(
@@ -479,6 +505,7 @@ export function parseGatewayConfig(env: NodeJS.ProcessEnv): GatewayConfig {
     routeWorkerLeaseMs: parsePositiveIntOrDefault(env.ROUTE_WORKER_LEASE_MS, 30000, 'ROUTE_WORKER_LEASE_MS'),
     deliverySimulationEnabled,
     demoManualPaymentApprovalEnabled,
+    capstoneDemoMode,
     orderPaymentExpiryMinutes,
     orderPaymentReminderMinutes,
     orderPaymentExpiryWorkerEnabled,

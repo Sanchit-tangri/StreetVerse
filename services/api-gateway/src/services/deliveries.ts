@@ -128,11 +128,27 @@ const DELIVERY_EXCEPTION_ELIGIBLE_STATUSES = new Set<DeliveryStatus>([
   'OUT_FOR_DELIVERY'
 ]);
 
-function isDeliverySimulationEnabled(config: Pick<GatewayConfig, 'deliverySimulationEnabled'>): boolean {
-  return config.deliverySimulationEnabled === true;
+export type DeliveryConfig = Pick<
+  GatewayConfig,
+  | 'deliverySimulationEnabled'
+  | 'capstoneDemoMode'
+  | 'razorpayMode'
+  | 'nodeEnv'
+  | 'demoManualPaymentApprovalEnabled'
+>;
+
+export function isDeliverySimulationEnabled(
+  config: Pick<GatewayConfig, 'deliverySimulationEnabled' | 'capstoneDemoMode' | 'razorpayMode'>
+): boolean {
+  return (
+    config.deliverySimulationEnabled === true ||
+    (config.capstoneDemoMode === true && config.razorpayMode !== 'live')
+  );
 }
 
-function assertSimulationEnabled(config: Pick<GatewayConfig, 'deliverySimulationEnabled'>): void {
+function assertSimulationEnabled(
+  config: Pick<GatewayConfig, 'deliverySimulationEnabled' | 'capstoneDemoMode' | 'razorpayMode'>
+): void {
   if (!isDeliverySimulationEnabled(config)) {
     throw new DeliveryDomainError(
       'DELIVERY_SIMULATION_DISABLED',
@@ -477,10 +493,7 @@ async function requireSellerOrderExist(
 
 export async function markOrderReadyForPickup(
   pool: StrictPgPool,
-  config: Pick<
-    GatewayConfig,
-    'deliverySimulationEnabled' | 'nodeEnv' | 'demoManualPaymentApprovalEnabled'
-  >,
+  config: DeliveryConfig,
   params: { storeId: string; orderId: string; actorSellerAccountId: string }
 ): Promise<{
   delivery: DeliverySimulationView | null;
@@ -701,6 +714,164 @@ export async function markOrderReadyForPickup(
   });
 }
 
+export async function initiateAdminDemoDelivery(
+  pool: StrictPgPool,
+  config: DeliveryConfig,
+  params: { orderId: string; actorAdminId: string; reason?: unknown; note?: unknown }
+): Promise<{
+  delivery: DeliverySimulationView;
+  orderStage: 'READY_FOR_PICKUP';
+  buyerId: string;
+  created: boolean;
+  simulationEnabled: true;
+}> {
+  assertSimulationEnabled(config);
+  const orderId = parseUuid(params.orderId, 'ORDER_NOT_FOUND', 'orderId');
+  const actorAdminId = parseUuid(params.actorAdminId, 'ADMIN_AUTH_REQUIRED', 'actorAdminId');
+  const note =
+    normalizeText(params.note ?? params.reason, 500) ||
+    'Admin initiated simulated delivery dispatch for capstone demo.';
+
+  return withPgTransaction(pool, async (client) => {
+    const orderRes = await client.query(
+      `SELECT o.id, o.buyer_id, o.store_id, o.status, o.payment_status, o.fulfilment_option,
+              o.fulfilment_approval_status, o.fulfilment_stage, o.packing_started_at,
+              m.business_name AS store_name
+       FROM buyer_orders o
+       JOIN merchants m ON m.id = o.store_id
+       WHERE o.id = $1
+       FOR UPDATE OF o`,
+      [orderId]
+    );
+    if (orderRes.rows.length === 0) {
+      throw new DeliveryDomainError('ORDER_NOT_FOUND', 404, 'Order not found.');
+    }
+    const order = orderRes.rows[0];
+    const fulfilmentOption = (order.fulfilment_option || 'PRIORITY_DELIVERY') as FulfilmentOption;
+    if (fulfilmentOption === 'STORE_PICKUP') {
+      throw new DeliveryDomainError(
+        'STORE_PICKUP_NO_COURIER',
+        409,
+        'Store Pickup orders use counter collection and never create simulated courier deliveries.'
+      );
+    }
+    if (order.status !== 'ACCEPTED' || order.fulfilment_approval_status !== 'APPROVED') {
+      throw new DeliveryDomainError(
+        'ADMIN_APPROVAL_REQUIRED_BEFORE_READY',
+        409,
+        'Order must be ACCEPTED and Admin fulfilment-approved before initiating delivery.'
+      );
+    }
+
+    const existing = await loadOrderDelivery(client, orderId, true);
+    if (existing) {
+      if (existing.status === 'CANCELLED') {
+        throw new DeliveryDomainError(
+          'DELIVERY_CANCELLED',
+          409,
+          'The delivery simulation for this order has been cancelled and cannot be recreated.'
+        );
+      }
+      return {
+        delivery: await buildDeliveryWithEvents(client, existing, true),
+        orderStage: 'READY_FOR_PICKUP' as const,
+        buyerId: String(order.buyer_id),
+        created: false,
+        simulationEnabled: true as const
+      };
+    }
+
+    if (order.fulfilment_stage !== 'APPROVED_FOR_PACKING' && order.fulfilment_stage !== 'PACKING') {
+      throw new DeliveryDomainError(
+        'INVALID_FULFILMENT_STAGE',
+        409,
+        `Cannot initiate delivery simulation from stage ${order.fulfilment_stage}.`
+      );
+    }
+
+    const seqRes = await client.query(
+      `SELECT nextval('delivery_simulation_reference_seq')::bigint AS seq`
+    );
+    const partnerReference = `SV-DEMO-${String(seqRes.rows[0].seq).padStart(4, '0')}`;
+
+    const insertRes = await client.query(
+      `INSERT INTO delivery_simulations
+         (order_id, store_id, buyer_id, partner_name, partner_reference, service_type,
+          assignment_type, status, is_simulation)
+       VALUES ($1, $2, $3, $4, $5, $6, 'SIMULATED', 'PARTNER_ASSIGNED', true)
+       RETURNING *`,
+      [orderId, order.store_id, order.buyer_id, DELIVERY_PARTNER_NAME, partnerReference, fulfilmentOption]
+    );
+    const delivery = insertRes.rows[0];
+
+    await client.query(
+      `UPDATE buyer_orders
+       SET fulfilment_stage = 'READY_FOR_PICKUP',
+           packing_started_at = COALESCE(packing_started_at, CURRENT_TIMESTAMP),
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $1`,
+      [orderId]
+    );
+
+    await appendOrderFulfilmentAudit(client, {
+      orderId,
+      action: 'ADMIN_DEMO_DELIVERY_INITIATED',
+      previousStage: String(order.fulfilment_stage),
+      newStage: 'READY_FOR_PICKUP',
+      previousApprovalStatus: 'APPROVED',
+      newApprovalStatus: 'APPROVED',
+      actorType: 'ADMIN',
+      actorId: actorAdminId,
+      reason: note,
+      metadata: { partnerReference, serviceType: fulfilmentOption, simulation: true }
+    });
+
+    await insertDeliveryEvent(client, {
+      deliveryId: String(delivery.id),
+      previousStatus: null,
+      newStatus: 'READY_FOR_PICKUP',
+      actorType: 'ADMIN',
+      actorReference: actorAdminId,
+      reason: note,
+      metadata: { source: 'ADMIN_DEMO_DELIVERY_INITIATED', serviceType: fulfilmentOption, simulation: true }
+    });
+
+    const assignedEvent = await insertDeliveryEvent(client, {
+      deliveryId: String(delivery.id),
+      previousStatus: 'READY_FOR_PICKUP',
+      newStatus: 'PARTNER_ASSIGNED',
+      actorType: 'ADMIN',
+      actorReference: actorAdminId,
+      reason: note,
+      metadata: {
+        partnerName: DELIVERY_PARTNER_NAME,
+        partnerReference,
+        serviceType: fulfilmentOption,
+        assignmentType: 'SIMULATED'
+      }
+    });
+
+    await queueDeliveryNotificationsForEvent(client, {
+      merchantId: String(order.store_id),
+      orderId,
+      deliveryId: String(delivery.id),
+      deliveryEventId: String(assignedEvent.id),
+      eventType: STATUS_TO_NOTIFICATION_EVENT.PARTNER_ASSIGNED,
+      deliveryStatus: 'PARTNER_ASSIGNED',
+      partnerReference
+    });
+
+    const joined = await loadDeliveryRow(client, String(delivery.id), false);
+    return {
+      delivery: await buildDeliveryWithEvents(client, joined ?? delivery, true),
+      orderStage: 'READY_FOR_PICKUP' as const,
+      buyerId: String(order.buyer_id),
+      created: true,
+      simulationEnabled: true as const
+    };
+  });
+}
+
 async function buildDeliveryWithEvents(
   client: Pick<StrictPgClient, 'query'>,
   row: any,
@@ -719,7 +890,7 @@ async function buildDeliveryWithEvents(
 
 export async function getBuyerOrderDelivery(
   pool: StrictPgPool,
-  config: Pick<GatewayConfig, 'deliverySimulationEnabled'>,
+  config: DeliveryConfig,
   params: { buyerId: string; orderId: string }
 ): Promise<{ delivery: DeliverySimulationView | null; simulationEnabled: boolean }> {
   const buyerId = parseUuid(params.buyerId, 'BUYER_AUTH_REQUIRED', 'buyerId');
@@ -756,7 +927,7 @@ export async function getBuyerOrderDelivery(
 
 export async function getSellerOrderDelivery(
   pool: StrictPgPool,
-  config: Pick<GatewayConfig, 'deliverySimulationEnabled'>,
+  config: DeliveryConfig,
   params: { storeId: string; orderId: string }
 ): Promise<{ delivery: DeliverySimulationView | null; simulationEnabled: boolean }> {
   const storeId = parseUuid(params.storeId, 'STORE_ID_INVALID', 'storeId');
@@ -802,7 +973,7 @@ export async function getSellerOrderDelivery(
 
 export async function getAdminDeliverySummary(
   pool: StrictPgPool,
-  config: Pick<GatewayConfig, 'deliverySimulationEnabled'>
+  config: DeliveryConfig
 ): Promise<{ summary: DeliverySummary; simulationEnabled: boolean }> {
   if (!isDeliverySimulationEnabled(config)) {
     return {
@@ -850,7 +1021,7 @@ function escapeLike(term: string): string {
 
 export async function listAdminDeliveries(
   pool: StrictPgPool,
-  config: Pick<GatewayConfig, 'deliverySimulationEnabled'>,
+  config: DeliveryConfig,
   params: { status?: string | null; query?: string | null; limit?: number; offset?: number }
 ): Promise<{
   deliveries: DeliverySimulationView[];
@@ -929,7 +1100,7 @@ export async function listAdminDeliveries(
 
 export async function getAdminDeliveryDetail(
   pool: StrictPgPool,
-  config: Pick<GatewayConfig, 'deliverySimulationEnabled'>,
+  config: DeliveryConfig,
   params: { deliveryId: string }
 ): Promise<{ delivery: DeliverySimulationView; simulationEnabled: boolean }> {
   const deliveryId = parseUuid(params.deliveryId, 'DELIVERY_NOT_FOUND', 'deliveryId');
@@ -1031,7 +1202,7 @@ function resolveTransition(
 
 export async function advanceDeliverySimulation(
   pool: StrictPgPool,
-  config: Pick<GatewayConfig, 'deliverySimulationEnabled'>,
+  config: DeliveryConfig,
   params: {
     deliveryId: string;
     action: DeliveryAdminAction;
@@ -1041,6 +1212,7 @@ export async function advanceDeliverySimulation(
   }
 ): Promise<{
   delivery: DeliverySimulationView;
+  buyerId: string;
   changed: boolean;
   simulationEnabled: true;
 }> {
@@ -1069,6 +1241,7 @@ export async function advanceDeliverySimulation(
     if (currentStatus === transition.target) {
       return {
         delivery: { ...mapDeliveryRow(row, true), events: await fetchDeliveryEvents(client, deliveryId, true) },
+        buyerId: String(row.buyer_id),
         changed: false,
         simulationEnabled: true as const
       };
@@ -1195,6 +1368,7 @@ export async function advanceDeliverySimulation(
         ...mapDeliveryRow(joined ?? updated, true),
         events: await fetchDeliveryEvents(client, deliveryId, true)
       },
+      buyerId: String(row.buyer_id),
       changed: true,
       simulationEnabled: true as const
     };

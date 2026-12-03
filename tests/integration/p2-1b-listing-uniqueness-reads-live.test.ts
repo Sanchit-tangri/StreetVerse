@@ -638,7 +638,7 @@ async function main() {
       const spRes = await httpRequest({
         port: apiPort, method: 'POST', path: `/api/v1/seller/stores/${storeApproved2}/catalogue/products`,
         headers: { Authorization: `Bearer ${seller2Tok}` },
-        body: { name: 'Beta Homemade Besan Ladoo', category: 'SNACKS', attributes: { unit: 'G', vegetarian: true } }
+        body: { name: 'Beta Homemade Besan Ladoo', category: 'GROCERY', attributes: { unit: 'G', vegetarian: true } }
       });
       assert(spRes.statusCode === 201, 'Store-specific product created');
       const spId = String(spRes.json.product.id);
@@ -806,9 +806,9 @@ async function main() {
         assert(Array.isArray(s.sample_listings) && s.sample_listings.length >= 1, 'Includes sample listings summary');
       }
 
-      // Category filter: SNACKS -> only storeApproved2 (Besan Ladoo)
-      const snacksStores = await httpRequest({ port: apiPort, method: 'GET', path: '/api/v1/catalogue/stores?category=SNACKS' });
-      assert(snacksStores.statusCode === 200 && snacksStores.json.stores.length === 1 && snacksStores.json.stores[0].id === storeApproved2, 'Category filter matches store with SNACKS listing');
+      // Category filter: GROCERY -> only storeApproved2 (Besan Ladoo)
+      const snacksStores = await httpRequest({ port: apiPort, method: 'GET', path: '/api/v1/catalogue/stores?category=GROCERY' });
+      assert(snacksStores.statusCode === 200 && snacksStores.json.stores.length === 1 && snacksStores.json.stores[0].id === storeApproved2, 'Category filter matches store with GROCERY listing');
 
       // ProductId filter: globalDairyId -> only storeApproved1
       const dairyStores = await httpRequest({ port: apiPort, method: 'GET', path: `/api/v1/catalogue/stores?productId=${globalDairyId}` });

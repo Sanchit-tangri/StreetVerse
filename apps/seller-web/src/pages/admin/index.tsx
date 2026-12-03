@@ -289,7 +289,7 @@ export default function AdminOperationsDashboard() {
         items: [
           {
             id: 'FULFILMENT_APPROVAL',
-            label: 'Payment & Fulfilment Approval',
+            label: 'Demo Ops · Payment & Fulfilment Approval',
             visible: canManageDeliveries,
             testId: 'admin-fulfilment-approval-tab',
             Icon: ShieldCheck,

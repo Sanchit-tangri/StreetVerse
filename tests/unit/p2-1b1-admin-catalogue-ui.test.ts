@@ -19,7 +19,8 @@ import {
   buildAttributesPayloadFromDraft,
   createAttributeDraft,
   GROCERY_CATEGORY_OPTIONS,
-  GROCERY_CATEGORY_RULES
+  GROCERY_CATEGORY_RULES,
+  validateCatalogueImageUrlClient
 } from '../../apps/seller-web/src/utils/catalogueConstants';
 
 interface TestResult {
@@ -221,7 +222,7 @@ export async function runPhase21b1AdminCatalogueUiTests(): Promise<TestResult[]>
     '3. Product creation, attribute alignment, backend validation errors, editing, and soft archival behave cleanly',
     async () => {
       // Attribute metadata matches backend catalogueValidation rules
-      assert.strictEqual(GROCERY_CATEGORY_OPTIONS.length, 8);
+      assert.strictEqual(GROCERY_CATEGORY_OPTIONS.length, 6);
       assert.deepStrictEqual(GROCERY_CATEGORY_RULES.BEVERAGES.units, ['ML', 'L', 'BOX']);
       assert.strictEqual(GROCERY_CATEGORY_RULES.HOUSEHOLD.optionalAttribute.key, 'packSize');
 
@@ -248,7 +249,7 @@ export async function runPhase21b1AdminCatalogueUiTests(): Promise<TestResult[]>
         assert.deepStrictEqual(milkBuilt.attributes, { unit: 'ML', quantity: 500, vegetarian: true });
       }
 
-      const boxBuilt = buildAttributesPayloadFromDraft('SNACKS', {
+      const boxBuilt = buildAttributesPayloadFromDraft('GROCERY', {
         unit: 'BOX',
         quantity: '1',
         itemsPerBox: '10',
@@ -260,6 +261,12 @@ export async function runPhase21b1AdminCatalogueUiTests(): Promise<TestResult[]>
       if (boxBuilt.ok) {
         assert.deepStrictEqual(boxBuilt.attributes, { unit: 'BOX', quantity: 1, itemsPerBox: 10 });
       }
+      assert.strictEqual(
+        GROCERY_CATEGORY_OPTIONS.some((o) => o.value === 'FRESH_PRODUCE' || o.value === 'SNACKS'),
+        false
+      );
+      assert.strictEqual(validateCatalogueImageUrlClient('https://cdn.streetverse.example/a.png').ok, true);
+      assert.strictEqual(validateCatalogueImageUrlClient('http://cdn.streetverse.example/a.png').ok, false);
 
       // Creation transmits POST and surfaces 400 INVALID_CATALOGUE_ATTRIBUTES cleanly
       const createErr = await createAdminCatalogueProduct({

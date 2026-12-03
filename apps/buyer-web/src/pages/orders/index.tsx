@@ -16,6 +16,7 @@ import {
 } from '../../utils/buyerCartOrders';
 import { readSelectedBuyerLocation } from '../../utils/buyerLocation';
 import { AuthenticatedBuyerUser } from '../../utils/buyerSession';
+import { connectDiscoverySocket } from '../../utils/discoveryRealtime';
 
 const ORDERS_PAGE_LIMIT = 10;
 
@@ -88,6 +89,17 @@ export default function BuyerOrdersPage() {
       void router.replace('/login?workspace=buyer&returnTo=%2Forders&reason=auth_required');
     }
   }, [sessionResolved, buyerUser, buyerToken, statusFilter, offset, loadOrders, router]);
+
+  useEffect(() => {
+    if (!buyerToken) return;
+    const handle = connectDiscoverySocket({
+      token: buyerToken,
+      onOrderUpdate: () => {
+        void loadOrders(buyerToken);
+      }
+    });
+    return () => handle.disconnect();
+  }, [buyerToken, loadOrders]);
 
   const handleUserHydrated = useCallback(
     (user: AuthenticatedBuyerUser | null, token: string | null) => {
@@ -220,7 +232,8 @@ export default function BuyerOrdersPage() {
               const paymentMeta = formatPaymentStatusMeta(
                 ord.paymentStatus,
                 ord.paymentMethod,
-                ord.isDemoPaymentApproved
+                ord.isDemoPaymentApproved,
+                ord.effectiveDemoPaymentMethod
               );
               const fulfilmentLabel = formatFulfilmentOptionLabel(ord.fulfilmentOption);
               return (

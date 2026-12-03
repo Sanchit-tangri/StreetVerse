@@ -15,11 +15,13 @@ import {
   formatAttributesSummary,
   getCatalogueStatusMeta,
   getGroceryCategoryLabel,
-  GROCERY_CATEGORY_OPTIONS
+  GROCERY_CATEGORY_OPTIONS,
+  validateCatalogueImageUrlClient
 } from '../../utils/catalogueConstants';
 import { AdminCatalogueAttributesFields } from './AdminCatalogueAttributesFields';
 import { AdminCatalogueProductDetailDrawer } from './AdminCatalogueProductDetailDrawer';
 import { AdminCatalogueMergeModal } from './AdminCatalogueMergeModal';
+import { ProductImageWithFallback } from '../grocery/ProductImageWithFallback';
 
 export interface AdminCatalogueTabProps {
   apiUrl: string;
@@ -71,6 +73,7 @@ export const AdminCatalogueTab: React.FC<AdminCatalogueTabProps> = ({
   const [createDescription, setCreateDescription] = useState('');
   const [createCategory, setCreateCategory] = useState('GROCERY');
   const [createBarcode, setCreateBarcode] = useState('');
+  const [createImageUrl, setCreateImageUrl] = useState('');
   const [createAttrDraft, setCreateAttrDraft] = useState<AttributeDraftState>(() =>
     createAttributeDraft('GROCERY')
   );
@@ -128,6 +131,7 @@ export const AdminCatalogueTab: React.FC<AdminCatalogueTabProps> = ({
     setCreateDescription('');
     setCreateCategory('GROCERY');
     setCreateBarcode('');
+    setCreateImageUrl('');
     setCreateAttrDraft(createAttributeDraft('GROCERY'));
     setCreateError(null);
     setShowCreateModal(true);
@@ -140,6 +144,12 @@ export const AdminCatalogueTab: React.FC<AdminCatalogueTabProps> = ({
 
     if (!createName.trim()) {
       setCreateError('Product name is required.');
+      return;
+    }
+
+    const imgCheck = validateCatalogueImageUrlClient(createImageUrl);
+    if (!imgCheck.ok) {
+      setCreateError(imgCheck.error);
       return;
     }
 
@@ -159,6 +169,7 @@ export const AdminCatalogueTab: React.FC<AdminCatalogueTabProps> = ({
       description: createDescription,
       category: createCategory,
       barcode: createBarcode,
+      imageUrl: imgCheck.value,
       attributes: built.attributes
     });
     setCreating(false);
@@ -380,12 +391,24 @@ export const AdminCatalogueTab: React.FC<AdminCatalogueTabProps> = ({
                   return (
                     <tr key={p.id} className="hover:bg-surface-container-low/60">
                       <td className="py-3 px-3">
-                        <div className="font-bold text-on-surface">{p.name}</div>
-                        <div className="text-[11px] text-on-surface-variant">
-                          {p.brand ? `Brand: ${p.brand}` : 'No brand'}
-                          {p.barcode ? ` • Barcode: ${p.barcode}` : ''}
+                        <div className="flex items-center gap-2.5">
+                          <div className="w-10 h-10 rounded-lg bg-surface-container-low border border-surface-container flex items-center justify-center overflow-hidden shrink-0">
+                            <ProductImageWithFallback
+                              src={p.image_url}
+                              alt={p.name}
+                              fallbackIcon="shopping_basket"
+                              iconClassName="text-base"
+                            />
+                          </div>
+                          <div className="min-w-0">
+                            <div className="font-bold text-on-surface">{p.name}</div>
+                            <div className="text-[11px] text-on-surface-variant">
+                              {p.brand ? `Brand: ${p.brand}` : 'No brand'}
+                              {p.barcode ? ` • Barcode: ${p.barcode}` : ''}
+                            </div>
+                            <div className="text-[10px] font-mono text-outline">{p.id}</div>
+                          </div>
                         </div>
-                        <div className="text-[10px] font-mono text-outline">{p.id}</div>
                       </td>
                       <td className="py-3 px-3 whitespace-nowrap">
                         <span className="px-2 py-0.5 rounded-full bg-surface-container text-[11px] font-semibold">
@@ -559,6 +582,35 @@ export const AdminCatalogueTab: React.FC<AdminCatalogueTabProps> = ({
                     className="bg-surface-container-low border border-surface-container rounded-lg px-2.5 py-2 text-xs font-mono"
                   />
                 </div>
+              </div>
+
+              <div className="flex flex-col gap-1">
+                <label htmlFor="create-prod-image-url" className="text-[11px] font-bold">
+                  Product Image URL (HTTPS, optional)
+                </label>
+                <div className="flex items-center gap-3">
+                  <div className="w-12 h-12 rounded-xl bg-surface-container-low border border-surface-container flex items-center justify-center overflow-hidden shrink-0">
+                    <ProductImageWithFallback
+                      src={createImageUrl.trim().startsWith('https://') ? createImageUrl.trim() : null}
+                      alt={createName || 'Product preview'}
+                      fallbackIcon="image"
+                      iconClassName="text-lg"
+                    />
+                  </div>
+                  <input
+                    id="create-prod-image-url"
+                    data-testid="create-prod-image-url"
+                    type="url"
+                    maxLength={1000}
+                    value={createImageUrl}
+                    onChange={(e) => setCreateImageUrl(e.target.value)}
+                    placeholder="https://cdn.example.com/products/amul-milk.png"
+                    className="flex-1 bg-surface-container-low border border-surface-container rounded-lg px-2.5 py-2 text-xs font-mono"
+                  />
+                </div>
+                <span className="text-[10px] text-on-surface-variant">
+                  Only secure <code className="font-mono">https://</code> URLs are accepted. Listings without merchant images use this image as fallback.
+                </span>
               </div>
 
               <div className="flex flex-col gap-1">

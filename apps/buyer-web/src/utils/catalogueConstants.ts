@@ -25,10 +25,8 @@ export interface GroceryCategoryRule {
 export const GROCERY_CATEGORY_OPTIONS: ReadonlyArray<GroceryCategoryOption> = [
   { value: 'GROCERY', label: 'Grocery & Staples' },
   { value: 'BEVERAGES', label: 'Beverages' },
-  { value: 'SNACKS', label: 'Snacks & Confectionery' },
   { value: 'PANTRY', label: 'Pantry & Cooking' },
   { value: 'DAIRY', label: 'Dairy & Refrigerated' },
-  { value: 'FRESH_PRODUCE', label: 'Fresh Produce' },
   { value: 'HOUSEHOLD', label: 'Household Care' },
   { value: 'PERSONAL_CARE', label: 'Personal Care' }
 ];
@@ -42,10 +40,6 @@ export const GROCERY_CATEGORY_RULES: Record<string, GroceryCategoryRule> = {
     units: ['ML', 'L', 'BOX'],
     optionalAttribute: { key: 'flavour', label: 'Flavour', type: 'string', placeholder: 'e.g. Mango, Lemon', hint: 'Optional flavour descriptor.' }
   },
-  SNACKS: {
-    units: ['PCS', 'G', 'KG', 'BOX'],
-    optionalAttribute: { key: 'vegetarian', label: 'Vegetarian', type: 'boolean', hint: 'Optional dietary indicator.' }
-  },
   PANTRY: {
     units: ['G', 'KG', 'ML', 'L', 'BOX'],
     optionalAttribute: { key: 'vegetarian', label: 'Vegetarian', type: 'boolean', hint: 'Optional dietary indicator.' }
@@ -53,10 +47,6 @@ export const GROCERY_CATEGORY_RULES: Record<string, GroceryCategoryRule> = {
   DAIRY: {
     units: ['G', 'KG', 'ML', 'L', 'BOX'],
     optionalAttribute: { key: 'vegetarian', label: 'Vegetarian', type: 'boolean', hint: 'Optional dietary indicator.' }
-  },
-  FRESH_PRODUCE: {
-    units: ['PCS', 'G', 'KG', 'BOX'],
-    optionalAttribute: { key: 'organic', label: 'Organic', type: 'boolean', hint: 'Optional organic certification flag.' }
   },
   HOUSEHOLD: {
     units: ['PCS', 'ML', 'L', 'BOX'],
@@ -67,6 +57,31 @@ export const GROCERY_CATEGORY_RULES: Record<string, GroceryCategoryRule> = {
     optionalAttribute: { key: 'skinType', label: 'Skin Type', type: 'string', placeholder: 'e.g. dry, oily, sensitive', hint: 'Optional skin type suitability.' }
   }
 };
+
+export function validateCatalogueImageUrlClient(
+  raw: string | null | undefined
+): { ok: true; value: string | null } | { ok: false; error: string } {
+  if (!raw || !raw.trim()) return { ok: true, value: null };
+  const trimmed = raw.trim();
+  if (trimmed.length > 1000) {
+    return { ok: false, error: 'Image URL must not exceed 1000 characters.' };
+  }
+  if (/\s/.test(trimmed)) {
+    return { ok: false, error: 'Image URL must not contain spaces.' };
+  }
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== 'https:' || !parsed.hostname) {
+      return { ok: false, error: 'Image URL must start with https:// and a valid domain.' };
+    }
+    if (parsed.username || parsed.password) {
+      return { ok: false, error: 'Image URL must not include embedded credentials.' };
+    }
+    return { ok: true, value: trimmed };
+  } catch {
+    return { ok: false, error: 'Image URL must be a valid https:// URL.' };
+  }
+}
 
 export interface AttributeDraftState {
   unit: string;

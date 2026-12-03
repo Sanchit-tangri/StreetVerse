@@ -883,9 +883,19 @@ export default function BuyerGroceryHomePage() {
                 const variantCount = Array.isArray(product.variants) ? product.variants.length : 0;
                 const firstVariantLabel =
                   variantCount > 0 ? product.variants[0]?.name : null;
-                const matchedSampleImg = stores
+                const matchedSample = stores
                   .flatMap((s) => s.sample_listings || [])
-                  .find((l) => l.catalogue_product_id === product.id && l.images?.[0])?.images?.[0] ?? null;
+                  .find(
+                    (l) =>
+                      l.catalogue_product_id === product.id &&
+                      (l.images?.[0] || l.product_images?.[0] || l.global_image_url)
+                  );
+                const matchedSampleImg =
+                  product.image_url ||
+                  matchedSample?.images?.[0] ||
+                  matchedSample?.product_images?.[0] ||
+                  matchedSample?.global_image_url ||
+                  null;
                 return (
                   <article
                     key={product.id}

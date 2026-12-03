@@ -1,8 +1,22 @@
 import { AdminApiResult, requestAdminJson } from './adminSession';
+import type { AdminDelivery } from './adminDeliveries';
 
 export type FulfilmentOption = 'PRIORITY_DELIVERY' | 'ECO_DELIVERY' | 'STORE_PICKUP';
 export type FulfilmentApprovalStatus = 'NOT_APPLICABLE' | 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED';
-export type AdminFulfilmentSection = 'AWAITING_PAYMENT' | 'PENDING_APPROVAL' | 'APPROVED' | 'REJECTED' | 'ALL';
+export type AdminFulfilmentSection =
+  | 'ALL'
+  | 'PENDING_SELLER'
+  | 'AWAITING_PAYMENT'
+  | 'PENDING_APPROVAL'
+  | 'APPROVED'
+  | 'REJECTED'
+  | 'CANCELLED';
+export type DemoPaymentMethod = 'DEMO_CASH' | 'DEMO_UPI';
+export type DemoPaymentEventType =
+  | 'DEMO_CASH_COLLECTED'
+  | 'DEMO_UPI_CONFIRMED'
+  | 'DEMO_PAYMENT_REVERSED'
+  | 'DEMO_PAYMENT_REJECTED';
 export type FulfilmentStage =
   | 'PLACED'
   | 'AWAITING_PAYMENT'
@@ -48,6 +62,46 @@ export interface AdminFulfilmentAuditRecord {
   newStage: string;
   previousApprovalStatus: string | null;
   newApprovalStatus: string | null;
+  actorType: string;
+  reason: string | null;
+  createdAt: string;
+}
+
+export interface AdminDemoPaymentEventRecord {
+  id: string;
+  orderId: string;
+  eventType: DemoPaymentEventType;
+  demoPaymentMethod: DemoPaymentMethod;
+  amountMinor: number;
+  currency: string;
+  previousDemoStatus: string;
+  newDemoStatus: string;
+  isDemo: true;
+  recordedByAdminId: string;
+  recordedByEmail: string | null;
+  recordedByName: string | null;
+  reason: string;
+  createdAt: string;
+}
+
+export interface AdminPaymentAttemptRecord {
+  id: string;
+  provider: string;
+  providerEnv: string | null;
+  paymentMethod: string;
+  status: string;
+  amountMinor: number;
+  currency: string;
+  razorpayOrderId: string | null;
+  razorpayPaymentId: string | null;
+  isRealProviderRecord: true;
+  createdAt: string;
+}
+
+export interface AdminDeliveryEventRecord {
+  id: string;
+  previousStatus: string | null;
+  newStatus: string;
   actorType: string;
   reason: string | null;
   createdAt: string;
@@ -115,9 +169,16 @@ export interface AdminFulfilmentOrder {
   canApprove: boolean;
   approveBlockedReason: string | null;
   isDemoPaymentApproved?: boolean;
+  effectiveDemoPaymentStatus?: 'NONE' | DemoPaymentEventType;
+  effectiveDemoPaymentMethod?: DemoPaymentMethod | null;
+  demoPaymentAmountMinor?: number | null;
+  demoPaymentReason?: string | null;
+  demoPaymentRecordedAt?: string | null;
+  demoPaymentRecordedByEmail?: string | null;
   demoPaymentApproval?: {
     id: string;
     approvalMode: 'DEMO_MANUAL';
+    demoPaymentMethod?: DemoPaymentMethod;
     isDemo: true;
     status: 'APPROVED';
     approvedByAdminId: string;
@@ -129,26 +190,57 @@ export interface AdminFulfilmentOrder {
   } | null;
   canApproveDemoPayment?: boolean;
   demoPaymentBlockedReason?: string | null;
+  canConfirmDemoCash?: boolean;
+  demoCashBlockedReason?: string | null;
+  canConfirmDemoUpi?: boolean;
+  demoUpiBlockedReason?: string | null;
+  canReverseDemoPayment?: boolean;
+  reverseDemoPaymentBlockedReason?: string | null;
+  canRejectDemoPayment?: boolean;
+  rejectDemoPaymentBlockedReason?: string | null;
+  canInitiateDelivery?: boolean;
+  initiateDeliveryBlockedReason?: string | null;
+  canCancelOrder?: boolean;
+  cancelOrderBlockedReason?: string | null;
   placedAt: string;
   updatedAt: string;
 }
 
 export interface AdminFulfilmentOrderDetail extends AdminFulfilmentOrder {
   addressSnapshot: {
-    line1: string | null;
-    city: string | null;
-    pincode: string | null;
-    landmark: string | null;
+    line1?: string | null;
+    city?: string | null;
+    pincode?: string | null;
+    landmark?: string | null;
+    [key: string]: unknown;
   } | null;
+  demoPaymentEvents?: AdminDemoPaymentEventRecord[];
+  paymentAttempts?: AdminPaymentAttemptRecord[];
+  deliveryEvents?: AdminDeliveryEventRecord[];
   refunds: AdminFulfilmentRefundRecord[];
   auditLogs: AdminFulfilmentAuditRecord[];
 }
 
+export interface AdminFulfilmentQueueStoreOption {
+  storeId: string;
+  storeName: string;
+}
+
 export interface AdminFulfilmentQueueSummary {
+  totalOrdersCount: number;
+  awaitingSellerAcceptanceCount: number;
   awaitingPaymentCount: number;
+  demoCashCollectedCount: number;
+  demoUpiConfirmedCount: number;
   pendingApprovalCount: number;
   approvedCount: number;
+  packingCount: number;
+  awaitingPickupCount: number;
+  outForDeliveryCount: number;
+  deliveredCount: number;
   rejectedCount: number;
+  cancelledCount: number;
+  deliveryExceptionCount: number;
   storePickupReadyCount: number;
   storePickupCollectedCount: number;
   lateCaptureCount: number;
@@ -221,6 +313,10 @@ export function fetchAdminFulfilmentQueue(params: {
   approvalStatus?: string;
   fulfilmentOption?: string;
   fulfilmentStage?: string;
+  paymentMethod?: string;
+  storeId?: string;
+  dateFrom?: string;
+  dateTo?: string;
   q?: string;
   limit?: number;
   offset?: number;
@@ -229,6 +325,7 @@ export function fetchAdminFulfilmentQueue(params: {
     orders: AdminFulfilmentOrder[];
     total: number;
     demoPaymentModeEnabled?: boolean;
+    storesList?: AdminFulfilmentQueueStoreOption[];
     summary: AdminFulfilmentQueueSummary;
   }>
 > {
@@ -240,6 +337,10 @@ export function fetchAdminFulfilmentQueue(params: {
       approvalStatus: params.approvalStatus,
       fulfilmentOption: params.fulfilmentOption,
       fulfilmentStage: params.fulfilmentStage,
+      paymentMethod: params.paymentMethod && params.paymentMethod !== 'ALL' ? params.paymentMethod : undefined,
+      storeId: params.storeId,
+      dateFrom: params.dateFrom,
+      dateTo: params.dateTo,
       q: params.q?.trim(),
       limit: params.limit,
       offset: params.offset
@@ -266,18 +367,194 @@ export function approveAdminDemoOrderPayment(params: {
   token: string | null | undefined;
   orderId: string;
   reason: string;
+  demoPaymentMethod?: DemoPaymentMethod;
+  amountMinor?: number;
 }): Promise<
   AdminApiResult<{
     order: AdminFulfilmentOrder;
     changed: boolean;
     isDemo: true;
     approvalMode: 'DEMO_MANUAL';
+    demoPaymentMethod?: DemoPaymentMethod;
   }>
 > {
   return requestAdminJson({
     apiUrl: params.apiUrl,
     token: params.token,
     path: `/api/v1/admin/fulfilment/orders/${encodeURIComponent(params.orderId)}/demo-payment-approve`,
+    method: 'POST',
+    body: {
+      reason: params.reason,
+      ...(params.demoPaymentMethod ? { demoPaymentMethod: params.demoPaymentMethod } : {}),
+      ...(params.amountMinor !== undefined ? { amountMinor: params.amountMinor } : {})
+    }
+  });
+}
+
+export function recordAdminDemoCashPayment(params: {
+  apiUrl?: string;
+  token: string | null | undefined;
+  orderId: string;
+  reason: string;
+  amountMinor?: number;
+}): Promise<
+  AdminApiResult<{
+    order: AdminFulfilmentOrder;
+    event?: AdminDemoPaymentEventRecord;
+    changed: boolean;
+    isDemo: true;
+    demoPaymentMethod: 'DEMO_CASH';
+  }>
+> {
+  return requestAdminJson({
+    apiUrl: params.apiUrl,
+    token: params.token,
+    path: `/api/v1/admin/fulfilment/orders/${encodeURIComponent(params.orderId)}/demo-payment-cash`,
+    method: 'POST',
+    body: {
+      reason: params.reason,
+      ...(params.amountMinor !== undefined ? { amountMinor: params.amountMinor } : {})
+    }
+  });
+}
+
+export function recordAdminDemoUpiPayment(params: {
+  apiUrl?: string;
+  token: string | null | undefined;
+  orderId: string;
+  reason: string;
+  amountMinor?: number;
+}): Promise<
+  AdminApiResult<{
+    order: AdminFulfilmentOrder;
+    event?: AdminDemoPaymentEventRecord;
+    changed: boolean;
+    isDemo: true;
+    demoPaymentMethod: 'DEMO_UPI';
+  }>
+> {
+  return requestAdminJson({
+    apiUrl: params.apiUrl,
+    token: params.token,
+    path: `/api/v1/admin/fulfilment/orders/${encodeURIComponent(params.orderId)}/demo-payment-upi`,
+    method: 'POST',
+    body: {
+      reason: params.reason,
+      ...(params.amountMinor !== undefined ? { amountMinor: params.amountMinor } : {})
+    }
+  });
+}
+
+export function reverseAdminDemoOrderPayment(params: {
+  apiUrl?: string;
+  token: string | null | undefined;
+  orderId: string;
+  reason: string;
+}): Promise<
+  AdminApiResult<{
+    order: AdminFulfilmentOrder;
+    event?: AdminDemoPaymentEventRecord;
+    changed: boolean;
+    isDemo: true;
+  }>
+> {
+  return requestAdminJson({
+    apiUrl: params.apiUrl,
+    token: params.token,
+    path: `/api/v1/admin/fulfilment/orders/${encodeURIComponent(params.orderId)}/demo-payment-reverse`,
+    method: 'POST',
+    body: { reason: params.reason }
+  });
+}
+
+export function rejectAdminDemoOrderPayment(params: {
+  apiUrl?: string;
+  token: string | null | undefined;
+  orderId: string;
+  reason: string;
+}): Promise<
+  AdminApiResult<{
+    order: AdminFulfilmentOrder;
+    event?: AdminDemoPaymentEventRecord;
+    changed: boolean;
+    isDemo: true;
+  }>
+> {
+  return requestAdminJson({
+    apiUrl: params.apiUrl,
+    token: params.token,
+    path: `/api/v1/admin/fulfilment/orders/${encodeURIComponent(params.orderId)}/demo-payment-reject`,
+    method: 'POST',
+    body: { reason: params.reason }
+  });
+}
+
+export function initiateAdminDemoDelivery(params: {
+  apiUrl?: string;
+  token: string | null | undefined;
+  orderId: string;
+  reason?: string;
+  note?: string;
+}): Promise<
+  AdminApiResult<{
+    delivery: AdminDelivery;
+    orderStage: FulfilmentStage;
+    created: boolean;
+    simulationEnabled: boolean;
+  }>
+> {
+  return requestAdminJson({
+    apiUrl: params.apiUrl,
+    token: params.token,
+    path: `/api/v1/admin/fulfilment/orders/${encodeURIComponent(params.orderId)}/initiate-delivery`,
+    method: 'POST',
+    body: {
+      ...(params.reason ? { reason: params.reason } : {}),
+      ...(params.note ? { note: params.note } : {})
+    }
+  });
+}
+
+export function markAdminStorePickupReady(params: {
+  apiUrl?: string;
+  token: string | null | undefined;
+  orderId: string;
+  note?: string;
+}): Promise<AdminApiResult<{ order: AdminFulfilmentOrder; changed: boolean }>> {
+  return requestAdminJson({
+    apiUrl: params.apiUrl,
+    token: params.token,
+    path: `/api/v1/admin/fulfilment/orders/${encodeURIComponent(params.orderId)}/pickup-ready`,
+    method: 'POST',
+    body: params.note ? { note: params.note } : {}
+  });
+}
+
+export function confirmAdminStorePickupCollection(params: {
+  apiUrl?: string;
+  token: string | null | undefined;
+  orderId: string;
+  note?: string;
+}): Promise<AdminApiResult<{ order: AdminFulfilmentOrder; changed: boolean }>> {
+  return requestAdminJson({
+    apiUrl: params.apiUrl,
+    token: params.token,
+    path: `/api/v1/admin/fulfilment/orders/${encodeURIComponent(params.orderId)}/confirm-collection`,
+    method: 'POST',
+    body: params.note ? { note: params.note } : {}
+  });
+}
+
+export function cancelAdminDemoOrder(params: {
+  apiUrl?: string;
+  token: string | null | undefined;
+  orderId: string;
+  reason: string;
+}): Promise<AdminApiResult<{ order: AdminFulfilmentOrder; changed: boolean }>> {
+  return requestAdminJson({
+    apiUrl: params.apiUrl,
+    token: params.token,
+    path: `/api/v1/admin/fulfilment/orders/${encodeURIComponent(params.orderId)}/cancel`,
     method: 'POST',
     body: { reason: params.reason }
   });

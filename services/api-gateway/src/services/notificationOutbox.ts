@@ -339,6 +339,43 @@ export function renderOwnerNotificationContent(event: ClaimedOutboxEvent): Rende
       break;
     }
 
+    case 'DEMO_CASH_COLLECTED': {
+      const orderId = typeof payload.orderId === 'string' ? payload.orderId : '';
+      const optionLabel = scrubSensitiveNotificationText(payload.fulfilmentOptionLabel || payload.fulfilmentOption, 40) || 'order';
+      if (event.recipientRole === 'OWNER') {
+        title = `Demo Cash Collected (Awaiting Admin Fulfilment Approval) — ${storeName}`;
+        message = `Admin recorded a demonstration-only Cash collection for order${orderId ? ` (${orderId.slice(0, 8)})` : ''} (${optionLabel}) at "${storeName}". No real payment gateway transaction was created; packing unlocks after Admin approves fulfilment.`;
+      } else {
+        title = `Demo Cash Collected — ${storeName}`;
+        message = `Admin recorded a demonstration-only Cash payment confirmation for your order${orderId ? ` (${orderId.slice(0, 8)})` : ''} (${optionLabel}) at "${storeName}". This is a simulated demo confirmation now awaiting Admin fulfilment approval.`;
+      }
+      break;
+    }
+
+    case 'DEMO_PAYMENT_REVERSED': {
+      const orderId = typeof payload.orderId === 'string' ? payload.orderId : '';
+      if (event.recipientRole === 'OWNER') {
+        title = `Demo Payment Reversed — ${storeName}`;
+        message = `Admin reversed the demonstration payment record for order${orderId ? ` (${orderId.slice(0, 8)})` : ''} at "${storeName}".${reason ? ` Reason: ${reason}` : ''} The order returned to awaiting demo payment confirmation.`;
+      } else {
+        title = `Demo Payment Reversed — ${storeName}`;
+        message = `Admin reversed the demonstration payment record for your order${orderId ? ` (${orderId.slice(0, 8)})` : ''} at "${storeName}".${reason ? ` Reason: ${reason}` : ''} No real money was charged or refunded.`;
+      }
+      break;
+    }
+
+    case 'DEMO_PAYMENT_REJECTED': {
+      const orderId = typeof payload.orderId === 'string' ? payload.orderId : '';
+      if (event.recipientRole === 'OWNER') {
+        title = `Demo Payment Rejected — ${storeName}`;
+        message = `Admin rejected the demonstration payment for order${orderId ? ` (${orderId.slice(0, 8)})` : ''} at "${storeName}".${reason ? ` Reason: ${reason}` : ''} Reserved stock has been released back online.`;
+      } else {
+        title = `Demo Payment Rejected — ${storeName}`;
+        message = `Admin rejected the demonstration payment for your order${orderId ? ` (${orderId.slice(0, 8)})` : ''} at "${storeName}".${reason ? ` Reason: ${reason}` : ''} No real payment was charged.`;
+      }
+      break;
+    }
+
     case 'ORDER_FULFILMENT_APPROVED': {
       const orderId = typeof payload.orderId === 'string' ? payload.orderId : '';
       const optionLabel = scrubSensitiveNotificationText(payload.fulfilmentOptionLabel || payload.fulfilmentOption, 40) || 'Fulfilment';

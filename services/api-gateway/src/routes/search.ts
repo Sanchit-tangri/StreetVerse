@@ -106,25 +106,6 @@ export function createSearchRouter(
          WHERE m.is_open = true
            AND (i.item_name ILIKE $3 OR i.category ILIKE $3 OR m.business_name ILIKE $3)
 
-         UNION ALL
-
-         SELECT
-            s.id AS item_id,
-            s.service_name AS item_name,
-            'SALON & SPA' AS category,
-            s.price::float,
-            1 AS stock_quantity,
-            (s.status = 'AVAILABLE') AS is_available,
-            m.id AS merchant_id,
-            m.business_name,
-            round(earth_distance(ll_to_earth(m.latitude::float8, m.longitude::float8), ll_to_earth($1, $2))::numeric, 1)::float AS distance_meters,
-            0.95 AS relevance_score
-         FROM service_slots s
-         JOIN merchants m ON s.merchant_id = m.id
-         WHERE m.is_open = true
-           AND s.status = 'AVAILABLE'
-           AND (s.service_name ILIKE $3 OR m.business_name ILIKE $3 OR m.category ILIKE $3)
-
          ORDER BY relevance_score DESC, distance_meters ASC
          LIMIT $4;`,
         [Number(latitude), Number(longitude), pattern, safeLimit]

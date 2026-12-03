@@ -3,7 +3,7 @@ import { StrictPgPool, withPgTransaction } from '../db/postgres';
 import { GatewayConfig } from '../config/env';
 import { sanitizeErrorForLog } from '../utils/infraErrors';
 import { releaseOrderReservations } from './orders';
-import { appendOrderFulfilmentAudit } from './fulfilment';
+import { appendOrderFulfilmentAudit, hasActiveDemoPaymentRecord } from './fulfilment';
 
 export interface ExpiryBatchResult {
   remindersSentCount: number;
@@ -93,9 +93,21 @@ export async function processOrderPaymentExpiryBatch(
          AND o.payment_method = 'UPI'
          AND o.payment_status = 'PENDING'
          AND o.payment_due_at IS NOT NULL
-         AND NOT EXISTS (
-           SELECT 1 FROM demo_order_payment_approvals dpa
-           WHERE dpa.order_id = o.id AND dpa.is_demo = true AND dpa.status = 'APPROVED'
+         AND NOT (
+           COALESCE((
+             SELECT e.new_demo_status IN ('DEMO_CASH_COLLECTED', 'DEMO_UPI_CONFIRMED')
+             FROM demo_order_payment_events e
+             WHERE e.order_id = o.id AND e.is_demo = true
+             ORDER BY e.created_at DESC, e.id DESC
+             LIMIT 1
+           ), false)
+           OR (
+             NOT EXISTS (SELECT 1 FROM demo_order_payment_events e2 WHERE e2.order_id = o.id AND e2.is_demo = true)
+             AND EXISTS (
+               SELECT 1 FROM demo_order_payment_approvals dpa
+               WHERE dpa.order_id = o.id AND dpa.is_demo = true AND dpa.status = 'APPROVED'
+             )
+           )
          )
          AND o.payment_expired_at IS NULL
          AND o.payment_reminder_sent_at IS NULL
@@ -164,9 +176,21 @@ export async function processOrderPaymentExpiryBatch(
            AND o.payment_status = 'PENDING'
            AND o.payment_due_at IS NOT NULL
            AND o.payment_due_at <= $1::timestamptz
-           AND NOT EXISTS (
-             SELECT 1 FROM demo_order_payment_approvals dpa
-             WHERE dpa.order_id = o.id AND dpa.is_demo = true AND dpa.status = 'APPROVED'
+           AND NOT (
+             COALESCE((
+               SELECT e.new_demo_status IN ('DEMO_CASH_COLLECTED', 'DEMO_UPI_CONFIRMED')
+               FROM demo_order_payment_events e
+               WHERE e.order_id = o.id AND e.is_demo = true
+               ORDER BY e.created_at DESC, e.id DESC
+               LIMIT 1
+             ), false)
+             OR (
+               NOT EXISTS (SELECT 1 FROM demo_order_payment_events e2 WHERE e2.order_id = o.id AND e2.is_demo = true)
+               AND EXISTS (
+                 SELECT 1 FROM demo_order_payment_approvals dpa
+                 WHERE dpa.order_id = o.id AND dpa.is_demo = true AND dpa.status = 'APPROVED'
+               )
+             )
            )
            AND (
              o.expiry_locked_by IS NULL
@@ -223,21 +247,16 @@ export async function processOrderPaymentExpiryBatch(
            LIMIT 1`,
           [orderId]
         );
-        const demoRes = await client.query(
-          `SELECT id FROM demo_order_payment_approvals
-           WHERE order_id = $1 AND approval_mode = 'DEMO_MANUAL' AND is_demo = true AND status = 'APPROVED'
-           LIMIT 1`,
-          [orderId]
-        );
+        const hasDemoActive = await hasActiveDemoPaymentRecord(client, orderId);
         if (
           o.status !== 'ACCEPTED' ||
           o.payment_method !== 'UPI' ||
           o.payment_status === 'COMPLETED' ||
           capRes.rows.length > 0 ||
-          demoRes.rows.length > 0
+          hasDemoActive
         ) {
           await clearLease();
-          return o.payment_status === 'COMPLETED' || capRes.rows.length > 0 || demoRes.rows.length > 0
+          return o.payment_status === 'COMPLETED' || capRes.rows.length > 0 || hasDemoActive
             ? ('skipped_paid' as const)
             : ('noop' as const);
         }

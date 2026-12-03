@@ -314,7 +314,8 @@ async function main() {
       orderPaymentExpiryMinutes: 15,
       orderPaymentReminderMinutes: 5,
       deliverySimulationEnabled: true,
-      demoManualPaymentApprovalEnabled: true
+      demoManualPaymentApprovalEnabled: true,
+      capstoneDemoMode: true
     };
 
     const server = await startGatewayServer(config, {
@@ -682,7 +683,117 @@ async function main() {
       await amarPage.getByText('Storefront not yet active').first().waitFor({ timeout: 15000 });
 
       await buyerPage.goto(`${buyerBaseUrl}/?q=Amar`, { waitUntil: 'domcontentloaded', timeout: 60000 });
-      await buyerPage.getByText(/No matching stores nearby/i).first().waitFor({ timeout: 25000 });
+      await buyerPage.getByText(/No matching stores nearby|No stores found within/i).first().waitFor({ timeout: 25000 });
+      assert.equal(await buyerPage.getByText('Amar General Store').count(), 0);
+    });
+
+    // -------------------------------------------------------------------------
+    // WORKSTREAM C E2E: Demo Cash Collected (COD) -> Fulfilment -> Admin Initiate & Advance Delivery
+    //                   + Global Catalogue HTTPS Image URL Create & Category Cleanup Verification
+    // -------------------------------------------------------------------------
+    await runCase('E2E C: Admin Demo Cash Collected -> Fulfilment -> Admin Delivery UI + Global Image URL & Category Cleanup', async () => {
+      // 1. Admin opens New Global Product modal, verifies FRESH_PRODUCE/SNACKS are absent, and creates product with HTTPS image_url
+      await adminPage.goto(`${sellerBaseUrl}/admin`, { waitUntil: 'domcontentloaded', timeout: 60000 });
+      await adminPage.getByRole('button', { name: /Global Catalogue/i }).click();
+      await adminPage.getByRole('button', { name: /New Global Product/i }).click();
+      await adminPage.locator('#create-prod-category').waitFor({ timeout: 15000 });
+      const categoryOptionValues = await adminPage.locator('#create-prod-category option').evaluateAll((opts) =>
+        opts.map((o) => (o as HTMLOptionElement).value)
+      );
+      assert.equal(categoryOptionValues.includes('FRESH_PRODUCE'), false, 'FRESH_PRODUCE must not appear in Admin category dropdown');
+      assert.equal(categoryOptionValues.includes('SNACKS'), false, 'SNACKS must not appear in Admin category dropdown');
+
+      await adminPage.locator('#create-prod-name').fill('Amul Taaza Toned Milk');
+      await adminPage.locator('#create-prod-category').selectOption('DAIRY');
+      await adminPage.locator('#create-prod-unit').selectOption('ML');
+      await adminPage.locator('#create-prod-quantity').fill('500');
+      await adminPage.getByTestId('create-prod-image-url').fill('https://cdn.streetverse.example/global/amul-milk.jpg');
+      await adminPage.getByRole('button', { name: 'Create Global Product' }).click();
+      await adminPage.getByText('Amul Taaza Toned Milk').first().waitFor({ timeout: 15000 });
+      await adminPage.screenshot({
+        path: path.join(ARTIFACT_DIR, 'p2-14-admin-global-catalogue-image-url.png'),
+        fullPage: true
+      });
+
+      // 2. Place a COD Priority Delivery order and Seller accepts it
+      await httpRequest({
+        port: apiPort,
+        method: 'PUT',
+        path: `/api/v1/buyer/stores/${storeId}/cart/items/${listingId}`,
+        headers: { Authorization: `Bearer ${buyerTok}` },
+        body: { quantity: 1 }
+      });
+      const codPlaced = await httpRequest({
+        port: apiPort,
+        method: 'POST',
+        path: `/api/v1/buyer/stores/${storeId}/orders`,
+        headers: { Authorization: `Bearer ${buyerTok}` },
+        body: {
+          paymentMethod: 'COD',
+          fulfilmentOption: 'PRIORITY_DELIVERY',
+          addressSnapshot: { line1: '21 Law College Rd, Pune', pincode: '411004' }
+        }
+      });
+      assert.equal(codPlaced.statusCode, 201);
+      const codOrderId = codPlaced.json.order.id as string;
+      await httpRequest({
+        port: apiPort,
+        method: 'POST',
+        path: `/api/v1/seller/stores/${storeId}/orders/${codOrderId}/accept`,
+        headers: { Authorization: `Bearer ${orderOwnerTok}` },
+        body: {}
+      });
+
+      // 3. Admin records Demo Cash Collected -> Approves Fulfilment -> Seller starts packing -> Admin initiates & delivers from Review Panel!
+      await adminPage.getByTestId('admin-fulfilment-approval-tab').click();
+      await adminPage.getByTestId('admin-demo-simulation-mode-badge').waitFor({ timeout: 15000 });
+      await adminPage.getByTestId('admin-fulfilment-section-AWAITING_PAYMENT').click();
+      await adminPage.getByTestId(`admin-review-order-${codOrderId}`).waitFor({ timeout: 25000 });
+      await adminPage.getByTestId(`admin-review-order-${codOrderId}`).click();
+      await adminPage.getByTestId(`admin-demo-cash-btn-${codOrderId}`).waitFor({ timeout: 15000 });
+      await adminPage.getByTestId(`admin-demo-cash-btn-${codOrderId}`).click();
+      await adminPage.getByTestId(`admin-demo-payment-reason-${codOrderId}`).fill('Demo cash collected for COD walkthrough');
+      await adminPage.getByTestId(`admin-demo-payment-confirm-${codOrderId}`).click();
+      await adminPage.getByTestId('review-demo-payment-evidence').waitFor({ timeout: 15000 });
+      assert.equal((await adminPage.getByTestId('review-payment-status').innerText()).trim(), 'PENDING');
+
+      // Approve fulfilment
+      await adminPage.getByTestId(`admin-approve-fulfilment-${codOrderId}`).click();
+      await adminPage.getByTestId(`admin-confirm-approve-${codOrderId}`).click();
+      await adminPage.getByText(/verified & approved for store packing/i).first().waitFor({ timeout: 15000 });
+
+      // Seller packs via API (simulating store owner clicking Start Packing) then Admin initiates & advances delivery via Admin UI
+      await httpRequest({
+        port: apiPort,
+        method: 'POST',
+        path: `/api/v1/seller/stores/${storeId}/orders/${codOrderId}/start-packing`,
+        headers: { Authorization: `Bearer ${orderOwnerTok}` },
+        body: {}
+      });
+      await adminPage.getByRole('button', { name: 'Refresh Order' }).click();
+      await adminPage.getByTestId(`admin-initiate-delivery-${codOrderId}`).waitFor({ timeout: 15000 });
+      await adminPage.getByTestId(`admin-initiate-delivery-${codOrderId}`).click();
+      await adminPage.getByTestId(`admin-delivery-pickup-${codOrderId}`).waitFor({ timeout: 15000 });
+      await adminPage.getByTestId(`admin-delivery-pickup-${codOrderId}`).click();
+      await adminPage.getByTestId(`admin-delivery-ofd-${codOrderId}`).waitFor({ timeout: 15000 });
+      await adminPage.getByTestId(`admin-delivery-ofd-${codOrderId}`).click();
+      await adminPage.getByTestId(`admin-delivery-deliver-${codOrderId}`).waitFor({ timeout: 15000 });
+      await adminPage.getByTestId(`admin-delivery-deliver-${codOrderId}`).click();
+      await adminPage.getByText(/DELIVERED/i).first().waitFor({ timeout: 15000 });
+      await adminPage.screenshot({
+        path: path.join(ARTIFACT_DIR, 'p2-14-admin-demo-ops-delivered.png'),
+        fullPage: true
+      });
+
+      // Buyer sees Demo Cash badge + DELIVERED + zero Salon/Turf copy on home page
+      await buyerPage.goto(`${buyerBaseUrl}/orders/${codOrderId}`, { waitUntil: 'domcontentloaded', timeout: 60000 });
+      await buyerPage.getByTestId('order-payment-demo-approved-section').waitFor({ timeout: 20000 });
+      await buyerPage.getByText(/DEMO CASH COLLECTED/i).first().waitFor({ timeout: 15000 });
+      await buyerPage.getByText(/Delivered \(Demo\)/i).first().waitFor({ timeout: 15000 });
+
+      await buyerPage.goto(`${buyerBaseUrl}/`, { waitUntil: 'domcontentloaded', timeout: 60000 });
+      const homeText = await buyerPage.locator('body').innerText();
+      assert.equal(/Fresh Produce|Snacks|Salon|Book Slot|Turf/i.test(homeText), false, 'Home page must not contain deprecated categories/services');
     });
 
     assert.equal(pageErrors.length, 0, `Unexpected runtime pageerror(s): ${pageErrors.join(' | ')}`);

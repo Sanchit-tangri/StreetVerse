@@ -12,6 +12,7 @@ import {
   listAdminDeliveries
 } from '../services/deliveries';
 import { classifyHttpError } from '../utils/infraErrors';
+import { DiscoveryEventPublisher, NOOP_DISCOVERY_PUBLISHER } from '../realtime/discoverySocket';
 
 function handleDeliveryError(res: Response, err: unknown) {
   if (err instanceof DeliveryDomainError) {
@@ -39,7 +40,11 @@ function handleDeliveryError(res: Response, err: unknown) {
  * no rider is assigned, and no real delivery is booked. All actions require a live Admin
  * account with DELIVERY_SIMULATION_MANAGE and are audited in delivery_simulation_events.
  */
-export function createAdminDeliveryRouter(pool: StrictPgPool, config: GatewayConfig): Router {
+export function createAdminDeliveryRouter(
+  pool: StrictPgPool,
+  config: GatewayConfig,
+  discoveryPublisher: DiscoveryEventPublisher = NOOP_DISCOVERY_PUBLISHER
+): Router {
   const router = Router();
 
   router.use(requireAdminJwt(pool, config));
@@ -122,7 +127,23 @@ export function createAdminDeliveryRouter(pool: StrictPgPool, config: GatewayCon
         reason: body.reason,
         note: body.note
       });
-      return res.json({ success: true, ...result });
+      if (result.changed && result.delivery) {
+        discoveryPublisher.emitOrderUpdated(
+          { buyerId: result.buyerId, storeId: result.delivery.storeId },
+          {
+            orderId: result.delivery.orderId,
+            storeId: result.delivery.storeId,
+            action: `DELIVERY_${result.delivery.status}`,
+            deliveryStatus: result.delivery.status
+          }
+        );
+      }
+      return res.json({
+        success: true,
+        delivery: result.delivery,
+        changed: result.changed,
+        simulationEnabled: result.simulationEnabled
+      });
     } catch (err) {
       return handleDeliveryError(res, err);
     }

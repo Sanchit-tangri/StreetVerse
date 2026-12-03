@@ -13,17 +13,7 @@ export interface LabeledOption {
 }
 
 export const STORE_CATEGORY_OPTIONS: ReadonlyArray<LabeledOption> = [
-  { value: 'GROCERY', label: 'Grocery & Kirana' },
-  { value: 'RESTAURANT', label: 'Restaurant & Food Service' },
-  { value: 'PHARMACY', label: 'Pharmacy & Medical' },
-  { value: 'SALON', label: 'Salon & Grooming' },
-  { value: 'FLORIST', label: 'Florist & Plants' },
-  { value: 'PET_SHOP', label: 'Pet Shop & Supplies' },
-  { value: 'HARDWARE', label: 'Hardware & Building Supplies' },
-  { value: 'SPORTS', label: 'Sports & Fitness Retail' },
-  { value: 'STATIONERY', label: 'Stationery & Books' },
-  { value: 'CLOTHING', label: 'Clothing & Apparel' },
-  { value: 'ELECTRONICS', label: 'Electronics & Appliances' }
+  { value: 'GROCERY', label: 'Grocery & Kirana' }
 ];
 
 export const PREMISES_OWNERSHIP_OPTIONS: ReadonlyArray<LabeledOption> = [

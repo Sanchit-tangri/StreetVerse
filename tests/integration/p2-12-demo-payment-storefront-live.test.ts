@@ -198,8 +198,8 @@ async function run(): Promise<void> {
 
   try {
     const runId = crypto.randomBytes(4).toString('hex');
-    const [custPort, merchPort, redisPort, apiEnabledPort, apiDisabledPort] = await Promise.all([
-      getFreePort(), getFreePort(), getFreePort(), getFreePort(), getFreePort()
+    const [custPort, merchPort, redisPort, apiEnabledPort, apiDisabledPort, apiCapstonePort] = await Promise.all([
+      getFreePort(), getFreePort(), getFreePort(), getFreePort(), getFreePort(), getFreePort()
     ]);
 
     const custC = `sv-p212-cust-${runId}`;
@@ -290,6 +290,30 @@ async function run(): Promise<void> {
       }
     );
     cleanups.push(async () => disabledServer.shutdown());
+
+    const capstoneServer = await startGatewayServer(
+      {
+        ...baseConfig,
+        nodeEnv: 'production',
+        port: apiCapstonePort,
+        allowedOrigins: ['https://seller.streetverse.example', 'https://buyer.streetverse.example'],
+        capstoneDemoMode: true,
+        demoManualPaymentApprovalEnabled: false,
+        deliverySimulationEnabled: true,
+        razorpayMode: 'test',
+        razorpayRouteEnabled: false,
+        platformCommissionEnabled: false
+      },
+      {
+        customerPool: custPool,
+        merchantPool: merchPool,
+        razorpayClient: fakeRzp.client,
+        enableRedisAdapter: false,
+        startNotificationWorker: false,
+        skipMigrations: true
+      }
+    );
+    cleanups.push(async () => capstoneServer.shutdown());
 
     // Seed actors & stores
     const buyerId = crypto.randomUUID();
@@ -1248,6 +1272,338 @@ async function run(): Promise<void> {
       const backfilledRow = (await merchPool.query(`SELECT is_verified, is_open FROM merchants WHERE id = $1`, [poonaStoreId])).rows[0];
       assert.equal(backfilledRow.is_verified, true);
       assert.equal(backfilledRow.is_open, false);
+    });
+
+    // =========================================================================
+    // PART C: CAPSTONE_DEMO_MODE END-TO-END OPS, QUEUE FILTERS & GLOBAL IMAGE URL
+    // =========================================================================
+    await runCase('Part C1: CAPSTONE_DEMO_MODE=true runs Demo Cash Collected on COD -> Reverse -> Re-confirm -> Fulfilment -> Admin Delivery -> Delivered with zero financial mutation', async () => {
+      const codOrderId = await createAcceptedUpiOrder({ paymentMethod: 'COD', fulfilmentOption: 'ECO_DELIVERY' });
+
+      // Admin records Demo Cash Collected on accepted COD order via capstoneServer (NODE_ENV=production + CAPSTONE_DEMO_MODE=true)
+      const cashRes = await httpRequest({
+        port: apiCapstonePort,
+        method: 'POST',
+        path: `/api/v1/admin/fulfilment/orders/${codOrderId}/demo-payment-cash`,
+        headers: { Authorization: `Bearer ${adminTok}` },
+        body: { reason: 'Demo cash collected during capstone jury walkthrough', amountMinor: 36900 }
+      });
+      assert.equal(cashRes.statusCode, 200, JSON.stringify(cashRes.json));
+      assert.equal(cashRes.json.demoPaymentMethod, 'DEMO_CASH');
+      assert.equal(cashRes.json.isDemo, true);
+
+      // Verify immutable ledger + zero real money records
+      const dbOrder1 = (await merchPool.query(`SELECT payment_status, fulfilment_stage FROM buyer_orders WHERE id = $1`, [codOrderId])).rows[0];
+      assert.equal(dbOrder1.payment_status, 'PENDING');
+      assert.equal(dbOrder1.fulfilment_stage, 'DEMO_PAID_AWAITING_APPROVAL');
+      assert.equal(Number((await merchPool.query(`SELECT COUNT(*) AS c FROM order_payment_attempts WHERE order_id = $1`, [codOrderId])).rows[0].c), 0);
+      assert.equal(Number((await merchPool.query(`SELECT COUNT(*) AS c FROM marketplace_settlement_obligations WHERE order_id = $1`, [codOrderId])).rows[0].c), 0);
+      assert.equal(Number((await merchPool.query(`SELECT COUNT(*) AS c FROM marketplace_refunds WHERE order_id = $1`, [codOrderId])).rows[0].c), 0);
+
+      // Immutability trigger blocks UPDATE/DELETE on demo_order_payment_events
+      await assert.rejects(
+        () => merchPool.query(`UPDATE demo_order_payment_events SET reason = 'tampered' WHERE order_id = $1`, [codOrderId]),
+        /append-only/i
+      );
+
+      // Reverse Demo Payment -> resets demo approval cleanly & restores AWAITING_PAYMENT
+      const revRes = await httpRequest({
+        port: apiCapstonePort,
+        method: 'POST',
+        path: `/api/v1/admin/fulfilment/orders/${codOrderId}/demo-payment-reverse`,
+        headers: { Authorization: `Bearer ${adminTok}` },
+        body: { reason: 'Testing auditable demo cash reversal' }
+      });
+      assert.equal(revRes.statusCode, 200);
+      assert.equal(revRes.json.order.isDemoPaymentApproved, false);
+      assert.equal(revRes.json.order.effectiveDemoPaymentStatus, 'DEMO_PAYMENT_REVERSED');
+      assert.equal(revRes.json.order.fulfilmentStage, 'AWAITING_PAYMENT');
+
+      // Re-record Demo Cash Collected -> Admin Fulfilment Approve -> Seller Pack -> Admin Initiate Delivery -> Advance to DELIVERED
+      const cash2Res = await httpRequest({
+        port: apiCapstonePort,
+        method: 'POST',
+        path: `/api/v1/admin/fulfilment/orders/${codOrderId}/demo-payment-cash`,
+        headers: { Authorization: `Bearer ${adminTok}` },
+        body: { reason: 'Re-confirmed demo cash received' }
+      });
+      assert.equal(cash2Res.statusCode, 200);
+      assert.equal(cash2Res.json.order.effectiveDemoPaymentStatus, 'DEMO_CASH_COLLECTED');
+
+      const appRes = await httpRequest({
+        port: apiCapstonePort,
+        method: 'POST',
+        path: `/api/v1/admin/fulfilment/orders/${codOrderId}/approve`,
+        headers: { Authorization: `Bearer ${adminTok}` },
+        body: { note: 'Capstone demo cash approved' }
+      });
+      assert.equal(appRes.statusCode, 200);
+
+      const packRes = await httpRequest({
+        port: apiCapstonePort,
+        method: 'POST',
+        path: `/api/v1/seller/stores/${storeId}/orders/${codOrderId}/start-packing`,
+        headers: { Authorization: `Bearer ${ownerTok}` },
+        body: {}
+      });
+      assert.equal(packRes.statusCode, 200);
+
+      // Admin initiates demo delivery directly
+      const initDelRes = await httpRequest({
+        port: apiCapstonePort,
+        method: 'POST',
+        path: `/api/v1/admin/fulfilment/orders/${codOrderId}/initiate-delivery`,
+        headers: { Authorization: `Bearer ${adminTok}` },
+        body: { reason: 'Admin starting capstone demo delivery' }
+      });
+      assert.equal(initDelRes.statusCode, 201, JSON.stringify(initDelRes.json));
+      const delId = String(initDelRes.json.delivery.id);
+      assert.equal(initDelRes.json.delivery.status, 'PARTNER_ASSIGNED');
+
+      for (const act of ['pickup', 'out-for-delivery', 'deliver'] as const) {
+        const adv = await httpRequest({
+          port: apiCapstonePort,
+          method: 'POST',
+          path: `/api/v1/admin/deliveries/${delId}/${act}`,
+          headers: { Authorization: `Bearer ${adminTok}` },
+          body: { reason: `Capstone step ${act}` }
+        });
+        assert.equal(adv.statusCode, 200, JSON.stringify(adv.json));
+      }
+
+      const buyerView = await httpRequest({
+        port: apiCapstonePort,
+        method: 'GET',
+        path: `/api/v1/buyer/orders/${codOrderId}`,
+        headers: { Authorization: `Bearer ${buyerTok}` }
+      });
+      assert.equal(buyerView.statusCode, 200);
+      assert.equal(buyerView.json.order.fulfilmentStage, 'DELIVERED');
+      assert.equal(buyerView.json.order.effectiveDemoPaymentMethod, 'DEMO_CASH');
+      assert.equal(buyerView.json.order.paymentStatus, 'PENDING');
+    });
+
+    await runCase('Part C2: CAPSTONE_DEMO_MODE Demo UPI + Store Pickup counter collection + Reject Demo Payment + Admin Cancel Order', async () => {
+      const pickupOrderId = await createAcceptedUpiOrder({ paymentMethod: 'UPI', fulfilmentOption: 'STORE_PICKUP' });
+      const upiRes = await httpRequest({
+        port: apiCapstonePort,
+        method: 'POST',
+        path: `/api/v1/admin/fulfilment/orders/${pickupOrderId}/demo-payment-upi`,
+        headers: { Authorization: `Bearer ${adminTok}` },
+        body: { reason: 'Demo UPI screenshot verified by Admin' }
+      });
+      assert.equal(upiRes.statusCode, 200);
+      assert.equal(upiRes.json.demoPaymentMethod, 'DEMO_UPI');
+
+      const appPickup = await httpRequest({
+        port: apiCapstonePort,
+        method: 'POST',
+        path: `/api/v1/admin/fulfilment/orders/${pickupOrderId}/approve`,
+        headers: { Authorization: `Bearer ${adminTok}` },
+        body: {}
+      });
+      assert.equal(appPickup.statusCode, 200);
+
+      const packPickup = await httpRequest({
+        port: apiCapstonePort,
+        method: 'POST',
+        path: `/api/v1/seller/stores/${storeId}/orders/${pickupOrderId}/start-packing`,
+        headers: { Authorization: `Bearer ${ownerTok}` },
+        body: {}
+      });
+      assert.equal(packPickup.statusCode, 200);
+
+      const readyPickup = await httpRequest({
+        port: apiCapstonePort,
+        method: 'POST',
+        path: `/api/v1/admin/fulfilment/orders/${pickupOrderId}/pickup-ready`,
+        headers: { Authorization: `Bearer ${adminTok}` },
+        body: { note: 'Counter B ready' }
+      });
+      assert.equal(readyPickup.statusCode, 200);
+      assert.equal(readyPickup.json.order.fulfilmentStage, 'READY_FOR_COLLECTION');
+
+      const collectedRes = await httpRequest({
+        port: apiCapstonePort,
+        method: 'POST',
+        path: `/api/v1/admin/fulfilment/orders/${pickupOrderId}/confirm-collection`,
+        headers: { Authorization: `Bearer ${adminTok}` },
+        body: { note: 'Customer collected at counter' }
+      });
+      assert.equal(collectedRes.statusCode, 200);
+      assert.equal(collectedRes.json.order.fulfilmentStage, 'COLLECTED');
+      assert.equal(Number((await merchPool.query(`SELECT COUNT(*) AS c FROM delivery_simulations WHERE order_id = $1`, [pickupOrderId])).rows[0].c), 0);
+
+      // Reject Demo Payment rejects the order & releases stock; Admin Cancel Order works on active orders
+      const rejOrdId = await createAcceptedUpiOrder({ paymentMethod: 'UPI', fulfilmentOption: 'PRIORITY_DELIVERY' });
+      const rejDemoPay = await httpRequest({
+        port: apiCapstonePort,
+        method: 'POST',
+        path: `/api/v1/admin/fulfilment/orders/${rejOrdId}/demo-payment-reject`,
+        headers: { Authorization: `Bearer ${adminTok}` },
+        body: { reason: 'Invalid demo UPI reference' }
+      });
+      assert.equal(rejDemoPay.statusCode, 200);
+      assert.equal(rejDemoPay.json.order.effectiveDemoPaymentStatus, 'DEMO_PAYMENT_REJECTED');
+      assert.equal(rejDemoPay.json.order.orderStatus, 'REJECTED');
+      assert.equal(rejDemoPay.json.order.reservationStatus, 'RELEASED');
+
+      const cancelOrdId = await createAcceptedUpiOrder({ paymentMethod: 'UPI', fulfilmentOption: 'PRIORITY_DELIVERY' });
+      const cancelRes = await httpRequest({
+        port: apiCapstonePort,
+        method: 'POST',
+        path: `/api/v1/admin/fulfilment/orders/${cancelOrdId}/cancel`,
+        headers: { Authorization: `Bearer ${adminTok}` },
+        body: { reason: 'Customer aborted order during demo' }
+      });
+      assert.equal(cancelRes.statusCode, 200);
+      assert.equal(cancelRes.json.order.orderStatus, 'CANCELLED');
+      assert.equal(cancelRes.json.order.reservationStatus, 'RELEASED');
+    });
+
+    await runCase('Part C3: Admin Queue filters (ALL, DEMO_CASH, storeId, summary counts, detail ledger)', async () => {
+      const qRes = await httpRequest({
+        port: apiCapstonePort,
+        method: 'GET',
+        path: `/api/v1/admin/fulfilment/queue?section=ALL&paymentMethod=DEMO_CASH&storeId=${encodeURIComponent(storeId)}`,
+        headers: { Authorization: `Bearer ${adminTok}` }
+      });
+      assert.equal(qRes.statusCode, 200);
+      assert.ok(qRes.json.orders.length >= 1);
+      assert.ok(qRes.json.orders.every((o: any) => o.effectiveDemoPaymentMethod === 'DEMO_CASH'));
+      assert.ok(qRes.json.summary.demoCashCollectedCount >= 1);
+      assert.ok(qRes.json.summary.demoUpiConfirmedCount >= 1);
+      assert.ok(Array.isArray(qRes.json.storesList) && qRes.json.storesList.length >= 1);
+    });
+
+    await runCase('Part C4: Admin Global Catalogue HTTPS image_url create/patch/fallback & FRESH_PRODUCE/SNACKS rejection', async () => {
+      // Deprecated categories and http:// URL rejected with 400
+      for (const badCat of ['FRESH_PRODUCE', 'SNACKS']) {
+        const res = await httpRequest({
+          port: apiCapstonePort,
+          method: 'POST',
+          path: '/api/v1/admin/catalogue/products',
+          headers: { Authorization: `Bearer ${adminTok}` },
+          body: { name: 'Bad Category Item', category: badCat, attributes: { unit: 'PCS' } }
+        });
+        assert.equal(res.statusCode, 400);
+      }
+
+      const httpImgRes = await httpRequest({
+        port: apiCapstonePort,
+        method: 'POST',
+        path: '/api/v1/admin/catalogue/products',
+        headers: { Authorization: `Bearer ${adminTok}` },
+        body: {
+          name: 'Insecure Image Milk',
+          category: 'DAIRY',
+          attributes: { unit: 'ML', quantity: 500 },
+          imageUrl: 'http://cdn.streetverse.example/insecure.jpg'
+        }
+      });
+      assert.equal(httpImgRes.statusCode, 400);
+
+      // Valid HTTPS imageUrl persisted and inherited as fallback for empty merchant listing images
+      const httpsUrl = 'https://cdn.streetverse.example/global/amul-milk-500.jpg';
+      const customMerchantUrl = 'https://cdn.streetverse.example/store/custom-milk.jpg';
+      const gRes = await httpRequest({
+        port: apiCapstonePort,
+        method: 'POST',
+        path: '/api/v1/admin/catalogue/products',
+        headers: { Authorization: `Bearer ${adminTok}` },
+        body: {
+          name: 'Amul Taaza Toned Milk',
+          brand: 'Amul',
+          category: 'DAIRY',
+          attributes: { unit: 'ML', quantity: 500, vegetarian: true },
+          imageUrl: httpsUrl
+        }
+      });
+      assert.equal(gRes.statusCode, 201, JSON.stringify(gRes.json));
+      assert.equal(gRes.json.product.image_url, httpsUrl);
+      const gProdId = String(gRes.json.product.id);
+
+      const v1 = await httpRequest({
+        port: apiCapstonePort,
+        method: 'POST',
+        path: `/api/v1/admin/catalogue/products/${gProdId}/variants`,
+        headers: { Authorization: `Bearer ${adminTok}` },
+        body: { name: '500 ml Pouch', attributes: { unit: 'ML', quantity: 500 } }
+      });
+      const v2 = await httpRequest({
+        port: apiCapstonePort,
+        method: 'POST',
+        path: `/api/v1/admin/catalogue/products/${gProdId}/variants`,
+        headers: { Authorization: `Bearer ${adminTok}` },
+        body: { name: '1 L Tetra', attributes: { unit: 'L', quantity: 1 } }
+      });
+      assert.equal(v1.statusCode, 201);
+      assert.equal(v2.statusCode, 201);
+
+      const lFallback = await httpRequest({
+        port: apiCapstonePort,
+        method: 'POST',
+        path: `/api/v1/seller/stores/${storeId}/catalogue/listings`,
+        headers: { Authorization: `Bearer ${ownerTok}` },
+        body: { catalogueProductId: gProdId, catalogueVariantId: v1.json.variant.id, title: 'Amul Taaza 500ml', price: 27, images: [] }
+      });
+      const lCustom = await httpRequest({
+        port: apiCapstonePort,
+        method: 'POST',
+        path: `/api/v1/seller/stores/${storeId}/catalogue/listings`,
+        headers: { Authorization: `Bearer ${ownerTok}` },
+        body: {
+          catalogueProductId: gProdId,
+          catalogueVariantId: v2.json.variant.id,
+          title: 'Amul Taaza 1L',
+          price: 54,
+          images: [customMerchantUrl]
+        }
+      });
+      assert.equal(lFallback.statusCode, 201);
+      assert.equal(lCustom.statusCode, 201);
+      assert.equal(lFallback.json.listing.global_image_url, httpsUrl);
+      assert.deepEqual(lFallback.json.listing.images, []);
+      assert.deepEqual(lFallback.json.listing.product_images, [httpsUrl]);
+      assert.deepEqual(lCustom.json.listing.images, [customMerchantUrl]);
+
+      // Public store listings expose fallback via product_images / global_image_url without overwriting custom price or merchant images
+      const pubListings = await httpRequest({
+        port: apiCapstonePort,
+        method: 'GET',
+        path: `/api/v1/catalogue/stores/${storeId}/listings?q=Amul`
+      });
+      assert.equal(pubListings.statusCode, 200);
+      const pubFallback = pubListings.json.listings.find((x: any) => x.id === lFallback.json.listing.id);
+      const pubCustom = pubListings.json.listings.find((x: any) => x.id === lCustom.json.listing.id);
+      assert.deepEqual(pubFallback.images, []);
+      assert.deepEqual(pubFallback.product_images, [httpsUrl]);
+      assert.equal(pubFallback.global_image_url, httpsUrl);
+      assert.equal(pubFallback.price, 27);
+      assert.deepEqual(pubCustom.images, [customMerchantUrl]);
+      assert.equal(pubCustom.price, 54);
+
+      // Clearing global image_url via PATCH removes fallback on listing 1 without touching custom image on listing 2
+      const patchClear = await httpRequest({
+        port: apiCapstonePort,
+        method: 'PATCH',
+        path: `/api/v1/admin/catalogue/products/${gProdId}`,
+        headers: { Authorization: `Bearer ${adminTok}` },
+        body: { imageUrl: null }
+      });
+      assert.equal(patchClear.statusCode, 200);
+      assert.equal(patchClear.json.product.image_url, null);
+
+      const pubAfter = await httpRequest({
+        port: apiCapstonePort,
+        method: 'GET',
+        path: `/api/v1/catalogue/stores/${storeId}/listings?q=Amul`
+      });
+      const afterFallback = pubAfter.json.listings.find((x: any) => x.id === lFallback.json.listing.id);
+      const afterCustom = pubAfter.json.listings.find((x: any) => x.id === lCustom.json.listing.id);
+      assert.deepEqual(afterFallback.product_images, []);
+      assert.equal(afterFallback.global_image_url, null);
+      assert.deepEqual(afterCustom.images, [customMerchantUrl]);
     });
   } finally {
     for (const fn of cleanups.reverse()) await fn().catch(() => {});

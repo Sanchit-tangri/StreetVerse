@@ -32,6 +32,7 @@ import BuyerDeliveryCard from '../../components/grocery/BuyerDeliveryCard';
 import { BuyerPaymentShowcase } from '../../components/grocery/BuyerPaymentShowcase';
 import { ProductImageWithFallback } from '../../components/grocery/ProductImageWithFallback';
 import { BuyerDelivery, fetchBuyerOrderDelivery } from '../../utils/buyerDelivery';
+import { connectDiscoverySocket } from '../../utils/discoveryRealtime';
 
 export default function BuyerOrderDetailPage() {
   const router = useRouter();
@@ -166,6 +167,21 @@ export default function BuyerOrderDetailPage() {
     }, 10000);
     return () => clearInterval(timer);
   }, [buyerToken, orderId, deliverySimulationEnabled, order?.status, order?.fulfilmentOption, delivery?.status, delivery?.id, loadDelivery]);
+
+  // Real-time Socket.IO synchronization on Admin/Seller updates for this order.
+  useEffect(() => {
+    if (!buyerToken || !orderId) return;
+    const handle = connectDiscoverySocket({
+      token: buyerToken,
+      onOrderUpdate: (ev) => {
+        if (ev.orderId === orderId) {
+          void loadOrder(buyerToken);
+          void loadDelivery(buyerToken);
+        }
+      }
+    });
+    return () => handle.disconnect();
+  }, [buyerToken, orderId, loadOrder, loadDelivery]);
 
   const loadPaymentInfo = useCallback(
     async (tok?: string | null) => {
@@ -520,7 +536,8 @@ export default function BuyerOrderDetailPage() {
             const paymentMeta = formatPaymentStatusMeta(
               order.paymentStatus,
               order.paymentMethod,
-              Boolean(order.isDemoPaymentApproved || paymentInfo?.isDemoPaymentApproved)
+              Boolean(order.isDemoPaymentApproved || paymentInfo?.isDemoPaymentApproved),
+              order.effectiveDemoPaymentMethod
             );
             const fulfilmentLabel = formatFulfilmentOptionLabel(order.fulfilmentOption);
             const isPickup = order.fulfilmentOption === 'STORE_PICKUP';
@@ -819,8 +836,9 @@ export default function BuyerOrderDetailPage() {
                   </section>
                 )}
 
-                {/* Phase 2.4B + Capstone Payment Demo: UPI & Multi-Method Presentation + Razorpay Checkout */}
-                {order.paymentMethod === 'UPI' && (
+                {/* Phase 2.4B + Capstone Payment Demo: UPI & Demo Cash/UPI Presentation + Razorpay Checkout */}
+                {(order.paymentMethod === 'UPI' ||
+                  Boolean(order.isDemoPaymentApproved || paymentInfo?.isDemoPaymentApproved)) && (
                   <BuyerPaymentShowcase
                     order={order}
                     paymentInfo={paymentInfo}

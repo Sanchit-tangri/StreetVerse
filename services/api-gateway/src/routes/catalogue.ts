@@ -12,7 +12,8 @@ import {
   parsePublicCatalogueProductsQuery,
   parsePublicCatalogueStoresQuery,
   parsePublicStoreListingsQuery,
-  validateCatalogueAttributes
+  validateCatalogueAttributes,
+  validateCatalogueImageUrl
 } from '../services/catalogueValidation';
 import { hasStorePermission, isValidStoreMembershipRole } from '../services/sellerRbac';
 import { DiscoveryEventPublisher, NOOP_DISCOVERY_PUBLISHER } from '../realtime/discoverySocket';
@@ -74,9 +75,10 @@ export function createCatalogueRouter(
       const { category, q, limit, offset } = parsed.value;
       const r = await pool.query(
         `WITH filtered AS (
-           SELECT p.id, p.name, p.normalized_name, p.brand, p.category, p.description, p.barcode, p.attributes, p.created_at
+           SELECT p.id, p.name, p.normalized_name, p.brand, p.category, p.description, p.barcode, p.image_url, p.attributes, p.created_at
            FROM catalogue_products p
            WHERE p.status = 'ACTIVE'
+             AND p.category NOT IN ('FRESH_PRODUCE', 'SNACKS')
              AND ($1::text IS NULL OR p.category = $1)
              AND (
                $2::text IS NULL
@@ -89,13 +91,13 @@ export function createCatalogueRouter(
            SELECT COUNT(*)::int AS total_count FROM filtered
          ),
          paged AS (
-           SELECT id, name, normalized_name, brand, category, description, barcode, attributes, created_at
+           SELECT id, name, normalized_name, brand, category, description, barcode, image_url, attributes, created_at
            FROM filtered
            ORDER BY normalized_name ASC, created_at DESC, id ASC
            LIMIT $3 OFFSET $4
          )
          SELECT c.total_count,
-                p.id, p.name, p.brand, p.category, p.description, p.barcode, p.attributes, p.created_at,
+                p.id, p.name, p.brand, p.category, p.description, p.barcode, p.image_url, p.attributes, p.created_at,
                 COALESCE(
                   json_agg(
                     json_build_object(
@@ -111,7 +113,7 @@ export function createCatalogueRouter(
          FROM counted c
          LEFT JOIN paged p ON true
          LEFT JOIN catalogue_product_variants v ON v.product_id = p.id AND v.status = 'ACTIVE'
-         GROUP BY c.total_count, p.id, p.name, p.normalized_name, p.brand, p.category, p.description, p.barcode, p.attributes, p.created_at
+         GROUP BY c.total_count, p.id, p.name, p.normalized_name, p.brand, p.category, p.description, p.barcode, p.image_url, p.attributes, p.created_at
          ORDER BY p.normalized_name ASC NULLS LAST, p.created_at DESC NULLS LAST, p.id ASC NULLS LAST`,
         [category, q, limit, offset]
       );
@@ -238,6 +240,15 @@ export function createCatalogueRouter(
                     l.title,
                     l.price::float AS price,
                     l.images,
+                    p.image_url AS global_image_url,
+                    COALESCE(
+                      NULLIF(ssp.images, '[]'::jsonb),
+                      CASE
+                        WHEN p.image_url IS NOT NULL AND btrim(p.image_url) <> ''
+                          THEN jsonb_build_array(p.image_url)
+                        ELSE '[]'::jsonb
+                      END
+                    ) AS product_images,
                     l.is_available,
                     l.catalogue_product_id,
                     l.catalogue_variant_id,
@@ -267,6 +278,7 @@ export function createCatalogueRouter(
                  OR
                  (l.store_specific_product_id IS NOT NULL AND ssp.status = 'ACTIVE' AND (l.store_specific_variant_id IS NULL OR ssv.status = 'ACTIVE'))
                )
+               AND COALESCE(p.category, ssp.category) NOT IN ('FRESH_PRODUCE', 'SNACKS')
                AND ($1::text IS NULL OR COALESCE(p.category, ssp.category) = $1)
                AND ($2::uuid IS NULL OR l.catalogue_product_id = $2)
                AND (
@@ -301,6 +313,8 @@ export function createCatalogueRouter(
                         'title', el.title,
                         'price', el.price,
                         'images', el.images,
+                        'product_images', el.product_images,
+                        'global_image_url', el.global_image_url,
                         'is_available', el.is_available,
                         'availability_status', el.availability_status,
                         'category', el.product_category,
@@ -421,6 +435,15 @@ export function createCatalogueRouter(
                   l.title,
                   l.price::float AS price,
                   l.images,
+                  p.image_url AS global_image_url,
+                  COALESCE(
+                    NULLIF(ssp.images, '[]'::jsonb),
+                    CASE
+                      WHEN p.image_url IS NOT NULL AND btrim(p.image_url) <> ''
+                        THEN jsonb_build_array(p.image_url)
+                      ELSE '[]'::jsonb
+                    END
+                  ) AS product_images,
                   l.is_available,
                   l.catalogue_product_id,
                   l.catalogue_variant_id,
@@ -453,6 +476,7 @@ export function createCatalogueRouter(
                OR
                (l.store_specific_product_id IS NOT NULL AND ssp.status = 'ACTIVE' AND (l.store_specific_variant_id IS NULL OR ssv.status = 'ACTIVE'))
              )
+             AND COALESCE(p.category, ssp.category) NOT IN ('FRESH_PRODUCE', 'SNACKS')
              AND ($1::text IS NULL OR COALESCE(p.category, ssp.category) = $1)
              AND ($2::uuid IS NULL OR l.catalogue_product_id = $2)
              AND (
@@ -486,6 +510,8 @@ export function createCatalogueRouter(
                       'title', el.title,
                       'price', el.price,
                       'images', el.images,
+                      'product_images', el.product_images,
+                      'global_image_url', el.global_image_url,
                       'is_available', el.is_available,
                       'availability_status', el.availability_status,
                       'category', el.product_category,
@@ -652,11 +678,19 @@ export function createCatalogueRouter(
                   p.name AS global_name,
                   ssp.name AS store_product_name,
                   p.brand,
+                  p.image_url AS global_image_url,
                   COALESCE(p.category, ssp.category) AS category,
                   COALESCE(cv.name, ssv.name) AS variant_name,
                   COALESCE(p.description, ssp.description) AS product_description,
                   COALESCE(cv.attributes, p.attributes, ssv.attributes, ssp.attributes, '{}'::jsonb) AS attributes,
-                  COALESCE(ssp.images, '[]'::jsonb) AS product_images,
+                  COALESCE(
+                    NULLIF(ssp.images, '[]'::jsonb),
+                    CASE
+                      WHEN p.image_url IS NOT NULL AND btrim(p.image_url) <> ''
+                        THEN jsonb_build_array(p.image_url)
+                      ELSE '[]'::jsonb
+                    END
+                  ) AS product_images,
                   CASE
                     WHEN l.status <> 'ACTIVE' OR l.is_available = false THEN 'LISTING_UNAVAILABLE'
                     WHEN inv.listing_id IS NULL THEN 'NOT_TRACKED'
@@ -672,16 +706,17 @@ export function createCatalogueRouter(
            LEFT JOIN catalogue_product_variants cv ON cv.id = l.catalogue_variant_id
            LEFT JOIN store_specific_products ssp ON ssp.id = l.store_specific_product_id
            LEFT JOIN store_specific_product_variants ssv ON ssv.id = l.store_specific_variant_id
-           WHERE l.merchant_id = $1
-             AND l.status = 'ACTIVE'
-             AND m.is_open = true
-             AND sop.status = 'APPROVED'
-             AND (
-               (l.catalogue_product_id IS NOT NULL AND p.status = 'ACTIVE' AND (l.catalogue_variant_id IS NULL OR cv.status = 'ACTIVE'))
-               OR
-               (l.store_specific_product_id IS NOT NULL AND ssp.status = 'ACTIVE' AND (l.store_specific_variant_id IS NULL OR ssv.status = 'ACTIVE'))
-             )
-             AND ($2::text IS NULL OR COALESCE(p.category, ssp.category) = $2)
+             WHERE l.merchant_id = $1
+               AND l.status = 'ACTIVE'
+               AND m.is_open = true
+               AND sop.status = 'APPROVED'
+               AND (
+                 (l.catalogue_product_id IS NOT NULL AND p.status = 'ACTIVE' AND (l.catalogue_variant_id IS NULL OR cv.status = 'ACTIVE'))
+                 OR
+                 (l.store_specific_product_id IS NOT NULL AND ssp.status = 'ACTIVE' AND (l.store_specific_variant_id IS NULL OR ssv.status = 'ACTIVE'))
+               )
+               AND COALESCE(p.category, ssp.category) NOT IN ('FRESH_PRODUCE', 'SNACKS')
+               AND ($2::text IS NULL OR COALESCE(p.category, ssp.category) = $2)
              AND (
                $3::text IS NULL
                OR l.title ILIKE ('%' || $3 || '%') ESCAPE '\\'
@@ -734,6 +769,15 @@ export function createCatalogueRouter(
                 l.store_specific_product_id, l.store_specific_variant_id,
                 l.title, l.description_override, l.price::float, l.images, l.is_available, l.status,
                 l.created_at, l.updated_at,
+                p.image_url AS global_image_url,
+                COALESCE(
+                  NULLIF(ssp.images, '[]'::jsonb),
+                  CASE
+                    WHEN p.image_url IS NOT NULL AND btrim(p.image_url) <> ''
+                      THEN jsonb_build_array(p.image_url)
+                    ELSE '[]'::jsonb
+                  END
+                ) AS product_images,
                 COALESCE(p.name, ssp.name) AS product_name,
                 COALESCE(p.category, ssp.category) AS category,
                 COALESCE(cv.name, ssv.name) AS variant_name
@@ -773,11 +817,13 @@ export function createCatalogueRouter(
         return res.status(400).json({ error: 'Invalid grocery category.', code: 'INVALID_GROCERY_CATEGORY' });
       }
 
+      let globalImageUrl: string | null = null;
       if (globalId) {
-        const g = await pool.query(`SELECT id FROM catalogue_products WHERE id=$1 AND status='ACTIVE'`, [globalId]);
+        const g = await pool.query(`SELECT id, image_url FROM catalogue_products WHERE id=$1 AND status='ACTIVE'`, [globalId]);
         if (!g.rows.length) {
           return res.status(404).json({ error: 'Catalogue product not found.', code: 'CATALOGUE_PRODUCT_NOT_FOUND' });
         }
+        globalImageUrl = g.rows[0].image_url ? String(g.rows[0].image_url) : null;
         if (globalVariantId) {
           const gv = await pool.query(
             `SELECT id FROM catalogue_product_variants WHERE id=$1 AND product_id=$2 AND status='ACTIVE'`,
@@ -830,7 +876,14 @@ export function createCatalogueRouter(
         storeId: req.storeAccess!.storeId,
         reason: 'LISTING_CREATED'
       });
-      return res.status(201).json({ success: true, listing: r.rows[0] });
+      return res.status(201).json({
+        success: true,
+        listing: {
+          ...r.rows[0],
+          global_image_url: globalImageUrl,
+          product_images: globalImageUrl ? [globalImageUrl] : []
+        }
+      });
     } catch (e: any) {
       if (e?.code === '23505') {
         return res.status(409).json({ error: 'An active listing for this product already exists in this store.', code: 'DUPLICATE_STORE_LISTING' });
@@ -1119,7 +1172,7 @@ export function createCatalogueRouter(
       const r = await pool.query(
         `WITH filtered AS (
            SELECT p.id, p.name, p.normalized_name, p.brand, p.category, p.description, p.barcode,
-                  p.attributes, p.status, p.created_by_type, p.created_at, p.updated_at
+                  p.image_url, p.attributes, p.status, p.created_by_type, p.created_at, p.updated_at
            FROM catalogue_products p
            WHERE ($1::text IS NULL OR p.status = $1)
              AND ($2::text IS NULL OR p.category = $2)
@@ -1135,14 +1188,14 @@ export function createCatalogueRouter(
          ),
          paged AS (
            SELECT id, name, normalized_name, brand, category, description, barcode,
-                  attributes, status, created_by_type, created_at, updated_at
+                  image_url, attributes, status, created_by_type, created_at, updated_at
            FROM filtered
            ORDER BY normalized_name ASC, created_at DESC, id ASC
            LIMIT $4 OFFSET $5
          )
          SELECT c.total_count,
                 p.id, p.name, p.normalized_name, p.brand, p.category, p.description, p.barcode,
-                p.attributes, p.status, p.created_by_type, p.created_at, p.updated_at,
+                p.image_url, p.attributes, p.status, p.created_by_type, p.created_at, p.updated_at,
                 COUNT(v.id)::int AS variant_count,
                 COUNT(v.id) FILTER (WHERE v.status = 'ACTIVE')::int AS active_variant_count,
                 COALESCE(
@@ -1163,7 +1216,7 @@ export function createCatalogueRouter(
          LEFT JOIN paged p ON true
          LEFT JOIN catalogue_product_variants v ON v.product_id = p.id
          GROUP BY c.total_count, p.id, p.name, p.normalized_name, p.brand, p.category, p.description,
-                  p.barcode, p.attributes, p.status, p.created_by_type, p.created_at, p.updated_at
+                  p.barcode, p.image_url, p.attributes, p.status, p.created_by_type, p.created_at, p.updated_at
          ORDER BY p.normalized_name ASC NULLS LAST, p.created_at DESC NULLS LAST, p.id ASC NULLS LAST`,
         [status, category, q, limit, offset]
       );
@@ -1194,10 +1247,15 @@ export function createCatalogueRouter(
       if (!name || !category || !GROCERY_CATEGORIES.has(category)) {
         return res.status(400).json({ error: 'Valid grocery name and category required.', code: 'INVALID_CATALOGUE_PRODUCT' });
       }
+      const rawImageUrl = b.imageUrl !== undefined ? b.imageUrl : b.image_url;
+      const imageCheck = validateCatalogueImageUrl(rawImageUrl);
+      if (!imageCheck.ok) {
+        return res.status(400).json({ error: imageCheck.error, code: 'INVALID_CATALOGUE_IMAGE_URL' });
+      }
       const attributes = attrs(category, b.attributes ?? {});
       const r = await pool.query(
-        `INSERT INTO catalogue_products(name,normalized_name,brand,category,description,barcode,attributes) VALUES($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
-        [name, norm(name), text(b.brand, 120), category, text(b.description, 4000), text(b.barcode, 80), JSON.stringify(attributes)]
+        `INSERT INTO catalogue_products(name,normalized_name,brand,category,description,barcode,image_url,attributes) VALUES($1,$2,$3,$4,$5,$6,$7,$8) RETURNING *`,
+        [name, norm(name), text(b.brand, 120), category, text(b.description, 4000), text(b.barcode, 80), imageCheck.value, JSON.stringify(attributes)]
       );
       return res.status(201).json({ success: true, product: r.rows[0] });
     } catch (e: any) {
@@ -1246,6 +1304,16 @@ export function createCatalogueRouter(
       if ((b.name !== undefined && !name) || (requestedCategory !== undefined && requestedCategory !== null && !GROCERY_CATEGORIES.has(requestedCategory)) || (b.category !== undefined && !requestedCategory)) {
         return res.status(400).json({ error: 'Invalid product values.', code: 'INVALID_CATALOGUE_PRODUCT' });
       }
+      const hasImageUrlPatch = Object.prototype.hasOwnProperty.call(b, 'imageUrl') || Object.prototype.hasOwnProperty.call(b, 'image_url');
+      let nextImageUrl: string | null = null;
+      if (hasImageUrlPatch) {
+        const rawImageUrl = Object.prototype.hasOwnProperty.call(b, 'imageUrl') ? b.imageUrl : b.image_url;
+        const imageCheck = validateCatalogueImageUrl(rawImageUrl);
+        if (!imageCheck.ok) {
+          return res.status(400).json({ error: imageCheck.error, code: 'INVALID_CATALOGUE_IMAGE_URL' });
+        }
+        nextImageUrl = imageCheck.value;
+      }
       const product = await withPgTransaction(pool, async (c) => {
         const existing = await c.query(`SELECT * FROM catalogue_products WHERE id=$1 AND status='ACTIVE' FOR UPDATE`, [req.params.productId]);
         if (!existing.rows.length) return null;
@@ -1262,6 +1330,7 @@ export function createCatalogueRouter(
                barcode = COALESCE($6, barcode),
                attributes = $7,
                status = CASE WHEN $8 THEN 'ARCHIVED' ELSE status END,
+               image_url = CASE WHEN $10 THEN $11 ELSE image_url END,
                updated_at = CURRENT_TIMESTAMP
            WHERE id = $9
            RETURNING *`,
@@ -1274,7 +1343,9 @@ export function createCatalogueRouter(
             text(b.barcode, 80),
             JSON.stringify(validatedAttrs),
             b.archive === true,
-            req.params.productId
+            req.params.productId,
+            hasImageUrlPatch,
+            nextImageUrl
           ]
         );
         return updated.rows[0];

@@ -6,20 +6,30 @@ import {
   AdminDemoPricingOption,
   AdminFulfilmentOrder,
   AdminFulfilmentOrderDetail,
+  AdminFulfilmentQueueStoreOption,
   AdminFulfilmentQueueSummary,
   AdminFulfilmentSection,
   AdminUnpaidExpiredResponse,
   approveAdminDemoOrderPayment,
   approveAdminOrderFulfilment,
+  cancelAdminDemoOrder,
+  confirmAdminStorePickupCollection,
   fetchAdminDemoPricing,
   fetchAdminFulfilmentOrderDetail,
   fetchAdminFulfilmentQueue,
   fetchAdminUnpaidExpired,
   FulfilmentOption,
+  initiateAdminDemoDelivery,
+  markAdminStorePickupReady,
+  recordAdminDemoCashPayment,
+  recordAdminDemoUpiPayment,
+  rejectAdminDemoOrderPayment,
   rejectAdminOrderFulfilment,
+  reverseAdminDemoOrderPayment,
   updateAdminBuyerUnpaidPolicy,
   updateAdminDemoPricingOption
 } from '../../utils/adminFulfilment';
+import { AdminDeliveryAction, applyAdminDeliveryAction } from '../../utils/adminDeliveries';
 import { AdminOrderReviewPanel } from './AdminOrderReviewPanel';
 
 export interface AdminFulfilmentTabProps {
@@ -73,28 +83,46 @@ const SECTION_CONFIG: ReadonlyArray<{
   emptyText: string;
 }> = [
   {
+    id: 'ALL',
+    label: 'All Orders',
+    description: 'Complete Admin visibility across incoming, demo payment, fulfilment, delivery, and store pickup orders.',
+    emptyText: 'No orders match the current filters.'
+  },
+  {
+    id: 'PENDING_SELLER',
+    label: 'Pending Seller',
+    description: 'Incoming buyer orders awaiting initial Seller acceptance before payment or demo confirmation.',
+    emptyText: 'No orders are currently awaiting Seller acceptance.'
+  },
+  {
     id: 'AWAITING_PAYMENT',
     label: 'A. Awaiting Payment',
-    description: 'Orders accepted by Sellers but awaiting Razorpay capture. Not eligible for approval.',
-    emptyText: 'No accepted orders are currently awaiting online payment.'
+    description: 'Orders accepted by Sellers awaiting Razorpay capture or Admin Demo Cash / Demo UPI confirmation.',
+    emptyText: 'No accepted orders are currently awaiting payment.'
   },
   {
     id: 'PENDING_APPROVAL',
     label: 'B. Payment Verified — Awaiting Admin Approval',
-    description: 'Captured Razorpay payments awaiting Admin review before unlocking Seller packing.',
+    description: 'Verified Razorpay or Demo Cash / Demo UPI orders awaiting Admin fulfilment approval before packing.',
     emptyText: 'No payment-verified orders are currently awaiting Admin approval.'
   },
   {
     id: 'APPROVED',
     label: 'C. Approved for Fulfilment',
-    description: 'Orders approved by Admin with live Seller packing, ready-for-pickup, and collection status.',
+    description: 'Orders approved by Admin showing live Seller packing, Admin delivery simulation, or store counter collection.',
     emptyText: 'No orders have been approved for fulfilment yet.'
   },
   {
     id: 'REJECTED',
     label: 'D. Rejected Orders',
-    description: 'Orders rejected during Admin review, showing rejection reason, refund status, and stock release.',
+    description: 'Orders rejected during Seller or Admin review, showing rejection reason and stock release.',
     emptyText: 'No rejected orders found.'
+  },
+  {
+    id: 'CANCELLED',
+    label: 'E. Cancelled / Expired',
+    description: 'Orders cancelled by Buyer or Admin or expired after payment deadline, with stock released.',
+    emptyText: 'No cancelled or expired orders found.'
   }
 ];
 
@@ -109,6 +137,11 @@ export const AdminFulfilmentTab: React.FC<AdminFulfilmentTabProps> = ({
   // Approval Queue State
   const [section, setSection] = useState<AdminFulfilmentSection>('PENDING_APPROVAL');
   const [optionFilter, setOptionFilter] = useState<'ALL' | FulfilmentOption>('ALL');
+  const [paymentMethodFilter, setPaymentMethodFilter] = useState<'ALL' | 'UPI' | 'COD' | 'DEMO_CASH' | 'DEMO_UPI'>('ALL');
+  const [storeFilter, setStoreFilter] = useState('');
+  const [dateFrom, setDateFrom] = useState('');
+  const [dateTo, setDateTo] = useState('');
+  const [storesList, setStoresList] = useState<AdminFulfilmentQueueStoreOption[]>([]);
   const [searchInput, setSearchInput] = useState('');
   const [appliedSearch, setAppliedSearch] = useState('');
   const [queueOffset, setQueueOffset] = useState(0);
@@ -151,6 +184,10 @@ export const AdminFulfilmentTab: React.FC<AdminFulfilmentTabProps> = ({
       token,
       section,
       fulfilmentOption: optionFilter === 'ALL' ? undefined : optionFilter,
+      paymentMethod: paymentMethodFilter === 'ALL' ? undefined : paymentMethodFilter,
+      storeId: storeFilter || undefined,
+      dateFrom: dateFrom || undefined,
+      dateTo: dateTo || undefined,
       q: appliedSearch || undefined,
       limit: QUEUE_PAGE_SIZE,
       offset: queueOffset
@@ -167,11 +204,27 @@ export const AdminFulfilmentTab: React.FC<AdminFulfilmentTabProps> = ({
     setQueueOrders(res.data.orders);
     setQueueTotal(res.data.total);
     setQueueSummary(res.data.summary);
+    if (Array.isArray(res.data.storesList)) {
+      setStoresList(res.data.storesList);
+    }
     if (typeof res.data.demoPaymentModeEnabled === 'boolean') {
       setDemoPaymentModeEnabled(res.data.demoPaymentModeEnabled);
     }
     onPendingCountChange?.(res.data.summary.pendingApprovalCount);
-  }, [apiUrl, token, section, optionFilter, appliedSearch, queueOffset, onAuthExpired, onPendingCountChange]);
+  }, [
+    apiUrl,
+    token,
+    section,
+    optionFilter,
+    paymentMethodFilter,
+    storeFilter,
+    dateFrom,
+    dateTo,
+    appliedSearch,
+    queueOffset,
+    onAuthExpired,
+    onPendingCountChange
+  ]);
 
   const loadOrderDetail = useCallback(
     async (orderId: string) => {
@@ -288,6 +341,195 @@ export const AdminFulfilmentTab: React.FC<AdminFulfilmentTabProps> = ({
     return true;
   };
 
+  const handleConfirmDemoCash = async (orderId: string, reason: string, amountMinor?: number): Promise<boolean> => {
+    setMutatingOrder(true);
+    setNotice(null);
+    setErrorBanner(null);
+    const res = await recordAdminDemoCashPayment({ apiUrl, token, orderId, reason, amountMinor });
+    setMutatingOrder(false);
+    if (res.authExpired) {
+      onAuthExpired(res.error || undefined);
+      return false;
+    }
+    if (!res.ok) {
+      setErrorBanner(res.error || 'Failed to record Demo Cash Collected.');
+      return false;
+    }
+    setNotice(
+      `Demo Cash Collected recorded for #${orderId.slice(0, 8)} (DEMO SIMULATION — no real financial record modified).`
+    );
+    await Promise.all([loadQueue(), loadOrderDetail(orderId)]);
+    return true;
+  };
+
+  const handleConfirmDemoUpi = async (orderId: string, reason: string, amountMinor?: number): Promise<boolean> => {
+    setMutatingOrder(true);
+    setNotice(null);
+    setErrorBanner(null);
+    const res = await recordAdminDemoUpiPayment({ apiUrl, token, orderId, reason, amountMinor });
+    setMutatingOrder(false);
+    if (res.authExpired) {
+      onAuthExpired(res.error || undefined);
+      return false;
+    }
+    if (!res.ok) {
+      setErrorBanner(res.error || 'Failed to record Demo UPI Payment Confirmed.');
+      return false;
+    }
+    setNotice(
+      `Demo UPI Payment Confirmed recorded for #${orderId.slice(0, 8)} (DEMO SIMULATION — no real Razorpay record created).`
+    );
+    await Promise.all([loadQueue(), loadOrderDetail(orderId)]);
+    return true;
+  };
+
+  const handleReverseDemoPayment = async (orderId: string, reason: string): Promise<boolean> => {
+    setMutatingOrder(true);
+    setNotice(null);
+    setErrorBanner(null);
+    const res = await reverseAdminDemoOrderPayment({ apiUrl, token, orderId, reason });
+    setMutatingOrder(false);
+    if (res.authExpired) {
+      onAuthExpired(res.error || undefined);
+      return false;
+    }
+    if (!res.ok) {
+      setErrorBanner(res.error || 'Failed to reverse demo payment confirmation.');
+      return false;
+    }
+    setNotice(`Demo payment reversed for #${orderId.slice(0, 8)} and logged to audit ledger.`);
+    await Promise.all([loadQueue(), loadOrderDetail(orderId)]);
+    return true;
+  };
+
+  const handleRejectDemoPayment = async (orderId: string, reason: string): Promise<boolean> => {
+    setMutatingOrder(true);
+    setNotice(null);
+    setErrorBanner(null);
+    const res = await rejectAdminDemoOrderPayment({ apiUrl, token, orderId, reason });
+    setMutatingOrder(false);
+    if (res.authExpired) {
+      onAuthExpired(res.error || undefined);
+      return false;
+    }
+    if (!res.ok) {
+      setErrorBanner(res.error || 'Failed to reject demo payment confirmation.');
+      return false;
+    }
+    setNotice(`Demo payment rejected for #${orderId.slice(0, 8)}.`);
+    await Promise.all([loadQueue(), loadOrderDetail(orderId)]);
+    return true;
+  };
+
+  const handleInitiateDelivery = async (orderId: string, reason?: string): Promise<boolean> => {
+    setMutatingOrder(true);
+    setNotice(null);
+    setErrorBanner(null);
+    const res = await initiateAdminDemoDelivery({ apiUrl, token, orderId, reason });
+    setMutatingOrder(false);
+    if (res.authExpired) {
+      onAuthExpired(res.error || undefined);
+      return false;
+    }
+    if (!res.ok || !res.data) {
+      setErrorBanner(res.error || 'Failed to initiate simulated delivery.');
+      return false;
+    }
+    setNotice(`Simulated delivery initiated (${res.data.delivery.partnerReference}) for #${orderId.slice(0, 8)}.`);
+    await Promise.all([loadQueue(), loadOrderDetail(orderId)]);
+    return true;
+  };
+
+  const handleDeliveryAction = async (
+    deliveryId: string,
+    action: AdminDeliveryAction,
+    reason?: string
+  ): Promise<boolean> => {
+    setMutatingOrder(true);
+    setNotice(null);
+    setErrorBanner(null);
+    const res = await applyAdminDeliveryAction({
+      apiUrl,
+      token,
+      deliveryId,
+      action,
+      body: reason ? { reason } : {}
+    });
+    setMutatingOrder(false);
+    if (res.authExpired) {
+      onAuthExpired(res.error || undefined);
+      return false;
+    }
+    if (!res.ok || !res.data) {
+      setErrorBanner(res.error || 'Failed to advance simulated delivery state.');
+      return false;
+    }
+    setNotice(`Simulated delivery updated to ${res.data.delivery.status}.`);
+    if (selectedOrderId) {
+      await Promise.all([loadQueue(), loadOrderDetail(selectedOrderId)]);
+    } else {
+      await loadQueue();
+    }
+    return true;
+  };
+
+  const handlePickupReady = async (orderId: string, note?: string): Promise<boolean> => {
+    setMutatingOrder(true);
+    setNotice(null);
+    setErrorBanner(null);
+    const res = await markAdminStorePickupReady({ apiUrl, token, orderId, note });
+    setMutatingOrder(false);
+    if (res.authExpired) {
+      onAuthExpired(res.error || undefined);
+      return false;
+    }
+    if (!res.ok) {
+      setErrorBanner(res.error || 'Failed to mark Store Pickup order ready for collection.');
+      return false;
+    }
+    setNotice(`Store Pickup order #${orderId.slice(0, 8)} marked READY_FOR_COLLECTION.`);
+    await Promise.all([loadQueue(), loadOrderDetail(orderId)]);
+    return true;
+  };
+
+  const handleConfirmCollection = async (orderId: string, note?: string): Promise<boolean> => {
+    setMutatingOrder(true);
+    setNotice(null);
+    setErrorBanner(null);
+    const res = await confirmAdminStorePickupCollection({ apiUrl, token, orderId, note });
+    setMutatingOrder(false);
+    if (res.authExpired) {
+      onAuthExpired(res.error || undefined);
+      return false;
+    }
+    if (!res.ok) {
+      setErrorBanner(res.error || 'Failed to confirm Store Pickup customer collection.');
+      return false;
+    }
+    setNotice(`Store Pickup order #${orderId.slice(0, 8)} marked COLLECTED.`);
+    await Promise.all([loadQueue(), loadOrderDetail(orderId)]);
+    return true;
+  };
+
+  const handleCancelOrder = async (orderId: string, reason: string): Promise<boolean> => {
+    setMutatingOrder(true);
+    setNotice(null);
+    setErrorBanner(null);
+    const res = await cancelAdminDemoOrder({ apiUrl, token, orderId, reason });
+    setMutatingOrder(false);
+    if (res.authExpired) {
+      onAuthExpired(res.error || undefined);
+      return false;
+    }
+    if (!res.ok) {
+      setErrorBanner(res.error || 'Failed to cancel order.');
+      return false;
+    }
+    setNotice(`Order #${orderId.slice(0, 8)} cancelled and reserved stock released.`);
+    await Promise.all([loadQueue(), loadOrderDetail(orderId)]);
+    return true;
+  };
+
   const handleRejectOrder = async (orderId: string, reason: string): Promise<boolean> => {
     setMutatingOrder(true);
     setNotice(null);
@@ -390,10 +632,13 @@ export const AdminFulfilmentTab: React.FC<AdminFulfilmentTabProps> = ({
 
   const getSectionCount = (secId: AdminFulfilmentSection): number | undefined => {
     if (!queueSummary) return undefined;
+    if (secId === 'ALL') return queueSummary.totalOrdersCount;
+    if (secId === 'PENDING_SELLER') return queueSummary.awaitingSellerAcceptanceCount;
     if (secId === 'AWAITING_PAYMENT') return queueSummary.awaitingPaymentCount;
     if (secId === 'PENDING_APPROVAL') return queueSummary.pendingApprovalCount;
     if (secId === 'APPROVED') return queueSummary.approvedCount;
     if (secId === 'REJECTED') return queueSummary.rejectedCount;
+    if (secId === 'CANCELLED') return queueSummary.cancelledCount;
     return undefined;
   };
 
@@ -433,21 +678,38 @@ export const AdminFulfilmentTab: React.FC<AdminFulfilmentTabProps> = ({
               onRefresh={() => void loadOrderDetail(selectedOrderId)}
               onApprove={handleApproveOrder}
               onApproveDemoPayment={handleApproveDemoPayment}
+              onConfirmDemoCash={handleConfirmDemoCash}
+              onConfirmDemoUpi={handleConfirmDemoUpi}
+              onReverseDemoPayment={handleReverseDemoPayment}
+              onRejectDemoPayment={handleRejectDemoPayment}
+              onInitiateDelivery={handleInitiateDelivery}
+              onDeliveryAction={handleDeliveryAction}
+              onPickupReady={handlePickupReady}
+              onConfirmCollection={handleConfirmCollection}
+              onCancelOrder={handleCancelOrder}
               onReject={handleRejectOrder}
             />
           ) : (
             <div className="bg-surface-container-lowest p-5 sm:p-6 rounded-xl border border-outline-variant flex flex-col gap-5">
               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
                 <div>
-                  <div className="flex items-center gap-2">
+                  <div className="flex flex-wrap items-center gap-2">
                     <ShieldCheck className="w-5 h-5 text-primary" aria-hidden="true" />
                     <h1 className="font-display text-xl font-bold text-on-surface">
-                      Payment &amp; Fulfilment Approval
+                      Admin Demo Operations &amp; Fulfilment Control
                     </h1>
+                    {demoPaymentModeEnabled && (
+                      <span
+                        data-testid="admin-demo-simulation-mode-badge"
+                        className="px-2.5 py-0.5 rounded-full text-[11px] font-bold bg-indigo-500/15 text-indigo-800 dark:text-indigo-200 border border-indigo-500/30"
+                      >
+                        DEMO SIMULATION ENABLED
+                      </span>
+                    )}
                   </div>
                   <p className="text-sm text-on-surface-variant mt-0.5">
-                    Review captured Razorpay payments per order before approving store packing. Admin cannot mark
-                    unpaid orders as paid.
+                    Manage Demo Cash / Demo UPI confirmation, Admin fulfilment approval, simulated delivery stages, and
+                    store pickup collection without touching real Razorpay transactions.
                   </p>
                 </div>
                 <button
@@ -461,25 +723,31 @@ export const AdminFulfilmentTab: React.FC<AdminFulfilmentTabProps> = ({
               </div>
 
               {queueSummary && (
-                <div className="grid grid-cols-2 md:grid-cols-6 gap-3 tabular-nums">
+                <div className="grid grid-cols-2 sm:grid-cols-4 xl:grid-cols-8 gap-2.5 tabular-nums">
                   {[
+                    { label: 'Total Orders', value: queueSummary.totalOrdersCount, accent: 'bg-surface-container-low border-outline-variant' },
+                    { label: 'Pending Seller', value: queueSummary.awaitingSellerAcceptanceCount, accent: 'bg-surface-container-low border-outline-variant' },
                     { label: 'Awaiting Payment', value: queueSummary.awaitingPaymentCount, accent: 'bg-surface-container-low border-outline-variant' },
-                    { label: 'Payment Verified', value: queueSummary.pendingApprovalCount, accent: 'bg-amber-500/10 border-amber-500/30' },
+                    { label: 'Demo Cash', value: queueSummary.demoCashCollectedCount, accent: 'bg-emerald-500/10 border-emerald-500/30' },
+                    { label: 'Demo UPI', value: queueSummary.demoUpiConfirmedCount, accent: 'bg-indigo-500/10 border-indigo-500/30' },
+                    { label: 'Ready Approval', value: queueSummary.pendingApprovalCount, accent: 'bg-amber-500/10 border-amber-500/30' },
+                    { label: 'Packing / Ready', value: queueSummary.packingCount + queueSummary.awaitingPickupCount, accent: 'bg-primary/10 border-primary/30' },
+                    { label: 'OFD / Delivered', value: `${queueSummary.outForDeliveryCount} / ${queueSummary.deliveredCount}`, accent: 'bg-emerald-500/10 border-emerald-500/30' },
+                    { label: 'Pickup Ready/Done', value: `${queueSummary.storePickupReadyCount} / ${queueSummary.storePickupCollectedCount}`, accent: 'bg-primary/10 border-primary/30' },
                     { label: 'Approved', value: queueSummary.approvedCount, accent: 'bg-emerald-500/10 border-emerald-500/30' },
-                    { label: 'Rejected', value: queueSummary.rejectedCount, accent: 'bg-error/10 border-error/30' },
-                    { label: 'Pickup Ready', value: queueSummary.storePickupReadyCount, accent: 'bg-primary/10 border-primary/30' },
-                    { label: 'Late Capture Flags', value: queueSummary.lateCaptureCount, accent: 'bg-surface-container-low border-outline-variant' }
+                    { label: 'Exceptions', value: queueSummary.deliveryExceptionCount, accent: 'bg-amber-500/10 border-amber-500/30' },
+                    { label: 'Rejected / Cancel', value: `${queueSummary.rejectedCount} / ${queueSummary.cancelledCount}`, accent: 'bg-error/10 border-error/30' }
                   ].map((stat) => (
-                    <div key={stat.label} className={`p-3 rounded-xl border ${stat.accent}`}>
-                      <p className="text-[11px] font-semibold text-on-surface-variant">{stat.label}</p>
-                      <p className="font-display text-xl font-bold text-on-surface mt-0.5">{stat.value}</p>
+                    <div key={stat.label} className={`p-2.5 rounded-xl border ${stat.accent}`}>
+                      <p className="text-[10px] font-semibold text-on-surface-variant">{stat.label}</p>
+                      <p className="font-display text-lg font-bold text-on-surface mt-0.5">{stat.value}</p>
                     </div>
                   ))}
                 </div>
               )}
 
-              {/* Sections A, B, C, D */}
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-2" role="tablist" aria-label="Approval workflow sections">
+              {/* Sections */}
+              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 xl:grid-cols-7 gap-2" role="tablist" aria-label="Approval workflow sections">
                 {SECTION_CONFIG.map((tab) => {
                   const active = section === tab.id;
                   const cnt = getSectionCount(tab.id);
@@ -563,6 +831,63 @@ export const AdminFulfilmentTab: React.FC<AdminFulfilmentTabProps> = ({
                     <option value="ECO_DELIVERY">Eco Delivery</option>
                     <option value="STORE_PICKUP">Store Pickup</option>
                   </select>
+                  <select
+                    aria-label="Filter by payment method"
+                    value={paymentMethodFilter}
+                    onChange={(e) => {
+                      setPaymentMethodFilter(
+                        e.target.value as 'ALL' | 'UPI' | 'COD' | 'DEMO_CASH' | 'DEMO_UPI'
+                      );
+                      setQueueOffset(0);
+                    }}
+                    data-testid="admin-fulfilment-payment-filter"
+                    className="px-2.5 py-1.5 rounded-lg bg-surface-container-lowest border border-outline-variant text-xs text-on-surface outline-none"
+                  >
+                    <option value="ALL">All Payment Methods</option>
+                    <option value="UPI">UPI</option>
+                    <option value="COD">COD</option>
+                    <option value="DEMO_CASH">Demo Cash Collected</option>
+                    <option value="DEMO_UPI">Demo UPI Confirmed</option>
+                  </select>
+                  <select
+                    aria-label="Filter by merchant store"
+                    value={storeFilter}
+                    onChange={(e) => {
+                      setStoreFilter(e.target.value);
+                      setQueueOffset(0);
+                    }}
+                    data-testid="admin-fulfilment-store-filter"
+                    className="px-2.5 py-1.5 rounded-lg bg-surface-container-lowest border border-outline-variant text-xs text-on-surface outline-none max-w-[180px]"
+                  >
+                    <option value="">All Merchants</option>
+                    {storesList.map((st) => (
+                      <option key={st.storeId} value={st.storeId}>
+                        {st.storeName}
+                      </option>
+                    ))}
+                  </select>
+                  <input
+                    type="date"
+                    aria-label="Placed from date"
+                    value={dateFrom}
+                    onChange={(e) => {
+                      setDateFrom(e.target.value);
+                      setQueueOffset(0);
+                    }}
+                    data-testid="admin-fulfilment-date-from"
+                    className="px-2 py-1.5 rounded-lg bg-surface-container-lowest border border-outline-variant text-xs text-on-surface outline-none"
+                  />
+                  <input
+                    type="date"
+                    aria-label="Placed to date"
+                    value={dateTo}
+                    onChange={(e) => {
+                      setDateTo(e.target.value);
+                      setQueueOffset(0);
+                    }}
+                    data-testid="admin-fulfilment-date-to"
+                    className="px-2 py-1.5 rounded-lg bg-surface-container-lowest border border-outline-variant text-xs text-on-surface outline-none"
+                  />
                 </div>
               </div>
 
@@ -615,7 +940,14 @@ export const AdminFulfilmentTab: React.FC<AdminFulfilmentTabProps> = ({
                                   data-testid={`admin-queue-demo-badge-${ord.orderId}`}
                                   className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-indigo-500/15 text-indigo-800 dark:text-indigo-200 border border-indigo-500/30"
                                 >
-                                  DEMO PAYMENT APPROVED — NO REAL TRANSACTION
+                                  {ord.effectiveDemoPaymentMethod === 'DEMO_CASH'
+                                    ? 'DEMO CASH COLLECTED · DEMO PAYMENT APPROVED — NO REAL TRANSACTION'
+                                    : 'DEMO UPI CONFIRMED · DEMO PAYMENT APPROVED — NO REAL TRANSACTION'}
+                                </span>
+                              )}
+                              {ord.deliveryStatus && (
+                                <span className="px-2 py-0.5 rounded-full text-[11px] font-bold bg-primary/15 text-primary">
+                                  Delivery (Simulated): {ord.deliveryStatus}
                                 </span>
                               )}
                             </div>
@@ -685,6 +1017,21 @@ export const AdminFulfilmentTab: React.FC<AdminFulfilmentTabProps> = ({
                                     <span>Verified: <strong>{fmtTs(ord.paymentVerifiedAt)}</strong></span>
                                   </>
                                 )}
+                              </div>
+                            )}
+
+                            {(section === 'ALL' || section === 'PENDING_SELLER' || section === 'CANCELLED') && (
+                              <div className="flex flex-wrap gap-x-4 gap-y-1 text-xs text-on-surface-variant">
+                                <span>
+                                  Total: <strong>{fmtInr(ord.totalMinor, ord.paymentCurrency)}</strong>
+                                </span>
+                                <span>
+                                  Method: <strong>{ord.effectiveDemoPaymentMethod || ord.paymentMethod}</strong>
+                                </span>
+                                <span>
+                                  Stage: <strong className="text-on-surface">{formatPackingProgressLabel(ord)}</strong>
+                                </span>
+                                <span>Placed: <strong>{fmtTs(ord.placedAt)}</strong></span>
                               </div>
                             )}
 

@@ -115,8 +115,11 @@ export interface SellerOrderSummaryRecord {
   fulfilmentRejectionReason?: string | null;
   lateCaptureReconciliationRequired?: boolean;
   isDemoPaymentApproved?: boolean;
+  effectiveDemoPaymentStatus?: string;
+  effectiveDemoPaymentMethod?: 'DEMO_CASH' | 'DEMO_UPI' | null;
   demoPaymentApproval?: {
     approvalMode: 'DEMO_MANUAL';
+    demoPaymentMethod?: 'DEMO_CASH' | 'DEMO_UPI';
     isDemo: true;
     status: 'APPROVED';
     reason: string;
@@ -389,7 +392,8 @@ export function getSellerFulfilmentStageMeta(order: {
 export function getSellerPaymentStatusMeta(
   paymentMethod: SellerPaymentMethod,
   paymentStatus: SellerPaymentStatus,
-  isDemoPaymentApproved?: boolean
+  isDemoPaymentApproved?: boolean,
+  effectiveDemoPaymentMethod?: 'DEMO_CASH' | 'DEMO_UPI' | null
 ): {
   methodLabel: string;
   statusLabel: string;
@@ -406,9 +410,15 @@ export function getSellerPaymentStatusMeta(
     };
   }
   if (isDemoPaymentApproved) {
+    const modePrefix =
+      effectiveDemoPaymentMethod === 'DEMO_CASH'
+        ? 'Demo Cash Collected · '
+        : effectiveDemoPaymentMethod === 'DEMO_UPI'
+          ? 'Demo UPI Confirmed · '
+          : '';
     return {
       methodLabel,
-      statusLabel: 'DEMO PAYMENT APPROVED — NO REAL TRANSACTION',
+      statusLabel: `${modePrefix}DEMO PAYMENT APPROVED — NO REAL TRANSACTION`,
       toneClass: 'bg-indigo-500/15 text-indigo-800 dark:text-indigo-200 border border-indigo-500/30',
       helper:
         'Demo Payment Approved for demonstration only. Actual paymentStatus remains PENDING; no real payment was collected or transferred.'

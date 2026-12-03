@@ -366,7 +366,7 @@ async function runTests(): Promise<void> {
         global_name: null,
         store_product_name: 'Homemade Besan Ladoo',
         brand: null,
-        category: 'SNACKS',
+        category: 'PANTRY',
         variant_name: '250 g Box',
         product_description: 'Made daily in store kitchen',
         attributes: { unit: 'G', vegetarian: true }
@@ -387,7 +387,7 @@ async function runTests(): Promise<void> {
         global_name: null,
         store_product_name: 'Homemade Besan Ladoo',
         brand: null,
-        category: 'SNACKS',
+        category: 'PANTRY',
         variant_name: '500 g Box',
         product_description: 'Made daily in store kitchen',
         attributes: { unit: 'G', vegetarian: true }
@@ -408,7 +408,7 @@ async function runTests(): Promise<void> {
         global_name: 'Global Biscuit',
         store_product_name: null,
         brand: 'Parle',
-        category: 'SNACKS',
+        category: 'GROCERY',
         variant_name: null
       }
     ];
@@ -588,8 +588,12 @@ async function runTests(): Promise<void> {
     assert.equal(expired.status, 'unauthenticated');
     assert.equal(expired.token, null);
 
-    assert.equal(BUYER_GROCERY_CATEGORIES.length, 9);
-    assert.equal(formatGroceryCategoryLabel('FRESH_PRODUCE'), 'Fresh Produce');
+    assert.equal(BUYER_GROCERY_CATEGORIES.length, 7);
+    assert.equal(
+      BUYER_GROCERY_CATEGORIES.some((c) => c.value === 'FRESH_PRODUCE' || c.value === 'SNACKS'),
+      false
+    );
+    assert.equal(formatGroceryCategoryLabel('DAIRY'), 'Dairy & Refrigerated');
     assert.equal(formatInrPrice(125), '₹125');
 
     passed.push('6-api-errors-and-session-expiry');

@@ -230,7 +230,14 @@ async function lockListingAndStoreForCart(
             spl.status,
             spl.is_available,
             spl.images AS listing_images,
-            COALESCE(ssp.images, '[]'::jsonb) AS product_images,
+            COALESCE(
+              NULLIF(ssp.images, '[]'::jsonb),
+              CASE
+                WHEN p.image_url IS NOT NULL AND btrim(p.image_url) <> ''
+                  THEN jsonb_build_array(p.image_url)
+                ELSE '[]'::jsonb
+              END
+            ) AS product_images,
             spl.catalogue_product_id,
             spl.catalogue_variant_id,
             spl.store_specific_product_id,
@@ -403,7 +410,14 @@ export async function getCartWithItems(
             spl.status AS listing_status,
             spl.is_available,
             spl.images AS listing_images,
-            COALESCE(ssp.images, '[]'::jsonb) AS product_images,
+            COALESCE(
+              NULLIF(ssp.images, '[]'::jsonb),
+              CASE
+                WHEN p.image_url IS NOT NULL AND btrim(p.image_url) <> ''
+                  THEN jsonb_build_array(p.image_url)
+                ELSE '[]'::jsonb
+              END
+            ) AS product_images,
             COALESCE(cv.name, ssv.name) AS variant_name,
             (
               (spl.catalogue_product_id IS NOT NULL AND p.status = 'ACTIVE' AND (spl.catalogue_variant_id IS NULL OR cv.status = 'ACTIVE'))
@@ -759,7 +773,14 @@ export async function checkoutPreview(
             spl.status AS listing_status,
             spl.is_available,
             spl.images AS listing_images,
-            COALESCE(ssp.images, '[]'::jsonb) AS product_images,
+            COALESCE(
+              NULLIF(ssp.images, '[]'::jsonb),
+              CASE
+                WHEN p.image_url IS NOT NULL AND btrim(p.image_url) <> ''
+                  THEN jsonb_build_array(p.image_url)
+                ELSE '[]'::jsonb
+              END
+            ) AS product_images,
             COALESCE(cv.name, ssv.name) AS variant_name,
             (
               (spl.catalogue_product_id IS NOT NULL AND p.status = 'ACTIVE' AND (spl.catalogue_variant_id IS NULL OR cv.status = 'ACTIVE'))

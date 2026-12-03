@@ -10,6 +10,10 @@ export function getBuyerDiscoveryRoom(buyerUserId: string): string {
   return `discovery:buyer:${buyerUserId}`;
 }
 
+export function getStoreDiscoveryRoom(storeId: string): string {
+  return `discovery:store:${storeId}`;
+}
+
 export interface StorefrontAvailabilityChangedEvent {
   storeId: string;
   isOpen: boolean;
@@ -45,6 +49,18 @@ export interface BuyerAddressChangedEvent {
   emittedAt: string;
 }
 
+export interface OrderUpdatedEvent {
+  orderId: string;
+  storeId: string;
+  action: string;
+  orderStatus?: string;
+  fulfilmentStage?: string;
+  deliveryStatus?: string | null;
+  demoPaymentStatus?: string | null;
+  reason?: string | null;
+  emittedAt: string;
+}
+
 export interface DiscoveryEventPublisher {
   emitStorefrontAvailabilityChanged: (payload: Omit<StorefrontAvailabilityChangedEvent, 'emittedAt'>) => void;
   emitStorefrontInventoryChanged: (payload: Omit<StorefrontInventoryChangedEvent, 'emittedAt'>) => void;
@@ -54,6 +70,10 @@ export interface DiscoveryEventPublisher {
     buyerUserId: string,
     payload: Omit<BuyerAddressChangedEvent, 'emittedAt'>
   ) => void;
+  emitOrderUpdated: (
+    targets: { buyerId?: string | null; storeId?: string | null },
+    payload: Omit<OrderUpdatedEvent, 'emittedAt'>
+  ) => void;
 }
 
 export const NOOP_DISCOVERY_PUBLISHER: DiscoveryEventPublisher = {
@@ -61,13 +81,15 @@ export const NOOP_DISCOVERY_PUBLISHER: DiscoveryEventPublisher = {
   emitStorefrontInventoryChanged: () => {},
   emitStorefrontLocationChanged: () => {},
   emitMarketplaceDiscoveryInvalidated: () => {},
-  emitBuyerAddressChanged: () => {}
+  emitBuyerAddressChanged: () => {},
+  emitOrderUpdated: () => {}
 };
 
 export interface DiscoverySocketHubDeps {
   io: SocketIOServer;
   config: GatewayConfig;
   customerPool: Pick<StrictPgPool, 'query'>;
+  merchantPool?: Pick<StrictPgPool, 'query'>;
   isFanoutReady: () => boolean;
   enableRedisAdapter: boolean;
 }
@@ -85,7 +107,7 @@ export interface DiscoverySocketHubDeps {
 export function attachDiscoverySocketHandlers(deps: DiscoverySocketHubDeps): {
   publisher: DiscoveryEventPublisher;
 } {
-  const { io, config, customerPool, isFanoutReady, enableRedisAdapter } = deps;
+  const { io, config, customerPool, merchantPool, isFanoutReady, enableRedisAdapter } = deps;
   const nsp = io.of('/discovery');
 
   nsp.use(async (socket: Socket, next) => {
@@ -112,6 +134,23 @@ export function attachDiscoverySocketHandlers(deps: DiscoverySocketHubDeps): {
           } catch (err) {
             console.warn(`[SocketIO:Discovery] Buyer lookup degraded: ${sanitizeErrorForLog(err)}`);
           }
+        } else if (verification.ok && verification.principal.role === 'SELLER' && merchantPool) {
+          try {
+            const membershipRes = await merchantPool.query(
+              `SELECT sm.merchant_id
+               FROM store_memberships sm
+               JOIN seller_accounts sa ON sa.id = sm.seller_account_id
+               WHERE sm.seller_account_id = $1
+                 AND sm.status = 'ACTIVE'
+                 AND sa.status = 'ACTIVE'`,
+              [verification.principal.sub]
+            );
+            if (membershipRes.rows.length > 0) {
+              socket.data.sellerStoreIds = membershipRes.rows.map((r: any) => String(r.merchant_id));
+            }
+          } catch (err) {
+            console.warn(`[SocketIO:Discovery] Seller lookup degraded: ${sanitizeErrorForLog(err)}`);
+          }
         }
       }
 
@@ -127,12 +166,21 @@ export function attachDiscoverySocketHandlers(deps: DiscoverySocketHubDeps): {
     if (buyerUserId) {
       void socket.join(getBuyerDiscoveryRoom(buyerUserId));
     }
+    const sellerStoreIds = Array.isArray(socket.data.sellerStoreIds)
+      ? (socket.data.sellerStoreIds as string[])
+      : [];
+    for (const storeId of sellerStoreIds) {
+      if (storeId) {
+        void socket.join(getStoreDiscoveryRoom(storeId));
+      }
+    }
 
     socket.on('discovery:ping', (ack?: (res: Record<string, unknown>) => void) => {
       if (typeof ack === 'function') {
         ack({
           ok: true,
           authenticatedBuyer: Boolean(buyerUserId),
+          authenticatedSeller: sellerStoreIds.length > 0,
           fanoutReady: !enableRedisAdapter || isFanoutReady()
         });
       }
@@ -178,6 +226,18 @@ export function attachDiscoverySocketHandlers(deps: DiscoverySocketHubDeps): {
         ...payload,
         emittedAt: new Date().toISOString()
       });
+    },
+    emitOrderUpdated(targets, payload) {
+      const envelope = {
+        ...payload,
+        emittedAt: new Date().toISOString()
+      };
+      if (targets.buyerId) {
+        safeEmit(getBuyerDiscoveryRoom(targets.buyerId), 'order.updated', envelope);
+      }
+      if (targets.storeId) {
+        safeEmit(getStoreDiscoveryRoom(targets.storeId), 'order.updated', envelope);
+      }
     }
   };
 

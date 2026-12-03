@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { io, Socket } from 'socket.io-client';
 import { AuthorizedSellerStore, hasSellerPermission } from '../../utils/sellerSession';
 import {
   acceptSellerOrder,
@@ -398,6 +399,29 @@ export const SellerOrdersWorkspace: React.FC<SellerOrdersWorkspaceProps> = ({
     loadDelivery
   ]);
 
+  // Subscribe to Socket.IO /discovery for real-time order.updated events for this store.
+  useEffect(() => {
+    if (typeof window === 'undefined' || !token || !activeStore?.id || !canManageOrders) return;
+    const baseUrl = apiUrl.replace(/\/+$/, '');
+    const socket: Socket = io(`${baseUrl}/discovery`, {
+      auth: { token },
+      extraHeaders: { 'ngrok-skip-browser-warning': 'true' },
+      transports: ['websocket', 'polling'],
+      reconnection: true
+    });
+    socket.on('order.updated', (payload: Record<string, unknown>) => {
+      if (!payload || typeof payload !== 'object') return;
+      const storeId = typeof payload.storeId === 'string' ? payload.storeId : undefined;
+      if (!storeId || storeId === activeStore.id) {
+        setRefreshTick((t) => t + 1);
+      }
+    });
+    return () => {
+      socket.removeAllListeners();
+      socket.disconnect();
+    };
+  }, [apiUrl, token, activeStore?.id, canManageOrders]);
+
   const handleConfirmAccept = async () => {
     if (!actionModal || actionSubmitting) return;
     const requestedStoreId = activeStore.id;
@@ -728,7 +752,8 @@ export const SellerOrdersWorkspace: React.FC<SellerOrdersWorkspaceProps> = ({
               const payMeta = getSellerPaymentStatusMeta(
                 ord.paymentMethod,
                 ord.paymentStatus,
-                ord.isDemoPaymentApproved
+                ord.isDemoPaymentApproved,
+                ord.effectiveDemoPaymentMethod
               );
               const buyerSummary = extractFulfilmentBuyerSummary(ord);
               const isSelected = selectedOrderId === ord.id;

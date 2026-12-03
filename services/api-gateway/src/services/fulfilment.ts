@@ -404,22 +404,49 @@ export async function appendOrderFulfilmentAudit(
   );
 }
 
+export type DemoFulfilmentConfig = Pick<
+  GatewayConfig,
+  'nodeEnv' | 'demoManualPaymentApprovalEnabled' | 'capstoneDemoMode' | 'razorpayMode'
+>;
+
+export const DEMO_PAYMENT_METHODS = ['DEMO_CASH', 'DEMO_UPI'] as const;
+export type DemoPaymentMethod = (typeof DEMO_PAYMENT_METHODS)[number];
+
+export const DEMO_PAYMENT_EVENT_TYPES = [
+  'DEMO_CASH_COLLECTED',
+  'DEMO_UPI_CONFIRMED',
+  'DEMO_PAYMENT_REJECTED',
+  'DEMO_PAYMENT_REVERSED'
+] as const;
+export type DemoPaymentEventType = (typeof DEMO_PAYMENT_EVENT_TYPES)[number];
+
 export const DEMO_PAYMENT_CONFIRMATION_STATEMENT =
   'This is a demonstration-only payment approval. No real payment has been received, and no money has been collected or transferred.';
 
-export function isDemoPaymentModeEnabled(
-  config?: Pick<GatewayConfig, 'nodeEnv' | 'demoManualPaymentApprovalEnabled'>
-): boolean {
-  if (!config) return false;
-  return config.nodeEnv !== 'production' && config.demoManualPaymentApprovalEnabled === true;
+export function isDemoPaymentModeEnabled(config?: DemoFulfilmentConfig): boolean {
+  if (!config || config.razorpayMode === 'live') return false;
+  return Boolean(
+    config.capstoneDemoMode === true ||
+      (config.nodeEnv !== 'production' && config.demoManualPaymentApprovalEnabled === true)
+  );
 }
 
-export async function isOrderClearedByDemoPayment(
+export async function hasActiveDemoPaymentRecord(
   client: Pick<StrictPgClient, 'query'>,
-  orderId: string,
-  config?: Pick<GatewayConfig, 'nodeEnv' | 'demoManualPaymentApprovalEnabled'>
+  orderId: string
 ): Promise<boolean> {
-  if (!isDemoPaymentModeEnabled(config)) return false;
+  const evRes = await client.query(
+    `SELECT new_demo_status
+     FROM demo_order_payment_events
+     WHERE order_id = $1 AND is_demo = true
+     ORDER BY created_at DESC, id DESC
+     LIMIT 1`,
+    [orderId]
+  );
+  if (evRes.rows.length > 0) {
+    const st = String(evRes.rows[0].new_demo_status || '');
+    return st === 'DEMO_CASH_COLLECTED' || st === 'DEMO_UPI_CONFIRMED';
+  }
   const res = await client.query(
     `SELECT 1 FROM demo_order_payment_approvals
      WHERE order_id = $1 AND approval_mode = 'DEMO_MANUAL' AND is_demo = true AND status = 'APPROVED'
@@ -427,6 +454,15 @@ export async function isOrderClearedByDemoPayment(
     [orderId]
   );
   return res.rows.length > 0;
+}
+
+export async function isOrderClearedByDemoPayment(
+  client: Pick<StrictPgClient, 'query'>,
+  orderId: string,
+  config?: DemoFulfilmentConfig
+): Promise<boolean> {
+  if (!isDemoPaymentModeEnabled(config)) return false;
+  return hasActiveDemoPaymentRecord(client, orderId);
 }
 
 async function queueDualOrderNotification(
@@ -442,7 +478,10 @@ async function queueDualOrderNotification(
       | 'PICKUP_COLLECTED'
       | 'ORDER_PAYMENT_REMINDER'
       | 'ORDER_PAYMENT_EXPIRED'
-      | 'DEMO_PAYMENT_APPROVED';
+      | 'DEMO_PAYMENT_APPROVED'
+      | 'DEMO_CASH_COLLECTED'
+      | 'DEMO_PAYMENT_REJECTED'
+      | 'DEMO_PAYMENT_REVERSED';
     payload: Record<string, unknown>;
     notifyOwner: boolean;
     notifyBuyer: boolean;
@@ -503,6 +542,46 @@ export interface AdminFulfilmentAuditRecord {
   newStage: string;
   previousApprovalStatus: string | null;
   newApprovalStatus: string | null;
+  actorType: string;
+  reason: string | null;
+  createdAt: string;
+}
+
+export interface AdminDemoPaymentEventRecord {
+  id: string;
+  orderId: string;
+  eventType: DemoPaymentEventType;
+  demoPaymentMethod: DemoPaymentMethod;
+  amountMinor: number;
+  currency: string;
+  previousDemoStatus: string;
+  newDemoStatus: string;
+  isDemo: true;
+  recordedByAdminId: string;
+  recordedByEmail: string | null;
+  recordedByName: string | null;
+  reason: string;
+  createdAt: string;
+}
+
+export interface AdminPaymentAttemptRecord {
+  id: string;
+  provider: string;
+  providerEnv: string | null;
+  paymentMethod: string;
+  status: string;
+  amountMinor: number;
+  currency: string;
+  razorpayOrderId: string | null;
+  razorpayPaymentId: string | null;
+  isRealProviderRecord: true;
+  createdAt: string;
+}
+
+export interface AdminDeliveryEventRecord {
+  id: string;
+  previousStatus: string | null;
+  newStatus: string;
   actorType: string;
   reason: string | null;
   createdAt: string;
@@ -570,9 +649,16 @@ export interface AdminFulfilmentOrderView {
   canApprove: boolean;
   approveBlockedReason: string | null;
   isDemoPaymentApproved: boolean;
+  effectiveDemoPaymentStatus: 'NONE' | DemoPaymentEventType;
+  effectiveDemoPaymentMethod: DemoPaymentMethod | null;
+  demoPaymentAmountMinor: number | null;
+  demoPaymentReason: string | null;
+  demoPaymentRecordedAt: string | null;
+  demoPaymentRecordedByEmail: string | null;
   demoPaymentApproval: {
     id: string;
     approvalMode: 'DEMO_MANUAL';
+    demoPaymentMethod: DemoPaymentMethod;
     isDemo: true;
     status: 'APPROVED';
     approvedByAdminId: string;
@@ -584,12 +670,27 @@ export interface AdminFulfilmentOrderView {
   } | null;
   canApproveDemoPayment: boolean;
   demoPaymentBlockedReason: string | null;
+  canConfirmDemoCash: boolean;
+  demoCashBlockedReason: string | null;
+  canConfirmDemoUpi: boolean;
+  demoUpiBlockedReason: string | null;
+  canReverseDemoPayment: boolean;
+  reverseDemoPaymentBlockedReason: string | null;
+  canRejectDemoPayment: boolean;
+  rejectDemoPaymentBlockedReason: string | null;
+  canInitiateDelivery: boolean;
+  initiateDeliveryBlockedReason: string | null;
+  canCancelOrder: boolean;
+  cancelOrderBlockedReason: string | null;
   placedAt: string;
   updatedAt: string;
 }
 
 export interface AdminFulfilmentOrderDetailView extends AdminFulfilmentOrderView {
   addressSnapshot: Record<string, unknown> | null;
+  demoPaymentEvents: AdminDemoPaymentEventRecord[];
+  paymentAttempts: AdminPaymentAttemptRecord[];
+  deliveryEvents: AdminDeliveryEventRecord[];
   refunds: AdminFulfilmentRefundRecord[];
   auditLogs: AdminFulfilmentAuditRecord[];
 }
@@ -609,6 +710,16 @@ const ADMIN_FULFILMENT_ORDER_SELECT_FROM = `
          da.email AS demo_approved_by_email,
          da.full_name AS demo_approved_by_name,
          dpa.approved_at AS demo_approved_at,
+         dpe_latest.id AS demo_latest_event_id,
+         dpe_latest.event_type AS demo_latest_event_type,
+         dpe_latest.demo_payment_method AS demo_latest_method,
+         dpe_latest.amount_minor AS demo_latest_amount_minor,
+         dpe_latest.new_demo_status AS demo_latest_status,
+         dpe_latest.reason AS demo_latest_reason,
+         dpe_latest.created_at AS demo_latest_recorded_at,
+         dpe_latest.recorded_by_admin_id AS demo_latest_admin_id,
+         dpe_adm.email AS demo_latest_admin_email,
+         dpe_adm.full_name AS demo_latest_admin_name,
          opa.provider AS payment_provider,
          opa.provider_env AS payment_provider_env,
          opa.currency AS attempt_currency,
@@ -640,6 +751,15 @@ const ADMIN_FULFILMENT_ORDER_SELECT_FROM = `
   JOIN merchants m ON m.id = o.store_id
   LEFT JOIN demo_order_payment_approvals dpa ON dpa.order_id = o.id AND dpa.is_demo = true
   LEFT JOIN admin_accounts da ON da.id = dpa.approved_by_admin_id
+  LEFT JOIN LATERAL (
+    SELECT e.id, e.event_type, e.demo_payment_method, e.amount_minor,
+           e.new_demo_status, e.reason, e.created_at, e.recorded_by_admin_id
+    FROM demo_order_payment_events e
+    WHERE e.order_id = o.id AND e.is_demo = true
+    ORDER BY e.created_at DESC, e.id DESC
+    LIMIT 1
+  ) dpe_latest ON true
+  LEFT JOIN admin_accounts dpe_adm ON dpe_adm.id = dpe_latest.recorded_by_admin_id
   LEFT JOIN LATERAL (
     SELECT provider, provider_env, currency, payment_method, provider_payload_summary,
            razorpay_order_id, razorpay_payment_id, amount_minor,
@@ -712,6 +832,7 @@ export function evaluateApprovalEligibility(input: {
   expectedUnits?: number;
   demoPaymentApproved?: boolean;
   demoApprovalAllowedByServer?: boolean;
+  capstoneDemoMode?: boolean;
 }): {
   eligible: boolean;
   code: string | null;
@@ -756,16 +877,20 @@ export function evaluateApprovalEligibility(input: {
       reason: `Order must be ACCEPTED before Admin fulfilment approval. Current status: ${input.orderStatus}.`
     };
   }
-  if (input.deliveryFeeStatus !== 'CONFIGURED' || input.deliveryFeeMinor === null) {
+
+  const hasCapturedPayment = input.paymentStatus === 'COMPLETED';
+  const hasDemoApproval = Boolean(input.demoPaymentApproved);
+
+  if (
+    (input.deliveryFeeStatus !== 'CONFIGURED' || input.deliveryFeeMinor === null) &&
+    !(input.capstoneDemoMode === true && hasDemoApproval && !hasCapturedPayment)
+  ) {
     return {
       eligible: false,
       code: 'PAYMENT_TOTAL_UNFINALIZED',
       reason: 'Payable order total is not finalized (fulfilment charge is UNCONFIGURED).'
     };
   }
-
-  const hasCapturedPayment = input.paymentStatus === 'COMPLETED';
-  const hasDemoApproval = Boolean(input.demoPaymentApproved);
 
   if (hasCapturedPayment) {
     if (!input.razorpayPaymentId || input.capturedAttemptAmountMinor === null) {
@@ -819,6 +944,9 @@ export function evaluateApprovalEligibility(input: {
 export function evaluateDemoPaymentEligibility(input: {
   nodeEnv?: string;
   demoManualPaymentApprovalEnabled?: boolean;
+  capstoneDemoMode?: boolean;
+  razorpayMode?: 'test' | 'live';
+  demoPaymentMethod?: DemoPaymentMethod;
   orderStatus: string;
   paymentMethod: string;
   paymentStatus: string;
@@ -841,7 +969,15 @@ export function evaluateDemoPaymentEligibility(input: {
   status: 403 | 409 | null;
   reason: string | null;
 } {
-  if (input.nodeEnv === 'production') {
+  if (input.razorpayMode === 'live') {
+    return {
+      eligible: false,
+      code: 'DEMO_PAYMENT_DISABLED_IN_LIVE_MODE',
+      status: 403,
+      reason: 'Demo payment operations are strictly disabled when RAZORPAY_MODE=live.'
+    };
+  }
+  if (input.nodeEnv === 'production' && !input.capstoneDemoMode) {
     return {
       eligible: false,
       code: 'DEMO_PAYMENT_DISABLED_IN_PRODUCTION',
@@ -849,7 +985,7 @@ export function evaluateDemoPaymentEligibility(input: {
       reason: 'Demo payment approval is strictly disabled in production.'
     };
   }
-  if (!input.demoManualPaymentApprovalEnabled) {
+  if (!input.demoManualPaymentApprovalEnabled && !input.capstoneDemoMode) {
     return {
       eligible: false,
       code: 'DEMO_PAYMENT_DISABLED',
@@ -926,22 +1062,29 @@ export function evaluateDemoPaymentEligibility(input: {
       reason: `Demo payment approval is only available while awaiting payment. Current stage: ${input.fulfilmentStage}.`
     };
   }
-  if (input.paymentMethod !== 'UPI') {
+  const targetDemoMethod: DemoPaymentMethod = input.demoPaymentMethod ?? 'DEMO_UPI';
+  if (targetDemoMethod === 'DEMO_UPI' && input.paymentMethod !== 'UPI') {
     return {
       eligible: false,
       code: 'DEMO_PAYMENT_UPI_ONLY',
       status: 409,
-      reason: 'Demo payment approval applies only to unpaid online (UPI) orders awaiting payment.'
+      reason: 'Demo UPI confirmation applies only to UPI orders; use Demo Cash Collected for Cash on Delivery orders.'
     };
   }
   if (
-    input.deliveryFeeStatus !== 'CONFIGURED' ||
-    input.deliveryFeeMinor === null ||
-    !Number.isSafeInteger(input.deliveryFeeMinor) ||
-    input.deliveryFeeMinor < 0 ||
-    !Number.isSafeInteger(input.totalMinor) ||
-    input.totalMinor <= 0 ||
-    input.totalMinor !== input.subtotalMinor + input.deliveryFeeMinor
+    (input.deliveryFeeStatus !== 'CONFIGURED' ||
+      input.deliveryFeeMinor === null ||
+      !Number.isSafeInteger(input.deliveryFeeMinor) ||
+      input.deliveryFeeMinor < 0 ||
+      !Number.isSafeInteger(input.totalMinor) ||
+      input.totalMinor <= 0 ||
+      input.totalMinor !== input.subtotalMinor + input.deliveryFeeMinor) &&
+    !(
+      input.capstoneDemoMode === true &&
+      Number.isSafeInteger(input.totalMinor) &&
+      input.totalMinor > 0 &&
+      input.totalMinor === input.subtotalMinor + (input.deliveryFeeMinor ?? 0)
+    )
   ) {
     return {
       eligible: false,
@@ -1016,10 +1159,32 @@ async function fetchOrderItemsByOrderIds(
   return map;
 }
 
+function deriveEffectiveDemoState(r: any): {
+  effectiveDemoPaymentStatus: 'NONE' | DemoPaymentEventType;
+  effectiveDemoPaymentMethod: DemoPaymentMethod | null;
+  isDemoPaymentApproved: boolean;
+} {
+  const latestStatus = r.demo_latest_status ? (String(r.demo_latest_status) as DemoPaymentEventType) : null;
+  const latestMethod = r.demo_latest_method ? (String(r.demo_latest_method) as DemoPaymentMethod) : null;
+  if (latestStatus) {
+    return {
+      effectiveDemoPaymentStatus: latestStatus,
+      effectiveDemoPaymentMethod: latestMethod,
+      isDemoPaymentApproved: latestStatus === 'DEMO_CASH_COLLECTED' || latestStatus === 'DEMO_UPI_CONFIRMED'
+    };
+  }
+  const hasLegacy = Boolean(r.demo_approval_id && r.demo_is_demo && r.demo_approval_status === 'APPROVED');
+  return {
+    effectiveDemoPaymentStatus: hasLegacy ? 'DEMO_UPI_CONFIRMED' : 'NONE',
+    effectiveDemoPaymentMethod: hasLegacy ? 'DEMO_UPI' : null,
+    isDemoPaymentApproved: hasLegacy
+  };
+}
+
 function mapAdminFulfilmentOrderRow(
   r: any,
   items: AdminFulfilmentOrderItemView[] = [],
-  config?: Pick<GatewayConfig, 'nodeEnv' | 'demoManualPaymentApprovalEnabled'>
+  config?: DemoFulfilmentConfig
 ): AdminFulfilmentOrderView {
   const bSnap = r.buyer_snapshot && typeof r.buyer_snapshot === 'object' ? r.buyer_snapshot : {};
   const aSnap = r.address_snapshot && typeof r.address_snapshot === 'object' ? r.address_snapshot : {};
@@ -1048,9 +1213,8 @@ function mapAdminFulfilmentOrderRow(
   const rsv = deriveReservationStatus(r);
   const totalUnits = items.reduce((acc, it) => acc + it.quantity, 0);
 
-  const isDemoPaymentApproved = Boolean(
-    r.demo_approval_id && r.demo_is_demo && r.demo_approval_status === 'APPROVED'
-  );
+  const demoState = deriveEffectiveDemoState(r);
+  const isDemoPaymentApproved = demoState.isDemoPaymentApproved;
   const demoApprovalAllowedByServer = isDemoPaymentModeEnabled(config);
 
   const eligibility = evaluateApprovalEligibility({
@@ -1069,17 +1233,20 @@ function mapAdminFulfilmentOrderRow(
     reservedUnits: rsv.reservedUnits,
     expectedUnits: items.length > 0 ? totalUnits : undefined,
     demoPaymentApproved: isDemoPaymentApproved,
-    demoApprovalAllowedByServer
+    demoApprovalAllowedByServer,
+    capstoneDemoMode: config?.capstoneDemoMode
   });
 
-  const demoEligibility = evaluateDemoPaymentEligibility({
+  const baseDemoInput = {
     nodeEnv: config?.nodeEnv,
     demoManualPaymentApprovalEnabled: config?.demoManualPaymentApprovalEnabled,
+    capstoneDemoMode: config?.capstoneDemoMode,
+    razorpayMode: config?.razorpayMode,
     orderStatus,
     paymentMethod: String(r.payment_method),
     paymentStatus,
     paymentExpiredAt: r.payment_expired_at,
-    deliveryFeeStatus,
+    deliveryFeeStatus: deliveryFeeStatus as 'UNCONFIGURED' | 'CONFIGURED',
     deliveryFeeMinor,
     subtotalMinor,
     totalMinor,
@@ -1091,7 +1258,70 @@ function mapAdminFulfilmentOrderRow(
     reservationStatus: rsv.reservationStatus,
     reservedUnits: rsv.reservedUnits,
     expectedUnits: items.length > 0 ? totalUnits : undefined
+  };
+
+  const demoUpiEligibility = evaluateDemoPaymentEligibility({
+    ...baseDemoInput,
+    demoPaymentMethod: 'DEMO_UPI'
   });
+  const demoCashEligibility = evaluateDemoPaymentEligibility({
+    ...baseDemoInput,
+    demoPaymentMethod: 'DEMO_CASH'
+  });
+  const demoEligibility =
+    String(r.payment_method) === 'COD' ? demoCashEligibility : demoUpiEligibility;
+
+  const canReverseDemoPayment =
+    demoApprovalAllowedByServer &&
+    isDemoPaymentApproved &&
+    paymentStatus !== 'COMPLETED' &&
+    orderStatus === 'ACCEPTED' &&
+    (fulfilmentStage === 'DEMO_PAID_AWAITING_APPROVAL' || fulfilmentStage === 'APPROVED_FOR_PACKING');
+  const reverseDemoPaymentBlockedReason = canReverseDemoPayment
+    ? null
+    : !demoApprovalAllowedByServer
+      ? 'Demo payment operations are disabled on this server.'
+      : !isDemoPaymentApproved
+        ? 'No active demo payment confirmation exists to reverse.'
+        : paymentStatus === 'COMPLETED'
+          ? 'Genuine Razorpay payments cannot be reversed via demo payment controls.'
+          : 'Demo payment cannot be reversed after packing or dispatch has started.';
+
+  const canRejectDemoPayment =
+    demoApprovalAllowedByServer &&
+    paymentStatus !== 'COMPLETED' &&
+    orderStatus === 'ACCEPTED' &&
+    (fulfilmentStage === 'AWAITING_PAYMENT' || fulfilmentStage === 'DEMO_PAID_AWAITING_APPROVAL');
+  const rejectDemoPaymentBlockedReason = canRejectDemoPayment
+    ? null
+    : paymentStatus === 'COMPLETED'
+      ? 'Use Fulfilment Rejection (real Razorpay refund workflow) for genuine paid orders.'
+      : 'Demo payment rejection is only available for unpaid/demo-paid accepted orders before packing.';
+
+  const canInitiateDelivery =
+    opt !== 'STORE_PICKUP' &&
+    orderStatus === 'ACCEPTED' &&
+    fulfilmentApprovalStatus === 'APPROVED' &&
+    (fulfilmentStage === 'APPROVED_FOR_PACKING' || fulfilmentStage === 'PACKING') &&
+    !r.delivery_id;
+  const initiateDeliveryBlockedReason = canInitiateDelivery
+    ? null
+    : opt === 'STORE_PICKUP'
+      ? 'Store Pickup orders use counter collection instead of simulated courier delivery.'
+      : r.delivery_id
+        ? 'Simulated delivery already initiated for this order.'
+        : 'Order must be fulfilment-approved before initiating delivery dispatch.';
+
+  const canCancelOrder =
+    (orderStatus === 'PENDING' || orderStatus === 'ACCEPTED') &&
+    fulfilmentStage !== 'DELIVERED' &&
+    fulfilmentStage !== 'COLLECTED' &&
+    fulfilmentStage !== 'CANCELLED' &&
+    fulfilmentStage !== 'REJECTED' &&
+    fulfilmentStage !== 'EXPIRED';
+  const cancelOrderBlockedReason = canCancelOrder
+    ? null
+    : `Cannot cancel order in status ${orderStatus} / stage ${fulfilmentStage}.`;
 
   const capturedMethodRaw =
     typeof r.captured_method === 'string' && r.captured_method.trim()
@@ -1163,26 +1393,72 @@ function mapAdminFulfilmentOrderRow(
     canApprove: eligibility.eligible,
     approveBlockedReason: eligibility.reason,
     isDemoPaymentApproved,
+    effectiveDemoPaymentStatus: demoState.effectiveDemoPaymentStatus,
+    effectiveDemoPaymentMethod: demoState.effectiveDemoPaymentMethod,
+    demoPaymentAmountMinor:
+      r.demo_latest_amount_minor !== null && r.demo_latest_amount_minor !== undefined
+        ? Number(r.demo_latest_amount_minor)
+        : isDemoPaymentApproved
+          ? totalMinor
+          : null,
+    demoPaymentReason: r.demo_latest_reason
+      ? String(r.demo_latest_reason)
+      : r.demo_approval_reason
+        ? String(r.demo_approval_reason)
+        : null,
+    demoPaymentRecordedAt: toIsoNullable(r.demo_latest_recorded_at ?? r.demo_approved_at),
+    demoPaymentRecordedByEmail: r.demo_latest_admin_email
+      ? String(r.demo_latest_admin_email)
+      : r.demo_approved_by_email
+        ? String(r.demo_approved_by_email)
+        : null,
     demoPaymentApproval: isDemoPaymentApproved
       ? {
-          id: String(r.demo_approval_id),
+          id: String(r.demo_latest_event_id ?? r.demo_approval_id),
           approvalMode: 'DEMO_MANUAL',
+          demoPaymentMethod: demoState.effectiveDemoPaymentMethod ?? 'DEMO_UPI',
           isDemo: true,
           status: 'APPROVED',
-          approvedByAdminId: String(r.demo_approved_by_admin_id),
-          approvedByEmail: r.demo_approved_by_email ? String(r.demo_approved_by_email) : null,
-          approvedByName: r.demo_approved_by_name ? String(r.demo_approved_by_name) : null,
-          reason: String(r.demo_approval_reason || ''),
-          previousPaymentStatus: String(r.demo_previous_payment_status || 'PENDING'),
-          approvedAt: new Date(r.demo_approved_at).toISOString()
+          approvedByAdminId: String(r.demo_latest_admin_id ?? r.demo_approved_by_admin_id),
+          approvedByEmail: r.demo_latest_admin_email
+            ? String(r.demo_latest_admin_email)
+            : r.demo_approved_by_email
+              ? String(r.demo_approved_by_email)
+              : null,
+          approvedByName: r.demo_latest_admin_name
+            ? String(r.demo_latest_admin_name)
+            : r.demo_approved_by_name
+              ? String(r.demo_approved_by_name)
+              : null,
+          reason: String(r.demo_latest_reason || r.demo_approval_reason || ''),
+          previousPaymentStatus: String(r.demo_previous_payment_status || paymentStatus || 'PENDING'),
+          approvedAt: new Date(r.demo_latest_recorded_at ?? r.demo_approved_at).toISOString()
         }
       : null,
     canApproveDemoPayment: demoEligibility.eligible,
     demoPaymentBlockedReason: demoEligibility.reason,
+    canConfirmDemoCash: demoCashEligibility.eligible,
+    demoCashBlockedReason: demoCashEligibility.reason,
+    canConfirmDemoUpi: demoUpiEligibility.eligible,
+    demoUpiBlockedReason: demoUpiEligibility.reason,
+    canReverseDemoPayment,
+    reverseDemoPaymentBlockedReason,
+    canRejectDemoPayment,
+    rejectDemoPaymentBlockedReason,
+    canInitiateDelivery,
+    initiateDeliveryBlockedReason,
+    canCancelOrder,
+    cancelOrderBlockedReason,
     placedAt: new Date(r.placed_at).toISOString(),
     updatedAt: new Date(r.updated_at).toISOString()
   };
 }
+
+const SQL_DEMO_PAYMENT_ACTIVE = `COALESCE(
+  dpe_latest.new_demo_status IN ('DEMO_CASH_COLLECTED', 'DEMO_UPI_CONFIRMED')
+  OR (dpe_latest.id IS NULL AND dpa.id IS NOT NULL AND dpa.is_demo = true AND dpa.status = 'APPROVED'),
+  false
+)`;
 
 export async function listAdminFulfilmentQueue(
   pool: StrictPgPool,
@@ -1191,20 +1467,35 @@ export async function listAdminFulfilmentQueue(
     approvalStatus?: string | null;
     fulfilmentOption?: string | null;
     fulfilmentStage?: string | null;
+    paymentMethod?: string | null;
+    storeId?: string | null;
+    dateFrom?: string | null;
+    dateTo?: string | null;
     q?: string | null;
     limit?: number;
     offset?: number;
   } = {},
-  config?: Pick<GatewayConfig, 'nodeEnv' | 'demoManualPaymentApprovalEnabled'>
+  config?: DemoFulfilmentConfig
 ): Promise<{
   orders: AdminFulfilmentOrderView[];
   total: number;
   demoPaymentModeEnabled: boolean;
+  storesList: Array<{ storeId: string; storeName: string }>;
   summary: {
+    totalOrdersCount: number;
+    awaitingSellerAcceptanceCount: number;
     awaitingPaymentCount: number;
+    demoCashCollectedCount: number;
+    demoUpiConfirmedCount: number;
     pendingApprovalCount: number;
     approvedCount: number;
+    packingCount: number;
+    awaitingPickupCount: number;
+    outForDeliveryCount: number;
+    deliveredCount: number;
     rejectedCount: number;
+    cancelledCount: number;
+    deliveryExceptionCount: number;
     storePickupReadyCount: number;
     storePickupCollectedCount: number;
     lateCaptureCount: number;
@@ -1219,21 +1510,65 @@ export async function listAdminFulfilmentQueue(
 
   if (params.section && params.section.toUpperCase() !== 'ALL') {
     const sec = params.section.trim().toUpperCase();
-    if (sec === 'AWAITING_PAYMENT') {
+    if (sec === 'PENDING_SELLER') {
+      conds.push(`o.status = 'PENDING'`);
+    } else if (sec === 'AWAITING_PAYMENT') {
       conds.push(
-        `(o.status = 'ACCEPTED' AND o.payment_status = 'PENDING' AND o.fulfilment_approval_status = 'NOT_APPLICABLE' AND dpa.id IS NULL)`
+        `(o.status = 'ACCEPTED' AND o.payment_status = 'PENDING' AND o.fulfilment_approval_status = 'NOT_APPLICABLE' AND NOT ${SQL_DEMO_PAYMENT_ACTIVE})`
       );
     } else if (sec === 'PENDING_APPROVAL') {
       conds.push(
-        `(o.fulfilment_approval_status = 'PENDING_APPROVAL' AND o.status = 'ACCEPTED' AND (o.payment_status = 'COMPLETED' OR (dpa.id IS NOT NULL AND dpa.is_demo = true AND dpa.status = 'APPROVED')))`
+        `(o.fulfilment_approval_status = 'PENDING_APPROVAL' AND o.status = 'ACCEPTED' AND (o.payment_status = 'COMPLETED' OR ${SQL_DEMO_PAYMENT_ACTIVE}))`
       );
     } else if (sec === 'APPROVED') {
       conds.push(`o.fulfilment_approval_status = 'APPROVED'`);
     } else if (sec === 'REJECTED') {
       conds.push(`(o.fulfilment_approval_status = 'REJECTED' OR o.status = 'REJECTED')`);
+    } else if (sec === 'CANCELLED') {
+      conds.push(`(o.status IN ('CANCELLED', 'EXPIRED') OR ds.status IN ('DELIVERY_EXCEPTION', 'CANCELLED'))`);
     } else {
       throw new FulfilmentDomainError('INVALID_FILTER', 400, 'Invalid section filter.');
     }
+  }
+
+  if (params.paymentMethod && params.paymentMethod.toUpperCase() !== 'ALL') {
+    const pm = params.paymentMethod.trim().toUpperCase();
+    if (pm === 'UPI' || pm === 'COD') {
+      conds.push(`o.payment_method = $${idx++}`);
+      values.push(pm);
+    } else if (pm === 'DEMO_CASH') {
+      conds.push(`dpe_latest.new_demo_status = 'DEMO_CASH_COLLECTED'`);
+    } else if (pm === 'DEMO_UPI') {
+      conds.push(
+        `(dpe_latest.new_demo_status = 'DEMO_UPI_CONFIRMED' OR (dpe_latest.id IS NULL AND dpa.id IS NOT NULL AND dpa.is_demo = true AND dpa.status = 'APPROVED'))`
+      );
+    } else {
+      throw new FulfilmentDomainError('INVALID_FILTER', 400, 'Invalid paymentMethod filter.');
+    }
+  }
+
+  if (params.storeId && params.storeId.toUpperCase() !== 'ALL') {
+    const storeId = parseCartUuid(params.storeId, 'storeId');
+    conds.push(`o.store_id = $${idx++}`);
+    values.push(storeId);
+  }
+
+  if (params.dateFrom && params.dateFrom.trim()) {
+    const d = new Date(params.dateFrom.trim());
+    if (Number.isNaN(d.getTime())) {
+      throw new FulfilmentDomainError('INVALID_FILTER', 400, 'Invalid dateFrom filter.');
+    }
+    conds.push(`o.placed_at >= $${idx++}::timestamptz`);
+    values.push(d.toISOString());
+  }
+
+  if (params.dateTo && params.dateTo.trim()) {
+    const d = new Date(params.dateTo.trim());
+    if (Number.isNaN(d.getTime())) {
+      throw new FulfilmentDomainError('INVALID_FILTER', 400, 'Invalid dateTo filter.');
+    }
+    conds.push(`o.placed_at <= $${idx++}::timestamptz`);
+    values.push(d.toISOString());
   }
 
   if (params.approvalStatus && params.approvalStatus.toUpperCase() !== 'ALL') {
@@ -1261,7 +1596,7 @@ export async function listAdminFulfilmentQueue(
     const escaped = params.q.trim().replace(/[\\%_]/g, '\\$&');
     const like = `%${escaped}%`;
     conds.push(
-      `(o.id::text ILIKE $${idx} ESCAPE '\\' OR m.business_name ILIKE $${idx} ESCAPE '\\' OR COALESCE(opa.razorpay_payment_id, '') ILIKE $${idx} ESCAPE '\\' OR COALESCE(o.buyer_snapshot->>'fullName', '') ILIKE $${idx} ESCAPE '\\')`
+      `(o.id::text ILIKE $${idx} ESCAPE '\\' OR m.business_name ILIKE $${idx} ESCAPE '\\' OR COALESCE(opa.razorpay_payment_id, '') ILIKE $${idx} ESCAPE '\\' OR COALESCE(ds.partner_reference, '') ILIKE $${idx} ESCAPE '\\' OR COALESCE(o.buyer_snapshot->>'fullName', '') ILIKE $${idx} ESCAPE '\\')`
     );
     values.push(like);
     idx++;
@@ -1271,40 +1606,68 @@ export async function listAdminFulfilmentQueue(
 
   const summaryRes = await pool.query(
     `SELECT
+       COUNT(*)::int AS total_orders_count,
+       COUNT(*) FILTER (WHERE o.status = 'PENDING')::int AS pending_seller_count,
        COUNT(*) FILTER (
          WHERE o.status = 'ACCEPTED'
            AND o.payment_status = 'PENDING'
            AND o.fulfilment_approval_status = 'NOT_APPLICABLE'
-           AND NOT EXISTS (
-             SELECT 1 FROM demo_order_payment_approvals dpa
-             WHERE dpa.order_id = o.id AND dpa.is_demo = true AND dpa.status = 'APPROVED'
-           )
+           AND NOT ${SQL_DEMO_PAYMENT_ACTIVE}
        )::int AS awaiting_payment_count,
+       COUNT(*) FILTER (WHERE dpe_latest.new_demo_status = 'DEMO_CASH_COLLECTED')::int AS demo_cash_collected_count,
+       COUNT(*) FILTER (
+         WHERE dpe_latest.new_demo_status = 'DEMO_UPI_CONFIRMED'
+            OR (dpe_latest.id IS NULL AND dpa.id IS NOT NULL AND dpa.is_demo = true AND dpa.status = 'APPROVED')
+       )::int AS demo_upi_confirmed_count,
        COUNT(*) FILTER (
          WHERE o.fulfilment_approval_status = 'PENDING_APPROVAL'
            AND o.status = 'ACCEPTED'
-           AND (
-             o.payment_status = 'COMPLETED'
-             OR EXISTS (
-               SELECT 1 FROM demo_order_payment_approvals dpa
-               WHERE dpa.order_id = o.id AND dpa.is_demo = true AND dpa.status = 'APPROVED'
-             )
-           )
+           AND (o.payment_status = 'COMPLETED' OR ${SQL_DEMO_PAYMENT_ACTIVE})
        )::int AS pending_approval_count,
        COUNT(*) FILTER (WHERE o.fulfilment_approval_status = 'APPROVED')::int AS approved_count,
+       COUNT(*) FILTER (WHERE o.fulfilment_stage = 'PACKING')::int AS packing_count,
+       COUNT(*) FILTER (WHERE o.fulfilment_stage = 'READY_FOR_PICKUP')::int AS awaiting_pickup_count,
+       COUNT(*) FILTER (WHERE o.fulfilment_stage = 'OUT_FOR_DELIVERY')::int AS out_for_delivery_count,
+       COUNT(*) FILTER (WHERE o.fulfilment_stage = 'DELIVERED')::int AS delivered_count,
        COUNT(*) FILTER (WHERE o.fulfilment_approval_status = 'REJECTED' OR o.status = 'REJECTED')::int AS rejected_count,
+       COUNT(*) FILTER (WHERE o.status IN ('CANCELLED', 'EXPIRED'))::int AS cancelled_count,
+       COUNT(*) FILTER (WHERE ds.status = 'DELIVERY_EXCEPTION')::int AS delivery_exception_count,
        COUNT(*) FILTER (WHERE o.fulfilment_option = 'STORE_PICKUP' AND o.fulfilment_stage = 'READY_FOR_COLLECTION')::int AS pickup_ready_count,
        COUNT(*) FILTER (WHERE o.fulfilment_option = 'STORE_PICKUP' AND o.fulfilment_stage = 'COLLECTED')::int AS pickup_collected_count,
        COUNT(*) FILTER (WHERE o.late_capture_reconciliation_required = true)::int AS late_capture_count
-     FROM buyer_orders o`
+     FROM buyer_orders o
+     LEFT JOIN demo_order_payment_approvals dpa ON dpa.order_id = o.id AND dpa.is_demo = true
+     LEFT JOIN LATERAL (
+       SELECT e.id, e.new_demo_status
+       FROM demo_order_payment_events e
+       WHERE e.order_id = o.id AND e.is_demo = true
+       ORDER BY e.created_at DESC, e.id DESC
+       LIMIT 1
+     ) dpe_latest ON true
+     LEFT JOIN delivery_simulations ds ON ds.order_id = o.id`
   );
   const sRow = summaryRes.rows[0] || {};
+
+  const storesRes = await pool.query(
+    `SELECT DISTINCT m.id AS store_id, m.business_name AS store_name
+     FROM merchants m
+     JOIN buyer_orders o ON o.store_id = m.id
+     ORDER BY m.business_name ASC`
+  );
 
   const countRes = await pool.query(
     `SELECT COUNT(*)::int AS total
      FROM buyer_orders o
      JOIN merchants m ON m.id = o.store_id
      LEFT JOIN demo_order_payment_approvals dpa ON dpa.order_id = o.id AND dpa.is_demo = true
+     LEFT JOIN LATERAL (
+       SELECT e.id, e.new_demo_status
+       FROM demo_order_payment_events e
+       WHERE e.order_id = o.id AND e.is_demo = true
+       ORDER BY e.created_at DESC, e.id DESC
+       LIMIT 1
+     ) dpe_latest ON true
+     LEFT JOIN delivery_simulations ds ON ds.order_id = o.id
      LEFT JOIN LATERAL (
        SELECT razorpay_payment_id
        FROM order_payment_attempts
@@ -1322,7 +1685,7 @@ export async function listAdminFulfilmentQueue(
      ORDER BY
        CASE
          WHEN o.fulfilment_approval_status = 'PENDING_APPROVAL'
-           AND (o.payment_status = 'COMPLETED' OR dpa.id IS NOT NULL)
+           AND (o.payment_status = 'COMPLETED' OR ${SQL_DEMO_PAYMENT_ACTIVE})
          THEN 0
          ELSE 1
        END ASC,
@@ -1341,11 +1704,25 @@ export async function listAdminFulfilmentQueue(
     ),
     total: Number(countRes.rows[0]?.total ?? 0),
     demoPaymentModeEnabled: isDemoPaymentModeEnabled(config),
+    storesList: storesRes.rows.map((sr: any) => ({
+      storeId: String(sr.store_id),
+      storeName: String(sr.store_name || '')
+    })),
     summary: {
+      totalOrdersCount: Number(sRow.total_orders_count ?? 0),
+      awaitingSellerAcceptanceCount: Number(sRow.pending_seller_count ?? 0),
       awaitingPaymentCount: Number(sRow.awaiting_payment_count ?? 0),
+      demoCashCollectedCount: Number(sRow.demo_cash_collected_count ?? 0),
+      demoUpiConfirmedCount: Number(sRow.demo_upi_confirmed_count ?? 0),
       pendingApprovalCount: Number(sRow.pending_approval_count ?? 0),
       approvedCount: Number(sRow.approved_count ?? 0),
+      packingCount: Number(sRow.packing_count ?? 0),
+      awaitingPickupCount: Number(sRow.awaiting_pickup_count ?? 0),
+      outForDeliveryCount: Number(sRow.out_for_delivery_count ?? 0),
+      deliveredCount: Number(sRow.delivered_count ?? 0),
       rejectedCount: Number(sRow.rejected_count ?? 0),
+      cancelledCount: Number(sRow.cancelled_count ?? 0),
+      deliveryExceptionCount: Number(sRow.delivery_exception_count ?? 0),
       storePickupReadyCount: Number(sRow.pickup_ready_count ?? 0),
       storePickupCollectedCount: Number(sRow.pickup_collected_count ?? 0),
       lateCaptureCount: Number(sRow.late_capture_count ?? 0)
@@ -1356,7 +1733,7 @@ export async function listAdminFulfilmentQueue(
 export async function getAdminFulfilmentOrderDetail(
   pool: StrictPgPool,
   params: { orderId: string },
-  config?: Pick<GatewayConfig, 'nodeEnv' | 'demoManualPaymentApprovalEnabled'>
+  config?: DemoFulfilmentConfig
 ): Promise<AdminFulfilmentOrderDetailView> {
   const orderId = parseCartUuid(params.orderId, 'orderId');
   const res = await pool.query(
@@ -1369,7 +1746,7 @@ export async function getAdminFulfilmentOrderDetail(
     throw new FulfilmentDomainError('ORDER_NOT_FOUND', 404, 'Order not found.');
   }
   const row = res.rows[0];
-  const [itemsByOrder, refundsRes, auditRes] = await Promise.all([
+  const [itemsByOrder, refundsRes, auditRes, demoEventsRes, attemptsRes, deliveryEventsRes] = await Promise.all([
     fetchOrderItemsByOrderIds(pool, [orderId]),
     pool.query(
       `SELECT id, razorpay_refund_id, refund_status, amount_minor, currency, reason, failure_reason, processed_at, created_at
@@ -1384,7 +1761,32 @@ export async function getAdminFulfilmentOrderDetail(
        WHERE order_id = $1
        ORDER BY created_at ASC, id ASC`,
       [orderId]
-    )
+    ),
+    pool.query(
+      `SELECT e.*, a.email AS admin_email, a.full_name AS admin_name
+       FROM demo_order_payment_events e
+       LEFT JOIN admin_accounts a ON a.id = e.recorded_by_admin_id
+       WHERE e.order_id = $1
+       ORDER BY e.created_at ASC, e.id ASC`,
+      [orderId]
+    ),
+    pool.query(
+      `SELECT id, provider, provider_env, payment_method, status, amount_minor, currency,
+              razorpay_order_id, razorpay_payment_id, created_at
+       FROM order_payment_attempts
+       WHERE order_id = $1
+       ORDER BY created_at ASC, id ASC`,
+      [orderId]
+    ),
+    row.delivery_id
+      ? pool.query(
+          `SELECT id, previous_status, new_status, actor_type, reason, created_at
+           FROM delivery_simulation_events
+           WHERE delivery_simulation_id = $1
+           ORDER BY created_at ASC, id ASC`,
+          [row.delivery_id]
+        )
+      : Promise.resolve({ rows: [] as any[] })
   ]);
 
   const base = mapAdminFulfilmentOrderRow(row, itemsByOrder.get(orderId) ?? [], config);
@@ -1401,6 +1803,43 @@ export async function getAdminFulfilmentOrderDetail(
             pincode: typeof aSnap.pincode === 'string' ? aSnap.pincode : null,
             landmark: typeof aSnap.landmark === 'string' ? aSnap.landmark : null
           },
+    demoPaymentEvents: demoEventsRes.rows.map((ev: any) => ({
+      id: String(ev.id),
+      orderId: String(ev.order_id),
+      eventType: String(ev.event_type) as DemoPaymentEventType,
+      demoPaymentMethod: String(ev.demo_payment_method) as DemoPaymentMethod,
+      amountMinor: Number(ev.amount_minor),
+      currency: String(ev.currency || 'INR'),
+      previousDemoStatus: String(ev.previous_demo_status),
+      newDemoStatus: String(ev.new_demo_status),
+      isDemo: true as const,
+      recordedByAdminId: String(ev.recorded_by_admin_id),
+      recordedByEmail: ev.admin_email ? String(ev.admin_email) : null,
+      recordedByName: ev.admin_name ? String(ev.admin_name) : null,
+      reason: String(ev.reason || ''),
+      createdAt: new Date(ev.created_at).toISOString()
+    })),
+    paymentAttempts: attemptsRes.rows.map((pa: any) => ({
+      id: String(pa.id),
+      provider: String(pa.provider || 'RAZORPAY'),
+      providerEnv: pa.provider_env ? String(pa.provider_env) : null,
+      paymentMethod: String(pa.payment_method || ''),
+      status: String(pa.status || ''),
+      amountMinor: Number(pa.amount_minor),
+      currency: String(pa.currency || 'INR'),
+      razorpayOrderId: pa.razorpay_order_id ? String(pa.razorpay_order_id) : null,
+      razorpayPaymentId: pa.razorpay_payment_id ? String(pa.razorpay_payment_id) : null,
+      isRealProviderRecord: true as const,
+      createdAt: new Date(pa.created_at).toISOString()
+    })),
+    deliveryEvents: deliveryEventsRes.rows.map((de: any) => ({
+      id: String(de.id),
+      previousStatus: de.previous_status ? String(de.previous_status) : null,
+      newStatus: String(de.new_status),
+      actorType: String(de.actor_type),
+      reason: de.reason ? String(de.reason) : null,
+      createdAt: new Date(de.created_at).toISOString()
+    })),
     refunds: refundsRes.rows.map((rf: any) => ({
       id: String(rf.id),
       razorpayRefundId: rf.razorpay_refund_id ? String(rf.razorpay_refund_id) : null,
@@ -1426,24 +1865,38 @@ export async function getAdminFulfilmentOrderDetail(
   };
 }
 
-export async function approveDemoOrderPayment(
+export async function recordDemoOrderPayment(
   pool: StrictPgPool,
-  config: Pick<GatewayConfig, 'nodeEnv' | 'demoManualPaymentApprovalEnabled'>,
-  params: { orderId: string; adminId: string; reason: unknown }
+  config: DemoFulfilmentConfig,
+  params: {
+    orderId: string;
+    adminId: string;
+    demoPaymentMethod: DemoPaymentMethod;
+    amountMinor?: unknown;
+    reason: unknown;
+  }
 ): Promise<{
   order: AdminFulfilmentOrderView;
   changed: boolean;
   isDemo: true;
   approvalMode: 'DEMO_MANUAL';
+  demoPaymentMethod: DemoPaymentMethod;
 }> {
-  if (config.nodeEnv === 'production') {
+  if (config.razorpayMode === 'live') {
+    throw new FulfilmentDomainError(
+      'DEMO_PAYMENT_DISABLED_IN_LIVE_MODE',
+      403,
+      'Demo payment operations are strictly disabled when RAZORPAY_MODE=live.'
+    );
+  }
+  if (config.nodeEnv === 'production' && !config.capstoneDemoMode) {
     throw new FulfilmentDomainError(
       'DEMO_PAYMENT_DISABLED_IN_PRODUCTION',
       403,
       'Demo payment approval is strictly prohibited in production.'
     );
   }
-  if (config.demoManualPaymentApprovalEnabled !== true) {
+  if (!isDemoPaymentModeEnabled(config)) {
     throw new FulfilmentDomainError(
       'DEMO_PAYMENT_DISABLED',
       403,
@@ -1453,6 +1906,15 @@ export async function approveDemoOrderPayment(
 
   const orderId = parseCartUuid(params.orderId, 'orderId');
   const adminId = parseCartUuid(params.adminId, 'adminId');
+  const rawMethod = String(params.demoPaymentMethod || 'DEMO_UPI').trim().toUpperCase();
+  if (rawMethod !== 'DEMO_CASH' && rawMethod !== 'DEMO_UPI') {
+    throw new FulfilmentDomainError(
+      'INVALID_DEMO_PAYMENT_METHOD',
+      400,
+      'demoPaymentMethod must be DEMO_CASH or DEMO_UPI.'
+    );
+  }
+  const demoPaymentMethod = rawMethod as DemoPaymentMethod;
   const reason = typeof params.reason === 'string' ? params.reason.trim() : '';
   if (reason.length < 3 || reason.length > 500) {
     throw new FulfilmentDomainError(
@@ -1476,10 +1938,19 @@ export async function approveDemoOrderPayment(
     }
     const o = oRes.rows[0];
 
-    const existingDemoRes = await client.query(
-      `SELECT id FROM demo_order_payment_approvals WHERE order_id = $1 FOR UPDATE`,
+    const hasActiveDemo = await isOrderClearedByDemoPayment(client, orderId, config);
+    const prevEventRes = await client.query(
+      `SELECT new_demo_status
+       FROM demo_order_payment_events
+       WHERE order_id = $1 AND is_demo = true
+       ORDER BY created_at DESC, id DESC
+       LIMIT 1`,
       [orderId]
     );
+    const previousDemoStatus = prevEventRes.rows[0]?.new_demo_status
+      ? String(prevEventRes.rows[0].new_demo_status)
+      : 'AWAITING_PAYMENT';
+
     const capRes = await client.query(
       `SELECT id FROM order_payment_attempts WHERE order_id = $1 AND status = 'CAPTURED' LIMIT 1`,
       [orderId]
@@ -1515,6 +1986,9 @@ export async function approveDemoOrderPayment(
     const eligibility = evaluateDemoPaymentEligibility({
       nodeEnv: config.nodeEnv,
       demoManualPaymentApprovalEnabled: config.demoManualPaymentApprovalEnabled,
+      capstoneDemoMode: config.capstoneDemoMode,
+      razorpayMode: config.razorpayMode,
+      demoPaymentMethod,
       orderStatus: String(o.status),
       paymentMethod: String(o.payment_method),
       paymentStatus: String(o.payment_status),
@@ -1527,7 +2001,7 @@ export async function approveDemoOrderPayment(
       fulfilmentStage: (o.fulfilment_stage || 'PLACED') as FulfilmentStage,
       lateCaptureReconciliationRequired: Boolean(o.late_capture_reconciliation_required),
       hasCapturedRazorpayAttempt: capRes.rows.length > 0,
-      hasExistingDemoApproval: existingDemoRes.rows.length > 0,
+      hasExistingDemoApproval: hasActiveDemo,
       reservationStatus,
       reservedUnits,
       expectedUnits: expectedUnits > 0 ? expectedUnits : undefined
@@ -1541,11 +2015,29 @@ export async function approveDemoOrderPayment(
       );
     }
 
+    const expectedTotalMinor = Number(o.total_minor);
+    let recordedAmountMinor = expectedTotalMinor;
+    if (params.amountMinor !== undefined && params.amountMinor !== null && params.amountMinor !== '') {
+      const parsedAmount = Number(params.amountMinor);
+      if (!Number.isSafeInteger(parsedAmount) || parsedAmount <= 0 || parsedAmount !== expectedTotalMinor) {
+        throw new FulfilmentDomainError(
+          'DEMO_PAYMENT_AMOUNT_MISMATCH',
+          400,
+          `Recorded demo payment amount must match the order total (₹${(expectedTotalMinor / 100).toFixed(2)}).`
+        );
+      }
+      recordedAmountMinor = parsedAmount;
+    }
+
     const opt = (o.fulfilment_option || 'PRIORITY_DELIVERY') as FulfilmentOption;
+    const eventType: DemoPaymentEventType =
+      demoPaymentMethod === 'DEMO_CASH' ? 'DEMO_CASH_COLLECTED' : 'DEMO_UPI_CONFIRMED';
+
     const demoInsertRes = await client.query(
       `INSERT INTO demo_order_payment_approvals
          (order_id, approval_mode, is_demo, status, previous_payment_status, approved_by_admin_id, reason, metadata)
        VALUES ($1, 'DEMO_MANUAL', true, 'APPROVED', $2, $3, $4, $5::jsonb)
+       ON CONFLICT (order_id) DO NOTHING
        RETURNING id`,
       [
         orderId,
@@ -1555,14 +2047,39 @@ export async function approveDemoOrderPayment(
         JSON.stringify({
           isDemo: true,
           approvalMode: 'DEMO_MANUAL',
+          demoPaymentMethod,
           confirmationStatement: DEMO_PAYMENT_CONFIRMATION_STATEMENT,
           paymentMethod: String(o.payment_method),
-          orderTotalMinor: Number(o.total_minor),
+          orderTotalMinor: expectedTotalMinor,
           fulfilmentOption: opt
         })
       ]
     );
-    const demoApprovalId = String(demoInsertRes.rows[0].id);
+
+    const eventInsertRes = await client.query(
+      `INSERT INTO demo_order_payment_events
+         (order_id, event_type, demo_payment_method, amount_minor, currency, previous_demo_status,
+          new_demo_status, is_demo, recorded_by_admin_id, reason, metadata)
+       VALUES ($1, $2, $3, $4, 'INR', $5, $2, true, $6, $7, $8::jsonb)
+       RETURNING id`,
+      [
+        orderId,
+        eventType,
+        demoPaymentMethod,
+        recordedAmountMinor,
+        previousDemoStatus,
+        adminId,
+        reason,
+        JSON.stringify({
+          isDemo: true,
+          approvalMode: 'DEMO_MANUAL',
+          confirmationStatement: DEMO_PAYMENT_CONFIRMATION_STATEMENT,
+          paymentMethod: String(o.payment_method),
+          fulfilmentOption: opt
+        })
+      ]
+    );
+    const demoEventId = String(eventInsertRes.rows[0].id);
 
     await client.query(
       `UPDATE buyer_orders
@@ -1577,7 +2094,7 @@ export async function approveDemoOrderPayment(
 
     await appendOrderFulfilmentAudit(client, {
       orderId,
-      action: 'ADMIN_DEMO_PAYMENT_APPROVED',
+      action: demoPaymentMethod === 'DEMO_CASH' ? 'ADMIN_DEMO_CASH_COLLECTED' : 'ADMIN_DEMO_PAYMENT_APPROVED',
       previousStage: String(o.fulfilment_stage || 'AWAITING_PAYMENT'),
       newStage: 'DEMO_PAID_AWAITING_APPROVAL',
       previousApprovalStatus: String(o.fulfilment_approval_status || 'NOT_APPLICABLE'),
@@ -1586,8 +2103,11 @@ export async function approveDemoOrderPayment(
       actorId: adminId,
       reason,
       metadata: {
-        demoApprovalId,
+        demoApprovalId: demoInsertRes.rows[0]?.id ? String(demoInsertRes.rows[0].id) : null,
+        demoEventId,
         approvalMode: 'DEMO_MANUAL',
+        demoPaymentMethod,
+        amountMinor: recordedAmountMinor,
         isDemo: true,
         realMoneyCollected: false,
         previousPaymentStatus: String(o.payment_status),
@@ -1598,12 +2118,14 @@ export async function approveDemoOrderPayment(
     await queueDualOrderNotification(client, {
       merchantId: String(o.store_id),
       orderId,
-      eventType: 'DEMO_PAYMENT_APPROVED',
+      eventType: demoPaymentMethod === 'DEMO_CASH' ? 'DEMO_CASH_COLLECTED' : 'DEMO_PAYMENT_APPROVED',
       payload: {
         businessName: o.store_name,
         fulfilmentOption: opt,
         fulfilmentOptionLabel: FULFILMENT_OPTION_LABELS[opt] ?? opt,
         approvalMode: 'DEMO_MANUAL',
+        demoPaymentMethod,
+        amountMinor: recordedAmountMinor,
         isDemo: true
       },
       notifyBuyer: true,
@@ -1615,15 +2137,354 @@ export async function approveDemoOrderPayment(
       order: updatedView,
       changed: true,
       isDemo: true,
-      approvalMode: 'DEMO_MANUAL'
+      approvalMode: 'DEMO_MANUAL',
+      demoPaymentMethod
     };
+  });
+}
+
+export async function approveDemoOrderPayment(
+  pool: StrictPgPool,
+  config: DemoFulfilmentConfig,
+  params: {
+    orderId: string;
+    adminId: string;
+    reason: unknown;
+    demoPaymentMethod?: unknown;
+    amountMinor?: unknown;
+  }
+): Promise<{
+  order: AdminFulfilmentOrderView;
+  changed: boolean;
+  isDemo: true;
+  approvalMode: 'DEMO_MANUAL';
+  demoPaymentMethod: DemoPaymentMethod;
+}> {
+  const methodRaw =
+    typeof params.demoPaymentMethod === 'string' && params.demoPaymentMethod.trim()
+      ? params.demoPaymentMethod.trim().toUpperCase()
+      : 'DEMO_UPI';
+  if (methodRaw !== 'DEMO_CASH' && methodRaw !== 'DEMO_UPI') {
+    throw new FulfilmentDomainError(
+      'INVALID_DEMO_PAYMENT_METHOD',
+      400,
+      'demoPaymentMethod must be DEMO_CASH or DEMO_UPI.'
+    );
+  }
+  return recordDemoOrderPayment(pool, config, {
+    orderId: params.orderId,
+    adminId: params.adminId,
+    demoPaymentMethod: methodRaw as DemoPaymentMethod,
+    amountMinor: params.amountMinor,
+    reason: params.reason
+  });
+}
+
+export async function reverseDemoOrderPayment(
+  pool: StrictPgPool,
+  config: DemoFulfilmentConfig,
+  params: { orderId: string; adminId: string; reason: unknown }
+): Promise<{ order: AdminFulfilmentOrderView; changed: boolean }> {
+  if (!isDemoPaymentModeEnabled(config)) {
+    throw new FulfilmentDomainError(
+      'DEMO_PAYMENT_DISABLED',
+      403,
+      'Demo payment operations are disabled on this server.'
+    );
+  }
+  const orderId = parseCartUuid(params.orderId, 'orderId');
+  const adminId = parseCartUuid(params.adminId, 'adminId');
+  const reason = typeof params.reason === 'string' ? params.reason.trim() : '';
+  if (reason.length < 3 || reason.length > 500) {
+    throw new FulfilmentDomainError(
+      'DEMO_REVERSAL_REASON_REQUIRED',
+      400,
+      'A mandatory audit reason (3-500 characters) is required to reverse a demo payment.'
+    );
+  }
+
+  return withPgTransaction(pool, async (client) => {
+    const oRes = await client.query(
+      `SELECT o.*, m.business_name AS store_name
+       FROM buyer_orders o
+       JOIN merchants m ON m.id = o.store_id
+       WHERE o.id = $1
+       FOR UPDATE OF o`,
+      [orderId]
+    );
+    if (oRes.rows.length === 0) {
+      throw new FulfilmentDomainError('ORDER_NOT_FOUND', 404, 'Order not found.');
+    }
+    const o = oRes.rows[0];
+    if (o.payment_status === 'COMPLETED') {
+      throw new FulfilmentDomainError(
+        'REAL_PAYMENT_CANNOT_REVERSE_DEMO',
+        409,
+        'Orders with genuine Razorpay captured payments cannot be reversed via demo payment tools.'
+      );
+    }
+    const hasActiveDemo = await isOrderClearedByDemoPayment(client, orderId, config);
+    if (!hasActiveDemo) {
+      throw new FulfilmentDomainError(
+        'NO_ACTIVE_DEMO_PAYMENT',
+        409,
+        'No active demonstration payment exists on this order to reverse.'
+      );
+    }
+    if (
+      o.status !== 'ACCEPTED' ||
+      (o.fulfilment_stage !== 'DEMO_PAID_AWAITING_APPROVAL' && o.fulfilment_stage !== 'APPROVED_FOR_PACKING')
+    ) {
+      throw new FulfilmentDomainError(
+        'DEMO_REVERSAL_BLOCKED_AFTER_PACKING',
+        409,
+        `Demo payment cannot be reversed in stage ${o.fulfilment_stage}.`
+      );
+    }
+
+    const prevEvRes = await client.query(
+      `SELECT demo_payment_method, new_demo_status
+       FROM demo_order_payment_events
+       WHERE order_id = $1 AND is_demo = true
+       ORDER BY created_at DESC, id DESC
+       LIMIT 1`,
+      [orderId]
+    );
+    const prevMethod: DemoPaymentMethod =
+      prevEvRes.rows[0]?.demo_payment_method === 'DEMO_CASH' ? 'DEMO_CASH' : 'DEMO_UPI';
+    const prevStatus = String(prevEvRes.rows[0]?.new_demo_status || 'DEMO_UPI_CONFIRMED');
+
+    await client.query(
+      `INSERT INTO demo_order_payment_events
+         (order_id, event_type, demo_payment_method, amount_minor, currency, previous_demo_status,
+          new_demo_status, is_demo, recorded_by_admin_id, reason, metadata)
+       VALUES ($1, 'DEMO_PAYMENT_REVERSED', $2, $3, 'INR', $4, 'DEMO_PAYMENT_REVERSED', true, $5, $6, $7::jsonb)`,
+      [
+        orderId,
+        prevMethod,
+        Number(o.total_minor),
+        prevStatus,
+        adminId,
+        reason,
+        JSON.stringify({ isDemo: true, realMoneyRefunded: false })
+      ]
+    );
+
+    await client.query(
+      `UPDATE buyer_orders
+       SET fulfilment_approval_status = 'NOT_APPLICABLE',
+           fulfilment_stage = 'AWAITING_PAYMENT',
+           fulfilment_approved_at = NULL,
+           fulfilment_approved_by = NULL,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $1`,
+      [orderId]
+    );
+
+    await appendOrderFulfilmentAudit(client, {
+      orderId,
+      action: 'ADMIN_DEMO_PAYMENT_REVERSED',
+      previousStage: String(o.fulfilment_stage),
+      newStage: 'AWAITING_PAYMENT',
+      previousApprovalStatus: String(o.fulfilment_approval_status),
+      newApprovalStatus: 'NOT_APPLICABLE',
+      actorType: 'ADMIN',
+      actorId: adminId,
+      reason,
+      metadata: { demoPaymentMethod: prevMethod, isDemo: true }
+    });
+
+    await queueDualOrderNotification(client, {
+      merchantId: String(o.store_id),
+      orderId,
+      eventType: 'DEMO_PAYMENT_REVERSED',
+      payload: { businessName: o.store_name, reason, isDemo: true },
+      notifyBuyer: true,
+      notifyOwner: true
+    });
+
+    return { order: await loadSingleAdminFulfilmentView(client, orderId, config), changed: true };
+  });
+}
+
+export async function rejectDemoOrderPayment(
+  pool: StrictPgPool,
+  config: DemoFulfilmentConfig,
+  params: { orderId: string; adminId: string; reason: unknown }
+): Promise<{ order: AdminFulfilmentOrderView; changed: boolean }> {
+  if (!isDemoPaymentModeEnabled(config)) {
+    throw new FulfilmentDomainError(
+      'DEMO_PAYMENT_DISABLED',
+      403,
+      'Demo payment operations are disabled on this server.'
+    );
+  }
+  const orderId = parseCartUuid(params.orderId, 'orderId');
+  const adminId = parseCartUuid(params.adminId, 'adminId');
+  const reason = typeof params.reason === 'string' ? params.reason.trim() : '';
+  if (reason.length < 3 || reason.length > 500) {
+    throw new FulfilmentDomainError(
+      'REJECTION_REASON_REQUIRED',
+      400,
+      'A mandatory reason (3-500 characters) is required when rejecting demo payment.'
+    );
+  }
+
+  return withPgTransaction(pool, async (client) => {
+    const oRes = await client.query(
+      `SELECT o.*, m.business_name AS store_name
+       FROM buyer_orders o
+       JOIN merchants m ON m.id = o.store_id
+       WHERE o.id = $1
+       FOR UPDATE OF o`,
+      [orderId]
+    );
+    if (oRes.rows.length === 0) {
+      throw new FulfilmentDomainError('ORDER_NOT_FOUND', 404, 'Order not found.');
+    }
+    const o = oRes.rows[0];
+    if (o.payment_status === 'COMPLETED') {
+      throw new FulfilmentDomainError(
+        'USE_FULFILMENT_REJECT_FOR_REAL_PAYMENT',
+        409,
+        'Orders with captured Razorpay payment must use Fulfilment Reject (refund workflow).'
+      );
+    }
+    if (
+      o.status !== 'ACCEPTED' ||
+      (o.fulfilment_stage !== 'AWAITING_PAYMENT' && o.fulfilment_stage !== 'DEMO_PAID_AWAITING_APPROVAL')
+    ) {
+      throw new FulfilmentDomainError(
+        'ORDER_NOT_ELIGIBLE_FOR_DEMO_REJECTION',
+        409,
+        `Cannot reject demo payment in status ${o.status} / stage ${o.fulfilment_stage}.`
+      );
+    }
+
+    const prevEvRes = await client.query(
+      `SELECT demo_payment_method, new_demo_status
+       FROM demo_order_payment_events
+       WHERE order_id = $1 AND is_demo = true
+       ORDER BY created_at DESC, id DESC
+       LIMIT 1`,
+      [orderId]
+    );
+    const demoMethod: DemoPaymentMethod =
+      prevEvRes.rows[0]?.demo_payment_method === 'DEMO_CASH'
+        ? 'DEMO_CASH'
+        : o.payment_method === 'COD'
+          ? 'DEMO_CASH'
+          : 'DEMO_UPI';
+    const prevStatus = prevEvRes.rows[0]?.new_demo_status
+      ? String(prevEvRes.rows[0].new_demo_status)
+      : 'AWAITING_PAYMENT';
+
+    await client.query(
+      `INSERT INTO demo_order_payment_events
+         (order_id, event_type, demo_payment_method, amount_minor, currency, previous_demo_status,
+          new_demo_status, is_demo, recorded_by_admin_id, reason, metadata)
+       VALUES ($1, 'DEMO_PAYMENT_REJECTED', $2, $3, 'INR', $4, 'DEMO_PAYMENT_REJECTED', true, $5, $6, $7::jsonb)`,
+      [
+        orderId,
+        demoMethod,
+        Number(o.total_minor),
+        prevStatus,
+        adminId,
+        reason,
+        JSON.stringify({ isDemo: true, realMoneyRefunded: false })
+      ]
+    );
+
+    const rsvRes = await client.query(
+      `SELECT r.id, r.listing_id, r.reserved_qty
+       FROM order_reservations r
+       WHERE r.order_id = $1 AND r.merchant_id = $2 AND r.status = 'RESERVED'
+       ORDER BY r.listing_id ASC
+       FOR UPDATE`,
+      [orderId, String(o.store_id)]
+    );
+    if (rsvRes.rows.length > 0) {
+      const listingIds = rsvRes.rows.map((r: { listing_id: string }) => r.listing_id);
+      await client.query(
+        `SELECT listing_id FROM store_listing_inventory
+         WHERE merchant_id = $1 AND listing_id = ANY($2::uuid[])
+         ORDER BY listing_id ASC FOR UPDATE`,
+        [String(o.store_id), listingIds]
+      );
+      for (const rsv of rsvRes.rows) {
+        const qty = Number(rsv.reserved_qty);
+        await client.query(
+          `INSERT INTO reservation_events
+             (reservation_id, order_id, merchant_id, listing_id, event_type, qty, actor_type, actor_id, reason)
+           VALUES ($1, $2, $3, $4, 'ORDER_RELEASE', $5, 'SYSTEM', $6, $7)`,
+          [rsv.id, orderId, String(o.store_id), rsv.listing_id, qty, adminId, `Admin demo payment rejection: ${reason}`]
+        );
+        await client.query(
+          `UPDATE order_reservations SET status = 'RELEASED', updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+          [rsv.id]
+        );
+        await client.query(
+          `UPDATE store_listing_inventory
+           SET reserved_quantity = GREATEST(0, reserved_quantity - $1),
+               stock_status = CASE
+                 WHEN (allocated_quantity - GREATEST(0, reserved_quantity - $1)) > 0 THEN 'IN_STOCK'
+                 WHEN (allocated_quantity - GREATEST(0, reserved_quantity - $1)) = 0
+                   AND GREATEST(0, reserved_quantity - $1) > 0 THEN 'RESERVED_ONLY'
+                 ELSE 'OUT_OF_STOCK'
+               END,
+               version = version + 1,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE listing_id = $2 AND merchant_id = $3`,
+          [qty, rsv.listing_id, String(o.store_id)]
+        );
+      }
+    }
+
+    await client.query(
+      `UPDATE buyer_orders
+       SET status = 'REJECTED',
+           rejection_reason = $2,
+           rejected_at = COALESCE(rejected_at, CURRENT_TIMESTAMP),
+           fulfilment_approval_status = 'REJECTED',
+           fulfilment_stage = 'REJECTED',
+           fulfilment_rejected_at = CURRENT_TIMESTAMP,
+           fulfilment_rejected_by = $3,
+           fulfilment_rejection_reason = $2,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $1`,
+      [orderId, reason, adminId]
+    );
+
+    await appendOrderFulfilmentAudit(client, {
+      orderId,
+      action: 'ADMIN_DEMO_PAYMENT_REJECTED',
+      previousStage: String(o.fulfilment_stage),
+      newStage: 'REJECTED',
+      previousApprovalStatus: String(o.fulfilment_approval_status),
+      newApprovalStatus: 'REJECTED',
+      actorType: 'ADMIN',
+      actorId: adminId,
+      reason,
+      metadata: { demoPaymentMethod: demoMethod, isDemo: true }
+    });
+
+    await queueDualOrderNotification(client, {
+      merchantId: String(o.store_id),
+      orderId,
+      eventType: 'DEMO_PAYMENT_REJECTED',
+      payload: { businessName: o.store_name, reason, isDemo: true },
+      notifyBuyer: true,
+      notifyOwner: true
+    });
+
+    return { order: await loadSingleAdminFulfilmentView(client, orderId, config), changed: true };
   });
 }
 
 export async function approveOrderForFulfilment(
   pool: StrictPgPool,
   params: { orderId: string; adminId: string; note?: unknown },
-  config?: Pick<GatewayConfig, 'nodeEnv' | 'demoManualPaymentApprovalEnabled'>
+  config?: DemoFulfilmentConfig
 ): Promise<{ order: AdminFulfilmentOrderView; changed: boolean }> {
   const orderId = parseCartUuid(params.orderId, 'orderId');
   const adminId = parseCartUuid(params.adminId, 'adminId');
@@ -1654,11 +2515,9 @@ export async function approveOrderForFulfilment(
        LIMIT 1`,
       [orderId]
     );
+    const demoPaymentApproved = await hasActiveDemoPaymentRecord(client, orderId);
     const demoRes = await client.query(
-      `SELECT id, approval_mode, is_demo, status
-       FROM demo_order_payment_approvals
-       WHERE order_id = $1 AND is_demo = true AND status = 'APPROVED'
-       LIMIT 1`,
+      `SELECT id FROM demo_order_payment_approvals WHERE order_id = $1 LIMIT 1`,
       [orderId]
     );
     const rsvRes = await client.query(
@@ -1677,7 +2536,6 @@ export async function approveOrderForFulfilment(
 
     const cap = capRes.rows[0] || null;
     const demoRow = demoRes.rows[0] || null;
-    const demoPaymentApproved = Boolean(demoRow);
     const demoApprovalAllowedByServer = isDemoPaymentModeEnabled(config);
     const rsv = rsvRes.rows[0] || {};
     const expectedUnits = Number(itemsQtyRes.rows[0]?.expected_units ?? 0);
@@ -1706,7 +2564,8 @@ export async function approveOrderForFulfilment(
       reservedUnits,
       expectedUnits: expectedUnits > 0 ? expectedUnits : undefined,
       demoPaymentApproved,
-      demoApprovalAllowedByServer
+      demoApprovalAllowedByServer,
+      capstoneDemoMode: config?.capstoneDemoMode
     });
 
     if (!eligibility.eligible) {
@@ -1776,7 +2635,7 @@ export async function approveOrderForFulfilment(
 async function loadSingleAdminFulfilmentView(
   client: Pick<StrictPgClient, 'query'>,
   orderId: string,
-  config?: Pick<GatewayConfig, 'nodeEnv' | 'demoManualPaymentApprovalEnabled'>
+  config?: DemoFulfilmentConfig
 ): Promise<AdminFulfilmentOrderView> {
   const res = await client.query(
     `${ADMIN_FULFILMENT_ORDER_SELECT_FROM}
@@ -1790,7 +2649,7 @@ async function loadSingleAdminFulfilmentView(
 
 export async function rejectOrderForFulfilment(
   pool: StrictPgPool,
-  config: Pick<GatewayConfig, 'razorpayMode' | 'nodeEnv' | 'demoManualPaymentApprovalEnabled'>,
+  config: DemoFulfilmentConfig,
   razorpayClient: RazorpayClient,
   params: { orderId: string; adminId: string; reason: unknown }
 ): Promise<{
@@ -1813,13 +2672,22 @@ export async function rejectOrderForFulfilment(
 
   // 1. Validate state before refund attempt (real payment triggers refund; demo payment rejects cleanly without refund)
   const preCheck = await pool.query(
-    `SELECT o.id, o.status, o.payment_status, o.fulfilment_approval_status, o.store_id,
+    `SELECT o.id, o.status, o.payment_status, o.payment_method, o.total_minor, o.fulfilment_approval_status, o.store_id,
             (SELECT id FROM marketplace_settlement_obligations WHERE order_id = o.id LIMIT 1) AS obligation_id,
             dpa.id AS demo_approval_id,
-            dpa.status AS demo_approval_status
+            dpa.status AS demo_approval_status,
+            dpe_latest.new_demo_status AS demo_latest_status,
+            dpe_latest.demo_payment_method AS demo_latest_method
      FROM buyer_orders o
      LEFT JOIN demo_order_payment_approvals dpa
        ON dpa.order_id = o.id AND dpa.is_demo = true AND dpa.status = 'APPROVED'
+     LEFT JOIN LATERAL (
+       SELECT new_demo_status, demo_payment_method
+       FROM demo_order_payment_events
+       WHERE order_id = o.id AND is_demo = true
+       ORDER BY created_at DESC, id DESC
+       LIMIT 1
+     ) dpe_latest ON true
      WHERE o.id = $1
      LIMIT 1`,
     [orderId]
@@ -1843,7 +2711,10 @@ export async function rejectOrderForFulfilment(
     );
   }
   const isRealPaid = pre.payment_status === 'COMPLETED';
-  const isDemoPaid = Boolean(pre.demo_approval_id && pre.demo_approval_status === 'APPROVED');
+  const latestDemoStatus = pre.demo_latest_status ? String(pre.demo_latest_status) : null;
+  const isDemoPaid = latestDemoStatus
+    ? latestDemoStatus === 'DEMO_CASH_COLLECTED' || latestDemoStatus === 'DEMO_UPI_CONFIRMED'
+    : Boolean(pre.demo_approval_id && pre.demo_approval_status === 'APPROVED');
   if (pre.status !== 'ACCEPTED' || (!isRealPaid && !isDemoPaid)) {
     throw new FulfilmentDomainError(
       'ORDER_NOT_ELIGIBLE_FOR_FULFILMENT_REJECTION',
@@ -2013,6 +2884,26 @@ export async function rejectOrderForFulfilment(
       notifyOwner: true
     });
 
+    if (isDemoPaid && !isRealPaid) {
+      const demoMethod: DemoPaymentMethod =
+        pre.demo_latest_method === 'DEMO_CASH' ? 'DEMO_CASH' : 'DEMO_UPI';
+      await client.query(
+        `INSERT INTO demo_order_payment_events
+           (order_id, event_type, demo_payment_method, amount_minor, currency, previous_demo_status,
+            new_demo_status, is_demo, recorded_by_admin_id, reason, metadata)
+         VALUES ($1, 'DEMO_PAYMENT_REJECTED', $2, $3, 'INR', $4, 'DEMO_PAYMENT_REJECTED', true, $5, $6, $7::jsonb)`,
+        [
+          orderId,
+          demoMethod,
+          Number(o.total_minor),
+          latestDemoStatus || 'DEMO_UPI_CONFIRMED',
+          adminId,
+          reason,
+          JSON.stringify({ source: 'ADMIN_FULFILMENT_REJECTED', isDemo: true, realMoneyRefunded: false })
+        ]
+      );
+    }
+
     const updatedView = await loadSingleAdminFulfilmentView(client, orderId, config);
     return {
       order: updatedView,
@@ -2024,10 +2915,375 @@ export async function rejectOrderForFulfilment(
   });
 }
 
+export async function markAdminStorePickupReady(
+  pool: StrictPgPool,
+  params: { orderId: string; adminId: string; note?: unknown },
+  config?: DemoFulfilmentConfig
+): Promise<{ order: AdminFulfilmentOrderView; changed: boolean }> {
+  const orderId = parseCartUuid(params.orderId, 'orderId');
+  const adminId = parseCartUuid(params.adminId, 'adminId');
+  const note =
+    typeof params.note === 'string' && params.note.trim()
+      ? params.note.trim().slice(0, 300)
+      : 'Admin marked Store Pickup order ready for counter collection (demo simulation).';
+
+  return withPgTransaction(pool, async (client) => {
+    const oRes = await client.query(
+      `SELECT o.*, m.business_name AS store_name
+       FROM buyer_orders o
+       JOIN merchants m ON m.id = o.store_id
+       WHERE o.id = $1
+       FOR UPDATE OF o`,
+      [orderId]
+    );
+    if (oRes.rows.length === 0) {
+      throw new FulfilmentDomainError('ORDER_NOT_FOUND', 404, 'Order not found.');
+    }
+    const o = oRes.rows[0];
+    if (o.fulfilment_option !== 'STORE_PICKUP') {
+      throw new FulfilmentDomainError(
+        'NOT_STORE_PICKUP_ORDER',
+        409,
+        'Counter pickup readiness applies only to STORE_PICKUP orders.'
+      );
+    }
+    if (o.fulfilment_stage === 'READY_FOR_COLLECTION' || o.fulfilment_stage === 'COLLECTED') {
+      return { order: await loadSingleAdminFulfilmentView(client, orderId, config), changed: false };
+    }
+    if (o.status !== 'ACCEPTED' || o.fulfilment_approval_status !== 'APPROVED') {
+      throw new FulfilmentDomainError(
+        'ORDER_NOT_ELIGIBLE_FOR_COLLECTION',
+        409,
+        'Order must be accepted and fulfilment-approved before counter pickup readiness.'
+      );
+    }
+    if (o.fulfilment_stage !== 'APPROVED_FOR_PACKING' && o.fulfilment_stage !== 'PACKING') {
+      throw new FulfilmentDomainError(
+        'INVALID_FULFILMENT_STAGE',
+        409,
+        `Cannot mark Ready for Collection from stage ${o.fulfilment_stage}.`
+      );
+    }
+
+    await client.query(
+      `UPDATE buyer_orders
+       SET fulfilment_stage = 'READY_FOR_COLLECTION',
+           packing_started_at = COALESCE(packing_started_at, CURRENT_TIMESTAMP),
+           ready_for_collection_at = CURRENT_TIMESTAMP,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $1`,
+      [orderId]
+    );
+
+    await appendOrderFulfilmentAudit(client, {
+      orderId,
+      action: 'ADMIN_STORE_PICKUP_READY',
+      previousStage: String(o.fulfilment_stage),
+      newStage: 'READY_FOR_COLLECTION',
+      previousApprovalStatus: 'APPROVED',
+      newApprovalStatus: 'APPROVED',
+      actorType: 'ADMIN',
+      actorId: adminId,
+      reason: note
+    });
+
+    await queueDualOrderNotification(client, {
+      merchantId: String(o.store_id),
+      orderId,
+      eventType: 'PICKUP_READY_FOR_COLLECTION',
+      payload: { businessName: o.store_name },
+      notifyBuyer: true,
+      notifyOwner: true
+    });
+
+    return { order: await loadSingleAdminFulfilmentView(client, orderId, config), changed: true };
+  });
+}
+
+export async function confirmAdminStorePickupCollection(
+  pool: StrictPgPool,
+  params: { orderId: string; adminId: string; note?: unknown },
+  config?: DemoFulfilmentConfig
+): Promise<{ order: AdminFulfilmentOrderView; changed: boolean }> {
+  const orderId = parseCartUuid(params.orderId, 'orderId');
+  const adminId = parseCartUuid(params.adminId, 'adminId');
+  const note =
+    typeof params.note === 'string' && params.note.trim()
+      ? params.note.trim().slice(0, 300)
+      : 'Admin confirmed buyer counter collection for Store Pickup order (demo simulation).';
+
+  return withPgTransaction(pool, async (client) => {
+    const oRes = await client.query(
+      `SELECT o.*, m.business_name AS store_name
+       FROM buyer_orders o
+       JOIN merchants m ON m.id = o.store_id
+       WHERE o.id = $1
+       FOR UPDATE OF o`,
+      [orderId]
+    );
+    if (oRes.rows.length === 0) {
+      throw new FulfilmentDomainError('ORDER_NOT_FOUND', 404, 'Order not found.');
+    }
+    const o = oRes.rows[0];
+    if (o.fulfilment_option !== 'STORE_PICKUP') {
+      throw new FulfilmentDomainError(
+        'NOT_STORE_PICKUP_ORDER',
+        409,
+        'Pickup collection confirmation applies only to STORE_PICKUP orders.'
+      );
+    }
+    if (o.fulfilment_stage === 'COLLECTED') {
+      return { order: await loadSingleAdminFulfilmentView(client, orderId, config), changed: false };
+    }
+    if (
+      o.status !== 'ACCEPTED' ||
+      o.fulfilment_approval_status !== 'APPROVED' ||
+      o.fulfilment_stage !== 'READY_FOR_COLLECTION'
+    ) {
+      throw new FulfilmentDomainError(
+        'PICKUP_NOT_READY_FOR_COLLECTION',
+        409,
+        `Store Pickup order must be READY_FOR_COLLECTION before confirming collection. Current stage: ${o.fulfilment_stage}.`
+      );
+    }
+
+    const rsvRes = await client.query(
+      `SELECT id, listing_id, reserved_qty
+       FROM order_reservations
+       WHERE order_id = $1 AND merchant_id = $2 AND status = 'RESERVED'
+       ORDER BY listing_id ASC
+       FOR UPDATE`,
+      [orderId, String(o.store_id)]
+    );
+    if (rsvRes.rows.length > 0) {
+      const listingIds = rsvRes.rows.map((r: { listing_id: string }) => r.listing_id);
+      await client.query(
+        `SELECT listing_id FROM store_listing_inventory
+         WHERE merchant_id = $1 AND listing_id = ANY($2::uuid[])
+         ORDER BY listing_id ASC FOR UPDATE`,
+        [String(o.store_id), listingIds]
+      );
+      for (const rsv of rsvRes.rows) {
+        const qty = Number(rsv.reserved_qty);
+        await client.query(
+          `INSERT INTO reservation_events
+             (reservation_id, order_id, merchant_id, listing_id, event_type, qty, actor_type, actor_id, reason)
+           VALUES ($1, $2, $3, $4, 'ORDER_CONSUMPTION', $5, 'SYSTEM', $6, $7)`,
+          [rsv.id, orderId, String(o.store_id), rsv.listing_id, qty, adminId, note]
+        );
+        await client.query(
+          `UPDATE order_reservations SET status = 'CONSUMED', updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+          [rsv.id]
+        );
+        await client.query(
+          `UPDATE store_listing_inventory
+           SET allocated_quantity = GREATEST(0, allocated_quantity - $1),
+               reserved_quantity = GREATEST(0, reserved_quantity - $1),
+               stock_status = CASE
+                 WHEN (GREATEST(0, allocated_quantity - $1) - GREATEST(0, reserved_quantity - $1)) > 0 THEN 'IN_STOCK'
+                 WHEN (GREATEST(0, allocated_quantity - $1) - GREATEST(0, reserved_quantity - $1)) = 0
+                   AND GREATEST(0, reserved_quantity - $1) > 0 THEN 'RESERVED_ONLY'
+                 ELSE 'OUT_OF_STOCK'
+               END,
+               version = version + 1,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE listing_id = $2 AND merchant_id = $3`,
+          [qty, rsv.listing_id, String(o.store_id)]
+        );
+      }
+    }
+
+    await client.query(
+      `UPDATE buyer_orders
+       SET fulfilment_stage = 'COLLECTED',
+           collected_at = CURRENT_TIMESTAMP,
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $1`,
+      [orderId]
+    );
+
+    await appendOrderFulfilmentAudit(client, {
+      orderId,
+      action: 'ADMIN_STORE_PICKUP_COLLECTED',
+      previousStage: 'READY_FOR_COLLECTION',
+      newStage: 'COLLECTED',
+      previousApprovalStatus: 'APPROVED',
+      newApprovalStatus: 'APPROVED',
+      actorType: 'ADMIN',
+      actorId: adminId,
+      reason: note
+    });
+
+    await queueDualOrderNotification(client, {
+      merchantId: String(o.store_id),
+      orderId,
+      eventType: 'PICKUP_COLLECTED',
+      payload: { businessName: o.store_name },
+      notifyBuyer: true,
+      notifyOwner: true
+    });
+
+    return { order: await loadSingleAdminFulfilmentView(client, orderId, config), changed: true };
+  });
+}
+
+export async function cancelAdminOrder(
+  pool: StrictPgPool,
+  params: { orderId: string; adminId: string; reason: unknown },
+  config?: DemoFulfilmentConfig
+): Promise<{ order: AdminFulfilmentOrderView; changed: boolean }> {
+  const orderId = parseCartUuid(params.orderId, 'orderId');
+  const adminId = parseCartUuid(params.adminId, 'adminId');
+  const reason = typeof params.reason === 'string' ? params.reason.trim() : '';
+  if (reason.length < 3 || reason.length > 500) {
+    throw new FulfilmentDomainError(
+      'CANCELLATION_REASON_REQUIRED',
+      400,
+      'A mandatory cancellation reason (3-500 characters) is required.'
+    );
+  }
+
+  return withPgTransaction(pool, async (client) => {
+    const oRes = await client.query(
+      `SELECT o.*, m.business_name AS store_name
+       FROM buyer_orders o
+       JOIN merchants m ON m.id = o.store_id
+       WHERE o.id = $1
+       FOR UPDATE OF o`,
+      [orderId]
+    );
+    if (oRes.rows.length === 0) {
+      throw new FulfilmentDomainError('ORDER_NOT_FOUND', 404, 'Order not found.');
+    }
+    const o = oRes.rows[0];
+    if (o.status === 'CANCELLED') {
+      return { order: await loadSingleAdminFulfilmentView(client, orderId, config), changed: false };
+    }
+    if (
+      o.status === 'REJECTED' ||
+      o.status === 'EXPIRED' ||
+      o.fulfilment_stage === 'DELIVERED' ||
+      o.fulfilment_stage === 'COLLECTED'
+    ) {
+      throw new FulfilmentDomainError(
+        'ORDER_NOT_CANCELLABLE',
+        409,
+        `Order cannot be cancelled in status ${o.status} / stage ${o.fulfilment_stage}.`
+      );
+    }
+
+    const rsvRes = await client.query(
+      `SELECT r.id, r.listing_id, r.reserved_qty
+       FROM order_reservations r
+       WHERE r.order_id = $1 AND r.merchant_id = $2 AND r.status = 'RESERVED'
+       ORDER BY r.listing_id ASC
+       FOR UPDATE`,
+      [orderId, String(o.store_id)]
+    );
+    if (rsvRes.rows.length > 0) {
+      const listingIds = rsvRes.rows.map((r: { listing_id: string }) => r.listing_id);
+      await client.query(
+        `SELECT listing_id FROM store_listing_inventory
+         WHERE merchant_id = $1 AND listing_id = ANY($2::uuid[])
+         ORDER BY listing_id ASC FOR UPDATE`,
+        [String(o.store_id), listingIds]
+      );
+      for (const rsv of rsvRes.rows) {
+        const qty = Number(rsv.reserved_qty);
+        await client.query(
+          `INSERT INTO reservation_events
+             (reservation_id, order_id, merchant_id, listing_id, event_type, qty, actor_type, actor_id, reason)
+           VALUES ($1, $2, $3, $4, 'ORDER_RELEASE', $5, 'SYSTEM', $6, $7)`,
+          [rsv.id, orderId, String(o.store_id), rsv.listing_id, qty, adminId, `Admin demo order cancellation: ${reason}`]
+        );
+        await client.query(
+          `UPDATE order_reservations SET status = 'RELEASED', updated_at = CURRENT_TIMESTAMP WHERE id = $1`,
+          [rsv.id]
+        );
+        await client.query(
+          `UPDATE store_listing_inventory
+           SET reserved_quantity = GREATEST(0, reserved_quantity - $1),
+               stock_status = CASE
+                 WHEN (allocated_quantity - GREATEST(0, reserved_quantity - $1)) > 0 THEN 'IN_STOCK'
+                 WHEN (allocated_quantity - GREATEST(0, reserved_quantity - $1)) = 0
+                   AND GREATEST(0, reserved_quantity - $1) > 0 THEN 'RESERVED_ONLY'
+                 ELSE 'OUT_OF_STOCK'
+               END,
+               version = version + 1,
+               updated_at = CURRENT_TIMESTAMP
+           WHERE listing_id = $2 AND merchant_id = $3`,
+          [qty, rsv.listing_id, String(o.store_id)]
+        );
+      }
+    }
+
+    const delivRes = await client.query(
+      `SELECT id, status FROM delivery_simulations WHERE order_id = $1 FOR UPDATE`,
+      [orderId]
+    );
+    if (delivRes.rows.length > 0) {
+      const dRow = delivRes.rows[0];
+      const prevDStatus = String(dRow.status);
+      if (prevDStatus !== 'DELIVERED' && prevDStatus !== 'CANCELLED') {
+        await client.query(
+          `UPDATE delivery_simulations
+           SET status = 'CANCELLED',
+               cancelled_at = COALESCE(cancelled_at, CURRENT_TIMESTAMP),
+               updated_at = CURRENT_TIMESTAMP
+           WHERE id = $1`,
+          [dRow.id]
+        );
+        await client.query(
+          `INSERT INTO delivery_simulation_events
+             (delivery_simulation_id, previous_status, new_status, actor_type, actor_reference, reason, metadata)
+           VALUES ($1, $2, 'CANCELLED', 'ADMIN', $3, $4, '{"source":"ADMIN_ORDER_CANCELLED","simulation":true}'::jsonb)`,
+          [dRow.id, prevDStatus, adminId, reason]
+        );
+      }
+    }
+
+    await client.query(
+      `UPDATE buyer_orders
+       SET status = 'CANCELLED',
+           fulfilment_stage = 'CANCELLED',
+           cancelled_at = COALESCE(cancelled_at, CURRENT_TIMESTAMP),
+           rejection_reason = COALESCE(rejection_reason, $2),
+           updated_at = CURRENT_TIMESTAMP
+       WHERE id = $1`,
+      [orderId, reason]
+    );
+
+    await appendOrderFulfilmentAudit(client, {
+      orderId,
+      action: 'ADMIN_DEMO_ORDER_CANCELLED',
+      previousStage: String(o.fulfilment_stage || 'PLACED'),
+      newStage: 'CANCELLED',
+      previousApprovalStatus: String(o.fulfilment_approval_status || 'NOT_APPLICABLE'),
+      newApprovalStatus: String(o.fulfilment_approval_status || 'NOT_APPLICABLE'),
+      actorType: 'ADMIN',
+      actorId: adminId,
+      reason
+    });
+
+    await client.query(
+      `INSERT INTO owner_notification_events
+         (merchant_id, event_type, payload, recipient_role, owner_seller_account_id)
+       SELECT sm.merchant_id, 'ORDER_CANCELLED', $2::jsonb, 'OWNER', sa.id
+       FROM store_memberships sm
+       JOIN seller_accounts sa ON sa.id = sm.seller_account_id AND sa.status = 'ACTIVE'
+       WHERE sm.merchant_id = $1 AND sm.role = 'OWNER' AND sm.status = 'ACTIVE'
+       ORDER BY sm.created_at ASC LIMIT 1`,
+      [String(o.store_id), JSON.stringify({ orderId, businessName: o.store_name, reason })]
+    );
+
+    return { order: await loadSingleAdminFulfilmentView(client, orderId, config), changed: true };
+  });
+}
+
 export async function startOrderPacking(
   pool: StrictPgPool,
   params: { storeId: string; orderId: string; actorSellerAccountId: string },
-  config: Pick<GatewayConfig, 'nodeEnv' | 'demoManualPaymentApprovalEnabled'> = {
+  config: DemoFulfilmentConfig = {
     nodeEnv: 'development',
     demoManualPaymentApprovalEnabled: false
   }
@@ -2151,7 +3407,7 @@ export async function startOrderPacking(
 export async function confirmStorePickupCollection(
   pool: StrictPgPool,
   params: { storeId: string; orderId: string; actorSellerAccountId: string; note?: unknown },
-  config: Pick<GatewayConfig, 'nodeEnv' | 'demoManualPaymentApprovalEnabled'> = {
+  config: DemoFulfilmentConfig = {
     nodeEnv: 'development',
     demoManualPaymentApprovalEnabled: false
   }
@@ -2368,6 +3624,8 @@ export async function listAdminUnpaidAndExpiredOrders(
     | 'unpaidOrderSoftRestrictionThreshold'
     | 'nodeEnv'
     | 'demoManualPaymentApprovalEnabled'
+    | 'capstoneDemoMode'
+    | 'razorpayMode'
   >,
   params: { limit?: number; offset?: number } = {}
 ): Promise<{
@@ -2389,7 +3647,7 @@ export async function listAdminUnpaidAndExpiredOrders(
      WHERE o.status = 'ACCEPTED'
        AND o.payment_method = 'UPI'
        AND o.payment_status = 'PENDING'
-       AND dpa.id IS NULL
+       AND NOT ${SQL_DEMO_PAYMENT_ACTIVE}
      ORDER BY o.payment_due_at ASC NULLS LAST, o.accepted_at DESC
      LIMIT $1 OFFSET $2`,
     [limit, offset]
