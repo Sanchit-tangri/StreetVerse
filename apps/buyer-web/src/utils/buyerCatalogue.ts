@@ -308,19 +308,50 @@ export function formatAttributeEntries(
   }
   const labels: Record<string, string> = {
     unit: 'Unit',
+    quantity: 'Quantity',
+    itemsPerBox: 'Items per Box',
     vegetarian: 'Vegetarian',
     organic: 'Organic',
     flavour: 'Flavour',
     packSize: 'Pack Size',
     skinType: 'Skin Type'
   };
-  return Object.entries(attributes)
-    .filter(([, val]) => val !== undefined && val !== null && val !== '')
-    .map(([key, val]) => ({
+
+  const unit = typeof attributes.unit === 'string' ? attributes.unit.toUpperCase() : '';
+  const qty =
+    typeof attributes.quantity === 'number' && Number.isFinite(attributes.quantity)
+      ? attributes.quantity
+      : null;
+  const itemsPerBox =
+    unit === 'BOX' && typeof attributes.itemsPerBox === 'number' && Number.isFinite(attributes.itemsPerBox)
+      ? attributes.itemsPerBox
+      : null;
+
+  const entries: Array<{ key: string; label: string; value: string }> = [];
+  if (qty !== null && unit) {
+    entries.push({
+      key: 'quantity',
+      label: 'Quantity',
+      value: itemsPerBox !== null ? `${qty} ${unit} (${itemsPerBox} per box)` : `${qty} ${unit}`
+    });
+  } else if (unit) {
+    entries.push({
+      key: 'unit',
+      label: 'Unit',
+      value: itemsPerBox !== null ? `${unit} (${itemsPerBox} per box)` : unit
+    });
+  }
+
+  for (const [key, val] of Object.entries(attributes)) {
+    if (key === 'unit' || key === 'quantity' || key === 'itemsPerBox') continue;
+    if (val === undefined || val === null || val === '') continue;
+    entries.push({
       key,
       label: labels[key] || key,
       value: typeof val === 'boolean' ? (val ? 'Yes' : 'No') : String(val)
-    }));
+    });
+  }
+  return entries;
 }
 
 /**

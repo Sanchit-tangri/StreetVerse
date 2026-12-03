@@ -67,6 +67,20 @@ test('PERSONAL_CARE and FRESH_PRODUCE accept their optional fields', () => {
   assert(care.ok && produce.ok, 'optional category fields accepted');
 });
 
+test('quantity and BOX itemsPerBox rules support milk volumes and protein bar boxes', () => {
+  const milk500 = validateCatalogueAttributes('DAIRY', { unit: 'ML', quantity: 500, vegetarian: true });
+  assert(milk500.ok, '500 ML DAIRY must be accepted');
+
+  const proteinBox = validateCatalogueAttributes('SNACKS', { unit: 'BOX', quantity: 1, itemsPerBox: 10 });
+  assert(proteinBox.ok, '1 BOX with 10 itemsPerBox must be accepted');
+
+  const badQty = validateCatalogueAttributes('DAIRY', { unit: 'ML', quantity: 0 });
+  assert(!badQty.ok, 'non-positive quantity must be rejected');
+
+  const strayBoxCount = validateCatalogueAttributes('SNACKS', { unit: 'PCS', quantity: 1, itemsPerBox: 10 });
+  assert(!strayBoxCount.ok, 'itemsPerBox without unit=BOX must be rejected');
+});
+
 test('parseAdminCatalogueListQuery validates status, category, search escaping, and pagination', () => {
   const valid = parseAdminCatalogueListQuery({
     status: 'merged',

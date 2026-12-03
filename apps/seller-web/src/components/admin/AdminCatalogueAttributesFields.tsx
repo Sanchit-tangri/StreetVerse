@@ -22,6 +22,8 @@ export const AdminCatalogueAttributesFields: React.FC<AdminCatalogueAttributesFi
   const rule = GROCERY_CATEGORY_RULES[category] || GROCERY_CATEGORY_RULES.GROCERY;
   const opt = rule.optionalAttribute;
 
+  const isBoxUnit = String(draft.unit || '').toUpperCase() === 'BOX';
+
   return (
     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 p-3 rounded-xl bg-surface-container-low border border-surface-container">
       <div className="flex flex-col gap-1">
@@ -32,7 +34,14 @@ export const AdminCatalogueAttributesFields: React.FC<AdminCatalogueAttributesFi
           id={`${idPrefix}-unit`}
           disabled={disabled}
           value={draft.unit}
-          onChange={(e) => onChange({ ...draft, unit: e.target.value })}
+          onChange={(e) => {
+            const nextUnit = e.target.value;
+            onChange({
+              ...draft,
+              unit: nextUnit,
+              itemsPerBox: nextUnit === 'BOX' ? draft.itemsPerBox || '' : ''
+            });
+          }}
           className="bg-surface-container-lowest border border-surface-container rounded-lg px-2.5 py-2 text-xs disabled:opacity-60"
         >
           {rule.units.map((u) => (
@@ -45,6 +54,50 @@ export const AdminCatalogueAttributesFields: React.FC<AdminCatalogueAttributesFi
           Allowed units for {category}: {rule.units.join(', ')}
         </span>
       </div>
+
+      <div className="flex flex-col gap-1">
+        <label htmlFor={`${idPrefix}-quantity`} className="text-[11px] font-bold text-on-surface">
+          Quantity <span className="text-outline font-normal">(Optional)</span>
+        </label>
+        <input
+          id={`${idPrefix}-quantity`}
+          type="number"
+          min="0.01"
+          step="any"
+          disabled={disabled}
+          value={draft.quantity ?? ''}
+          onChange={(e) => onChange({ ...draft, quantity: e.target.value })}
+          placeholder={isBoxUnit ? 'e.g. 1' : 'e.g. 500, 250, 1'}
+          className="bg-surface-container-lowest border border-surface-container rounded-lg px-2.5 py-2 text-xs disabled:opacity-60"
+        />
+        <span className="text-[10px] text-outline">
+          {isBoxUnit
+            ? 'Number of boxes per listing (e.g. 1 for 1 BOX).'
+            : `Amount in ${draft.unit || 'selected unit'} (e.g. 500 for 500 ${draft.unit || 'ML'}).`}
+        </span>
+      </div>
+
+      {isBoxUnit && (
+        <div className="flex flex-col gap-1 sm:col-span-2">
+          <label htmlFor={`${idPrefix}-items-per-box`} className="text-[11px] font-bold text-on-surface">
+            Quantity in Each Box <span className="text-outline font-normal">(Items per Box)</span>
+          </label>
+          <input
+            id={`${idPrefix}-items-per-box`}
+            type="number"
+            min="1"
+            step="1"
+            disabled={disabled}
+            value={draft.itemsPerBox ?? ''}
+            onChange={(e) => onChange({ ...draft, itemsPerBox: e.target.value })}
+            placeholder="e.g. 10"
+            className="bg-surface-container-lowest border border-surface-container rounded-lg px-2.5 py-2 text-xs disabled:opacity-60"
+          />
+          <span className="text-[10px] text-outline">
+            Number of units/items inside each box (e.g. 10 protein bars per box).
+          </span>
+        </div>
+      )}
 
       <div className="flex flex-col gap-1">
         <label htmlFor={`${idPrefix}-opt`} className="text-[11px] font-bold text-on-surface">
