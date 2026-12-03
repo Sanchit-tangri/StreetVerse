@@ -35,41 +35,43 @@ export const GROCERY_CATEGORY_OPTIONS: ReadonlyArray<GroceryCategoryOption> = [
 
 export const GROCERY_CATEGORY_RULES: Record<string, GroceryCategoryRule> = {
   GROCERY: {
-    units: ['PCS', 'G', 'KG', 'ML', 'L'],
+    units: ['PCS', 'G', 'KG', 'ML', 'L', 'BOX'],
     optionalAttribute: { key: 'vegetarian', label: 'Vegetarian', type: 'boolean', hint: 'Optional dietary indicator.' }
   },
   BEVERAGES: {
-    units: ['ML', 'L'],
+    units: ['ML', 'L', 'BOX'],
     optionalAttribute: { key: 'flavour', label: 'Flavour', type: 'string', placeholder: 'e.g. Mango, Lemon', hint: 'Optional flavour descriptor.' }
   },
   SNACKS: {
-    units: ['PCS', 'G', 'KG'],
+    units: ['PCS', 'G', 'KG', 'BOX'],
     optionalAttribute: { key: 'vegetarian', label: 'Vegetarian', type: 'boolean', hint: 'Optional dietary indicator.' }
   },
   PANTRY: {
-    units: ['G', 'KG', 'ML', 'L'],
+    units: ['G', 'KG', 'ML', 'L', 'BOX'],
     optionalAttribute: { key: 'vegetarian', label: 'Vegetarian', type: 'boolean', hint: 'Optional dietary indicator.' }
   },
   DAIRY: {
-    units: ['G', 'KG', 'ML', 'L'],
+    units: ['G', 'KG', 'ML', 'L', 'BOX'],
     optionalAttribute: { key: 'vegetarian', label: 'Vegetarian', type: 'boolean', hint: 'Optional dietary indicator.' }
   },
   FRESH_PRODUCE: {
-    units: ['PCS', 'G', 'KG'],
+    units: ['PCS', 'G', 'KG', 'BOX'],
     optionalAttribute: { key: 'organic', label: 'Organic', type: 'boolean', hint: 'Optional organic certification flag.' }
   },
   HOUSEHOLD: {
-    units: ['PCS', 'ML', 'L'],
+    units: ['PCS', 'ML', 'L', 'BOX'],
     optionalAttribute: { key: 'packSize', label: 'Pack Size', type: 'number', placeholder: 'e.g. 6', hint: 'Optional numeric count per pack.' }
   },
   PERSONAL_CARE: {
-    units: ['PCS', 'ML', 'L'],
+    units: ['PCS', 'ML', 'L', 'BOX'],
     optionalAttribute: { key: 'skinType', label: 'Skin Type', type: 'string', placeholder: 'e.g. dry, oily, sensitive', hint: 'Optional skin type suitability.' }
   }
 };
 
 export interface AttributeDraftState {
   unit: string;
+  quantity?: string;
+  itemsPerBox?: string;
   booleanChoice: '' | 'true' | 'false';
   textValue: string;
   numberValue: string;
@@ -83,6 +85,14 @@ export function createAttributeDraft(
   const attrs = existingAttributes || {};
   const existingUnit = typeof attrs.unit === 'string' ? attrs.unit.toUpperCase() : '';
   const unit = rule.units.includes(existingUnit) ? existingUnit : rule.units[0];
+  const quantity =
+    typeof attrs.quantity === 'number' && Number.isFinite(attrs.quantity) && attrs.quantity > 0
+      ? String(attrs.quantity)
+      : '';
+  const itemsPerBox =
+    unit === 'BOX' && typeof attrs.itemsPerBox === 'number' && Number.isFinite(attrs.itemsPerBox) && attrs.itemsPerBox > 0
+      ? String(attrs.itemsPerBox)
+      : '';
   const opt = rule.optionalAttribute;
 
   let booleanChoice: '' | 'true' | 'false' = '';
@@ -98,7 +108,7 @@ export function createAttributeDraft(
     numberValue = String(rawOpt);
   }
 
-  return { unit, booleanChoice, textValue, numberValue };
+  return { unit, quantity, itemsPerBox, booleanChoice, textValue, numberValue };
 }
 
 export function buildAttributesPayloadFromDraft(
@@ -115,6 +125,26 @@ export function buildAttributesPayloadFromDraft(
   }
 
   const attributes: Record<string, unknown> = { unit };
+
+  const rawQuantity = typeof draft.quantity === 'string' ? draft.quantity.trim() : '';
+  if (rawQuantity) {
+    const parsedQty = Number(rawQuantity);
+    if (!Number.isFinite(parsedQty) || parsedQty <= 0) {
+      return { ok: false, error: 'Quantity must be a positive number.' };
+    }
+    attributes.quantity = parsedQty;
+  }
+
+  if (unit === 'BOX') {
+    const rawItemsPerBox = typeof draft.itemsPerBox === 'string' ? draft.itemsPerBox.trim() : '';
+    if (rawItemsPerBox) {
+      const parsedItems = Number(rawItemsPerBox);
+      if (!Number.isFinite(parsedItems) || parsedItems <= 0) {
+        return { ok: false, error: 'Quantity in each box must be a positive number.' };
+      }
+      attributes.itemsPerBox = parsedItems;
+    }
+  }
   const opt = rule.optionalAttribute;
   if (opt.type === 'boolean') {
     if (draft.booleanChoice === 'true') attributes[opt.key] = true;
@@ -160,9 +190,24 @@ export function getCatalogueStatusMeta(status: string | null | undefined): {
 
 export function formatAttributesSummary(attributes: Record<string, unknown> | null | undefined): string {
   if (!attributes || typeof attributes !== 'object') return '—';
-  const entries = Object.entries(attributes).filter(([, v]) => v !== undefined && v !== null && v !== '');
-  if (entries.length === 0) return '—';
-  return entries
-    .map(([k, v]) => `${k}: ${typeof v === 'boolean' ? (v ? 'Yes' : 'No') : String(v)}`)
-    .join(' • ');
+  const unit = typeof attributes.unit === 'string' ? attributes.unit.toUpperCase() : '';
+  const qty = typeof attributes.quantity === 'number' && Number.isFinite(attributes.quantity) ? attributes.quantity : null;
+  const itemsPerBox =
+    unit === 'BOX' && typeof attributes.itemsPerBox === 'number' && Number.isFinite(attributes.itemsPerBox)
+      ? attributes.itemsPerBox
+      : null;
+
+  const parts: string[] = [];
+  if (qty !== null && unit) {
+    parts.push(itemsPerBox !== null ? `${qty} ${unit} (${itemsPerBox} per box)` : `${qty} ${unit}`);
+  } else if (unit) {
+    parts.push(itemsPerBox !== null ? `${unit} (${itemsPerBox} per box)` : unit);
+  }
+
+  for (const [k, v] of Object.entries(attributes)) {
+    if (k === 'unit' || k === 'quantity' || k === 'itemsPerBox') continue;
+    if (v === undefined || v === null || v === '') continue;
+    parts.push(`${k}: ${typeof v === 'boolean' ? (v ? 'Yes' : 'No') : String(v)}`);
+  }
+  return parts.length > 0 ? parts.join(' • ') : '—';
 }

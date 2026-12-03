@@ -222,7 +222,7 @@ export async function runPhase21b1AdminCatalogueUiTests(): Promise<TestResult[]>
     async () => {
       // Attribute metadata matches backend catalogueValidation rules
       assert.strictEqual(GROCERY_CATEGORY_OPTIONS.length, 8);
-      assert.deepStrictEqual(GROCERY_CATEGORY_RULES.BEVERAGES.units, ['ML', 'L']);
+      assert.deepStrictEqual(GROCERY_CATEGORY_RULES.BEVERAGES.units, ['ML', 'L', 'BOX']);
       assert.strictEqual(GROCERY_CATEGORY_RULES.HOUSEHOLD.optionalAttribute.key, 'packSize');
 
       const draft = createAttributeDraft('HOUSEHOLD', { unit: 'PCS', packSize: 6 });
@@ -238,6 +238,28 @@ export async function runPhase21b1AdminCatalogueUiTests(): Promise<TestResult[]>
         numberValue: '-2'
       });
       assert.strictEqual(badPack.ok, false);
+
+      const milkDraft = createAttributeDraft('DAIRY', { unit: 'ML', quantity: 500, vegetarian: true });
+      assert.strictEqual(milkDraft.unit, 'ML');
+      assert.strictEqual(milkDraft.quantity, '500');
+      const milkBuilt = buildAttributesPayloadFromDraft('DAIRY', milkDraft);
+      assert.strictEqual(milkBuilt.ok, true);
+      if (milkBuilt.ok) {
+        assert.deepStrictEqual(milkBuilt.attributes, { unit: 'ML', quantity: 500, vegetarian: true });
+      }
+
+      const boxBuilt = buildAttributesPayloadFromDraft('SNACKS', {
+        unit: 'BOX',
+        quantity: '1',
+        itemsPerBox: '10',
+        booleanChoice: '',
+        textValue: '',
+        numberValue: ''
+      });
+      assert.strictEqual(boxBuilt.ok, true);
+      if (boxBuilt.ok) {
+        assert.deepStrictEqual(boxBuilt.attributes, { unit: 'BOX', quantity: 1, itemsPerBox: 10 });
+      }
 
       // Creation transmits POST and surfaces 400 INVALID_CATALOGUE_ATTRIBUTES cleanly
       const createErr = await createAdminCatalogueProduct({

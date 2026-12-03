@@ -2,14 +2,14 @@ export const GROCERY_CATEGORIES = new Set(['GROCERY', 'BEVERAGES', 'SNACKS', 'PA
 
 type Rule = { required?: boolean; type: 'string' | 'number' | 'boolean'; values?: readonly string[] };
 const RULES: Record<string, Record<string, Rule>> = {
-  GROCERY: { unit: { required: true, type: 'string', values: ['PCS', 'G', 'KG', 'ML', 'L'] }, vegetarian: { type: 'boolean' } },
-  BEVERAGES: { unit: { required: true, type: 'string', values: ['ML', 'L'] }, flavour: { type: 'string' } },
-  SNACKS: { unit: { required: true, type: 'string', values: ['PCS', 'G', 'KG'] }, vegetarian: { type: 'boolean' } },
-  PANTRY: { unit: { required: true, type: 'string', values: ['G', 'KG', 'ML', 'L'] }, vegetarian: { type: 'boolean' } },
-  DAIRY: { unit: { required: true, type: 'string', values: ['G', 'KG', 'ML', 'L'] }, vegetarian: { type: 'boolean' } },
-  FRESH_PRODUCE: { unit: { required: true, type: 'string', values: ['PCS', 'G', 'KG'] }, organic: { type: 'boolean' } },
-  HOUSEHOLD: { unit: { required: true, type: 'string', values: ['PCS', 'ML', 'L'] }, packSize: { type: 'number' } },
-  PERSONAL_CARE: { unit: { required: true, type: 'string', values: ['PCS', 'ML', 'L'] }, skinType: { type: 'string' } }
+  GROCERY: { unit: { required: true, type: 'string', values: ['PCS', 'G', 'KG', 'ML', 'L', 'BOX'] }, quantity: { type: 'number' }, itemsPerBox: { type: 'number' }, vegetarian: { type: 'boolean' } },
+  BEVERAGES: { unit: { required: true, type: 'string', values: ['ML', 'L', 'BOX'] }, quantity: { type: 'number' }, itemsPerBox: { type: 'number' }, flavour: { type: 'string' } },
+  SNACKS: { unit: { required: true, type: 'string', values: ['PCS', 'G', 'KG', 'BOX'] }, quantity: { type: 'number' }, itemsPerBox: { type: 'number' }, vegetarian: { type: 'boolean' } },
+  PANTRY: { unit: { required: true, type: 'string', values: ['G', 'KG', 'ML', 'L', 'BOX'] }, quantity: { type: 'number' }, itemsPerBox: { type: 'number' }, vegetarian: { type: 'boolean' } },
+  DAIRY: { unit: { required: true, type: 'string', values: ['G', 'KG', 'ML', 'L', 'BOX'] }, quantity: { type: 'number' }, itemsPerBox: { type: 'number' }, vegetarian: { type: 'boolean' } },
+  FRESH_PRODUCE: { unit: { required: true, type: 'string', values: ['PCS', 'G', 'KG', 'BOX'] }, quantity: { type: 'number' }, itemsPerBox: { type: 'number' }, organic: { type: 'boolean' } },
+  HOUSEHOLD: { unit: { required: true, type: 'string', values: ['PCS', 'ML', 'L', 'BOX'] }, quantity: { type: 'number' }, itemsPerBox: { type: 'number' }, packSize: { type: 'number' } },
+  PERSONAL_CARE: { unit: { required: true, type: 'string', values: ['PCS', 'ML', 'L', 'BOX'] }, quantity: { type: 'number' }, itemsPerBox: { type: 'number' }, skinType: { type: 'string' } }
 };
 
 export const ADMIN_CATALOGUE_STATUSES = new Set(['ACTIVE', 'ARCHIVED', 'MERGED']);
@@ -278,7 +278,13 @@ export function validateCatalogueAttributes(category: string, value: unknown): {
     const rule = rules[key];
     if (!rule) return { ok: false, error: `Unsupported attribute: ${key}.` };
     if (typeof raw !== rule.type || (rule.values && !rule.values.includes(String(raw).toUpperCase()))) return { ok: false, error: `Invalid attribute: ${key}.` };
+    if (rule.type === 'number' && (!Number.isFinite(raw) || (raw as number) <= 0)) {
+      return { ok: false, error: `Invalid attribute: ${key} must be a positive number.` };
+    }
   }
   for (const [key, rule] of Object.entries(rules)) if (rule.required && attributes[key] === undefined) return { ok: false, error: `Missing required attribute: ${key}.` };
+  if (attributes.itemsPerBox !== undefined && String(attributes.unit || '').toUpperCase() !== 'BOX') {
+    return { ok: false, error: 'itemsPerBox is only applicable when unit is BOX.' };
+  }
   return { ok: true, value: attributes };
 }
